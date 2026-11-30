@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Activity, Play, ShieldAlert, ShieldCheck, Square } from 'lucide-react';
+import { Activity, Play, ShieldAlert, ShieldCheck, Sparkles, Square } from 'lucide-react';
 import {
   DerivSessionSnapshot,
   LearningStateSummary,
@@ -11,25 +11,35 @@ interface WarRoomSectionProps {
   sessionId: string | null;
   derivSnapshot: DerivSessionSnapshot | null;
   liveWarRoomState: WarRoomStateSnapshot | null;
+  onSnapshotUpdate?: (snapshot: DerivSessionSnapshot) => void;
+  onNavigateToDeriv?: () => void;
 }
 
 export function WarRoomSection({
   sessionId,
   derivSnapshot,
   liveWarRoomState,
+  onSnapshotUpdate,
+  onNavigateToDeriv,
 }: WarRoomSectionProps) {
   const [state, setState] = useState<WarRoomStateSnapshot | null>(liveWarRoomState);
   const [learning, setLearning] = useState<LearningStateSummary | null>(null);
   const [symbol, setSymbol] = useState('R_100');
+  const [autoSelectMarket, setAutoSelectMarket] = useState(true);
   const [stake, setStake] = useState('10');
   const [tpPct, setTpPct] = useState('14');
   const [rescuePct, setRescuePct] = useState('20');
   const [busy, setBusy] = useState(false);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [sellingCid, setSellingCid] = useState<number | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (liveWarRoomState) {
       setState(liveWarRoomState);
+      if (liveWarRoomState.settings.autoSelectMarket) {
+        setSymbol(liveWarRoomState.settings.symbol);
+      }
     }
   }, [liveWarRoomState]);
 
@@ -43,6 +53,9 @@ export function WarRoomSection({
     if (wRes.ok) {
       const wData = (await wRes.json()) as WarRoomStateSnapshot;
       setState(wData);
+      if (wData.settings.autoSelectMarket) {
+        setSymbol(wData.settings.symbol);
+      }
     }
     if (lRes.ok) {
       setLearning((await lRes.json()) as LearningStateSummary);
@@ -57,7 +70,24 @@ export function WarRoomSection({
     return () => clearInterval(timer);
   }, [sessionId]);
 
-  const updateMode = async (mode: WarRoomMode) => {
+  const pushConfig = async (
+    mode: WarRoomMode,
+    overrideAuto?: boolean,
+    overrideSymbol?: string
+  ) => {
+    const parsedStake = Number(stake);
+    if (Number.isNaN(parsedStake) || parsedStake < 0.35 || parsedStake > 50000) {
+      setErrMsg('Fixed stake must be between 0.35 and 50000.');
+      return;
+    }
+    if (mode === 'AUTONOMOUS' && (!sessionId || !derivSnapshot?.connected || !derivSnapshot.activeAccount)) {
+      setErrMsg('Connect your Deriv Demo or Real account in Deriv Bridge before starting Live Auto-Trading.');
+      return;
+    }
+
+    const nextAuto = overrideAuto ?? autoSelectMarket;
+    const nextSym = (overrideSymbol ?? symbol).trim() || 'R_100';
+
     setBusy(true);
     setErrMsg(null);
     try {
@@ -67,20 +97,59 @@ export function WarRoomSection({
         method: 'POST',
         headers,
         body: JSON.stringify({
-          symbol,
-          stake: Number(stake) || 10,
+          symbol: nextSym,
+          autoSelectMarket: nextAuto,
+          stake: Number(parsedStake.toFixed(2)),
           mode,
           takeProfitRatio: (Number(tpPct) || 14) / 100,
           rescueDistanceRatio: (Number(rescuePct) || 20) / 100,
         }),
       });
       const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Failed to update War Room mode.');
+      if (!res.ok) throw new Error(data.error || 'Failed to update War Room.');
       setState(data);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Mode update failed.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const applyParamsWhileRunning = async () => {
+    if (!state || state.settings.mode === 'STANDBY') return;
+    await pushConfig(state.settings.mode);
+  };
+
+  const handleToggleAutoMarket = async () => {
+    const nextAuto = !autoSelectMarket;
+    setAutoSelectMarket(nextAuto);
+    if (state && state.settings.mode !== 'STANDBY') {
+      await pushConfig(state.settings.mode, nextAuto);
+    }
+  };
+
+  const handleSwitchTradingAccount = async (targetLoginid: string) => {
+    if (!sessionId || !targetLoginid || targetLoginid === derivSnapshot?.activeLoginid) return;
+    setSwitchingAccount(true);
+    setErrMsg(null);
+    try {
+      const res = await fetch('/api/deriv/switch-account', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionId}`,
+        },
+        body: JSON.stringify({ loginid: targetLoginid }),
+      });
+      const data = (await res.json()) as { snapshot?: DerivSessionSnapshot; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to switch Deriv account.');
+      if (data.snapshot && onSnapshotUpdate) {
+        onSnapshotUpdate(data.snapshot);
+      }
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Account switch failed.');
+    } finally {
+      setSwitchingAccount(false);
     }
   };
 
@@ -102,123 +171,422 @@ export function WarRoomSection({
     }
   };
 
+  const handleSellEarly = async (contractId: number) => {
+    if (!sessionId) return;
+    setSellingCid(contractId);
+    setErrMsg(null);
+    try {
+      const res = await fetch('/api/deriv/sell', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionId}`,
+        },
+        body: JSON.stringify({ contractId, minPrice: 0 }),
+      });
+      const data = (await res.json()) as {
+        snapshot?: DerivSessionSnapshot;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Early sell failed.');
+      if (data.snapshot && onSnapshotUpdate) onSnapshotUpdate(data.snapshot);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Early sell failed.');
+    } finally {
+      setSellingCid(null);
+    }
+  };
+
   const mode = state?.settings.mode ?? 'STANDBY';
+  const isRunning = mode !== 'STANDBY';
   const chrono = state?.chrono;
+  const parsedStakePreview = Number(stake);
+  const displayStake =
+    !Number.isNaN(parsedStakePreview) && parsedStakePreview > 0 ? parsedStakePreview.toFixed(2) : '10.00';
+  const activeAcc = derivSnapshot?.activeAccount;
+  const accounts = derivSnapshot?.accounts ?? [];
+  const currency = activeAcc?.currency || 'USD';
+  const openContracts = derivSnapshot?.openContracts ?? [];
+  const recentTx = derivSnapshot?.transactions ?? [];
+  const marketRankings = state?.marketRankings ?? [];
 
   return (
     <div className="space-y-8">
-      {/* War Room Command & Autonomous Mode Switcher */}
+      {/* Start / Stop Auto-Trading & Fixed Stake Command Console */}
       <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
-          <div>
+          <div className="space-y-1">
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Phase 4 Live War Room · 20-Agent Consensus Engine · Agent 16 Best-Way-Out Guardian
+              Autonomous NOTOUCH Loop · Auto-Select Best Market · Selected Real or Demo Account
             </p>
             <h2 className="text-xl font-semibold text-slate-900 dark:text-slate-50">
-              Autonomous NOTOUCH Sniper & Shadow Research War Room
+              Auto-Trading Control & Fixed Stake Console
             </h2>
+            <p className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+              {isRunning ? (
+                <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                  RUNNING ({mode === 'AUTONOMOUS' ? 'LIVE DERIV EXECUTION' : 'SHADOW RESEARCH'}) ·{' '}
+                  {activeAcc
+                    ? `${activeAcc.isVirtual ? 'Demo' : 'REAL'} ${activeAcc.loginid}`
+                    : 'No Account'}{' '}
+                  · Stake {state?.settings.stake.toFixed(2)} {currency} ·{' '}
+                  {state?.settings.autoSelectMarket ? `Auto Market (${state.settings.symbol})` : `Symbol ${state?.settings.symbol}`}
+                </span>
+              ) : (
+                <span className="text-slate-500 dark:text-slate-400">
+                  STOPPED (STANDBY) · Select Real or Demo account, set fixed stake, and tap Start Auto-Trading
+                </span>
+              )}
+            </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {(['STANDBY', 'SHADOW', 'AUTONOMOUS'] as WarRoomMode[]).map((m) => (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {!isRunning ? (
               <button
-                key={m}
                 type="button"
                 disabled={busy}
-                onClick={() => void updateMode(m)}
-                className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                  mode === m
-                    ? m === 'AUTONOMOUS'
-                      ? 'bg-emerald-600 text-white'
-                      : m === 'SHADOW'
-                        ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-950'
-                        : 'bg-slate-700 text-white'
-                    : 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                }`}
+                onClick={() => void pushConfig('AUTONOMOUS')}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
               >
-                {m === 'STANDBY' ? 'Standby' : m === 'SHADOW' ? 'Shadow Research' : 'Autonomous Sniper'}
+                <Play className="w-4 h-4" />
+                Start Auto-Trading ({displayStake} {currency})
               </button>
-            ))}
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void pushConfig('STANDBY')}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Square className="w-4 h-4" />
+                Stop Auto-Trading
+              </button>
+            )}
+
+            {mode !== 'SHADOW' && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void pushConfig('SHADOW')}
+                className="px-3.5 py-2.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              >
+                Shadow Mode (No Real Orders)
+              </button>
+            )}
+
             <button
               type="button"
               disabled={busy}
               onClick={() => void runPulse()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              className="px-3.5 py-2.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
             >
-              <Play className="w-3.5 h-3.5" /> Pulse 20-Agent Debate
+              Test Pulse Now
             </button>
           </div>
         </div>
 
-        {/* Parameters Row */}
-        <div className="grid grid-cols-2 md:grid-cols-6 gap-3 text-xs items-end">
+        {/* Selected Account, Fixed Stake & Auto-Market Parameters */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 text-xs items-end">
+          <div className="space-y-1">
+            <span className="font-semibold text-slate-800 dark:text-slate-200">
+              Trading Account (Real / Demo)
+            </span>
+            {accounts.length > 0 ? (
+              <select
+                value={derivSnapshot?.activeLoginid || ''}
+                disabled={switchingAccount}
+                onChange={(e) => void handleSwitchTradingAccount(e.target.value)}
+                className={`w-full px-2.5 py-2 font-mono font-semibold rounded-lg border bg-slate-50 dark:bg-slate-950 ${
+                  activeAcc && !activeAcc.isVirtual
+                    ? 'border-amber-500 text-amber-700 dark:text-amber-300'
+                    : 'border-emerald-500/60 text-slate-900 dark:text-slate-50'
+                }`}
+              >
+                {accounts.map((acc) => (
+                  <option key={acc.loginid} value={acc.loginid}>
+                    {acc.isVirtual ? 'DEMO' : 'REAL'} · {acc.loginid} ({acc.balance.toFixed(2)} {acc.currency})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <button
+                type="button"
+                onClick={onNavigateToDeriv}
+                className="w-full px-2.5 py-2 text-left font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Connect Deriv Account →
+              </button>
+            )}
+          </div>
+
           <label className="space-y-1">
-            <span className="text-slate-600 dark:text-slate-300">Watched Symbol</span>
-            <input
-              type="text"
-              value={symbol}
-              onChange={(e) => setSymbol(e.target.value)}
-              className="w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-slate-600 dark:text-slate-300">Stake</span>
+            <span className="font-semibold text-slate-800 dark:text-slate-200">
+              Fixed Stake ({currency})
+            </span>
             <input
               type="number"
+              step="0.5"
+              min="0.35"
               value={stake}
               onChange={(e) => setStake(e.target.value)}
-              className="w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              onBlur={() => void applyParamsWhileRunning()}
+              className="w-full px-3 py-2 font-mono font-semibold tabular-nums rounded-lg border border-slate-400 dark:border-slate-600 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-50"
             />
           </label>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-800 dark:text-slate-200">Market Mode</span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleToggleAutoMarket()}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${
+                  autoSelectMarket
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <Sparkles className="w-3 h-3" />
+                {autoSelectMarket ? 'AUTO' : 'MANUAL'}
+              </button>
+            </div>
+            <input
+              type="text"
+              disabled={autoSelectMarket}
+              value={autoSelectMarket ? `AUTO · ${state?.settings.symbol || symbol}` : symbol}
+              onChange={(e) => setSymbol(e.target.value)}
+              onBlur={() => void applyParamsWhileRunning()}
+              className="w-full px-2.5 py-2 font-mono font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 disabled:opacity-80"
+            />
+          </div>
+
           <label className="space-y-1">
             <span className="text-slate-600 dark:text-slate-300">Agent 16 TP Lock (%)</span>
             <input
               type="number"
               value={tpPct}
               onChange={(e) => setTpPct(e.target.value)}
-              className="w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              onBlur={() => void applyParamsWhileRunning()}
+              className="w-full px-2.5 py-2 font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
             />
           </label>
+
           <label className="space-y-1">
             <span className="text-slate-600 dark:text-slate-300">Agent 16 Rescue (%)</span>
             <input
               type="number"
               value={rescuePct}
               onChange={(e) => setRescuePct(e.target.value)}
-              className="w-full px-2.5 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              onBlur={() => void applyParamsWhileRunning()}
+              className="w-full px-2.5 py-2 font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
             />
           </label>
-          <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-2.5">
-            <div className="text-slate-500 dark:text-slate-400">Cycle Gate</div>
-            <div className={`font-mono font-semibold ${chrono?.executionGateOpen ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+
+          <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-2">
+            <div className="text-slate-500 dark:text-slate-400">5-Min Window Gate</div>
+            <div
+              className={`font-mono font-semibold tabular-nums ${
+                chrono?.executionGateOpen ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
               {chrono?.executionGateOpen ? 'LAST-3M OPEN' : 'RECON LOCKED'} ({chrono?.elapsedSec ?? 0}s)
-            </div>
-          </div>
-          <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-2.5">
-            <div className="text-slate-500 dark:text-slate-400">Deriv Account</div>
-            <div className="font-mono font-semibold truncate">
-              {derivSnapshot?.activeAccount
-                ? `${derivSnapshot.activeAccount.loginid} · ${derivSnapshot.activeAccount.balance.toFixed(2)}`
-                : 'Preview Mode'}
             </div>
           </div>
         </div>
 
+        {/* Auto-Market Scanner Leaderboard */}
+        {marketRankings.length > 0 && (
+          <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-slate-50/70 dark:bg-slate-950/60 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-sky-500" />
+                Auto-Market Scanner (Best NOTOUCH Market Ranked Live)
+              </span>
+              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                Active Winner: <strong className="text-slate-900 dark:text-slate-100">{state?.settings.symbol}</strong>
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+              {marketRankings.map((m) => (
+                <div
+                  key={m.symbol}
+                  className={`rounded-md border p-2.5 space-y-1 ${
+                    m.selected
+                      ? 'border-sky-500 bg-sky-50/60 dark:bg-sky-950/30'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-mono font-semibold">
+                    <span className="text-slate-900 dark:text-slate-100">{m.symbol}</span>
+                    <span
+                      className={
+                        m.councilVerdict === 'EXECUTE'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : m.councilVerdict === 'VETO'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                      }
+                    >
+                      {m.selected ? 'ACTIVE' : m.councilVerdict}
+                    </span>
+                  </div>
+                  <div className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-400">
+                    {m.councilVerdict === 'RECON'
+                      ? `Ticks ${m.tickCount} · Vol ${m.volRatio.toFixed(2)}x`
+                      : `EV ${m.bestEvPct >= 0 ? '+' : ''}${m.bestEvPct.toFixed(1)}% · ${m.bestBarrier}`}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {activeAcc && !activeAcc.isVirtual && (
+          <div className="border border-amber-400/60 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 rounded-lg px-4 py-2.5 text-xs font-medium">
+            Real Money Account Selected ({activeAcc.loginid} · {activeAcc.balance.toFixed(2)} {currency}). Starting Auto-Trading will execute real NOTOUCH orders on Deriv using your {displayStake} {currency} fixed stake.
+          </div>
+        )}
+
         {errMsg && (
-          <div className="border border-rose-300 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 rounded-lg px-4 py-2.5 text-xs">
-            {errMsg}
+          <div className="border border-rose-300 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 rounded-lg px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3">
+            <span>{errMsg}</span>
+            {!activeAcc && onNavigateToDeriv && (
+              <button
+                type="button"
+                onClick={onNavigateToDeriv}
+                className="px-3 py-1.5 text-xs font-semibold rounded-md bg-rose-700 text-white hover:bg-rose-800 cursor-pointer whitespace-nowrap"
+              >
+                Connect Deriv Account
+              </button>
+            )}
           </div>
         )}
       </section>
 
+      {/* Live Open Positions & Deriv Transaction Mirror right inside War Room */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+        <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                Live Open Positions (Mirrored on Deriv.com)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Every trade executed on your {activeAcc ? (activeAcc.isVirtual ? 'Demo' : 'Real') : 'selected'} account appears here · Agent 16 monitors every tick
+              </p>
+            </div>
+            <span className="text-xs font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-300">
+              {openContracts.length} Open
+            </span>
+          </div>
+
+          {openContracts.length > 0 ? (
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              {openContracts.map((c) => {
+                const cid = Number(c.contract_id);
+                const profit = Number(c.profit ?? 0);
+                const isValidSell = Number(c.is_valid_to_sell ?? 0) === 1;
+                return (
+                  <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
+                    <div className="space-y-1">
+                      <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                        #{cid} · {String(c.underlying_symbol || c.underlying || c.symbol || '')} ·{' '}
+                        {String(c.contract_type || 'NOTOUCH')}
+                      </div>
+                      <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        Barrier: {String(c.barrier || '-')} · Stake: {Number(c.buy_price ?? 0).toFixed(2)} · Bid:{' '}
+                        {Number(c.bid_price ?? 0).toFixed(2)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span
+                        className={`font-mono font-semibold tabular-nums ${
+                          profit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {profit >= 0 ? '+' : ''}
+                        {profit.toFixed(2)} {currency}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!isValidSell || sellingCid === cid}
+                        onClick={() => void handleSellEarly(cid)}
+                        className="px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                      >
+                        {sellingCid === cid ? 'Selling...' : 'Sell Early'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+              {activeAcc
+                ? 'No open NOTOUCH contracts right now. Trades opened automatically inside the Last 3 Minutes (or manually on Deriv.com) appear here live.'
+                : 'Connect your Deriv account to mirror live open positions here.'}
+            </div>
+          )}
+        </div>
+
+        <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                Executed & Settled Deriv Transactions
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Real-time buys, early profit-locks, and settlements synced from Deriv
+              </p>
+            </div>
+            <span className="text-xs font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-300">
+              {recentTx.length} Events
+            </span>
+          </div>
+
+          {recentTx.length > 0 ? (
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-72 overflow-y-auto">
+              {recentTx.slice(0, 12).map((tx, idx) => {
+                const amount = Number(tx.amount ?? 0);
+                return (
+                  <div key={`${String(tx.transaction_id ?? idx)}`} className="p-3.5 flex items-center justify-between gap-4 text-xs">
+                    <div>
+                      <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                        {String(tx.action || '').toUpperCase()} · #{String(tx.contract_id || tx.transaction_id || '')}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {String(tx.longcode || tx.shortcode || '')}
+                      </div>
+                    </div>
+                    <div className="text-right font-mono tabular-nums shrink-0">
+                      <div className={amount >= 0 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-700 dark:text-slate-300 font-semibold'}>
+                        {amount >= 0 ? '+' : ''}
+                        {amount.toFixed(2)} {currency}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Bal: {Number(tx.balance_after ?? 0).toFixed(2)}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+              Waiting for Deriv account executions and settlements.
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Live Config Matrix Heatmap & Live 20-Agent Debate Stream */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Matrix Heatmap */}
         <div className="lg:col-span-6 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-4">
           <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
             <div>
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                Live Config Matrix Heatmap
+                Live Config Matrix Heatmap ({state?.settings.symbol || symbol})
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Barrier offsets × Durations ranked by FPT survival & net Expected Value
@@ -264,12 +632,11 @@ export function WarRoomSection({
             </div>
           ) : (
             <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-              Start Shadow Research / Autonomous Sniper or click Pulse 20-Agent Debate to populate the live heatmap.
+              Start Auto-Trading or Shadow Mode (or tap Test Pulse Now) to populate the live matrix.
             </div>
           )}
         </div>
 
-        {/* Live 20-Agent War Room Debate Stream */}
         <div className="lg:col-span-6 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-4">
           <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
             <div>
@@ -277,7 +644,7 @@ export function WarRoomSection({
                 Live 20-Agent War Room Debate Stream
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Real-time specialist arguments, Red-Team vetoes, Agent 16 rescues & Arbiter triggers
+                Real-time market switches, Red-Team vetoes, Agent 16 rescues & Arbiter triggers
               </p>
             </div>
             {mode === 'STANDBY' ? (
@@ -297,11 +664,16 @@ export function WarRoomSection({
                       t={d.elapsedSec.toFixed(0)}s ·{' '}
                       <span
                         className={
-                          d.verdict === 'APPROVE' || d.verdict === 'EXECUTED' || d.verdict === 'RESCUE_SELL'
+                          d.verdict === 'APPROVE' ||
+                          d.verdict === 'EXECUTED' ||
+                          d.verdict === 'RESCUE_SELL' ||
+                          d.verdict === 'STARTED'
                             ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
-                            : d.verdict === 'VETO'
-                              ? 'text-rose-600 dark:text-rose-400 font-semibold'
-                              : 'text-amber-600 dark:text-amber-400 font-semibold'
+                            : d.verdict === 'MARKET_SWITCH'
+                              ? 'text-sky-600 dark:text-sky-400 font-semibold'
+                              : d.verdict === 'VETO' || d.verdict === 'STOPPED'
+                                ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                : 'text-amber-600 dark:text-amber-400 font-semibold'
                         }
                       >
                         {d.verdict}
@@ -314,7 +686,7 @@ export function WarRoomSection({
             </div>
           ) : (
             <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-              War Room is on standby. Activate Shadow Research or click Pulse 20-Agent Debate to stream live arguments.
+              War Room is stopped. Select Demo or Real, enter your fixed stake, and tap Start Auto-Trading to begin.
             </div>
           )}
         </div>
@@ -328,7 +700,7 @@ export function WarRoomSection({
               Self-Learning Evolution & Hedge Agent Credibility Weights
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              SQLite: {learning?.counts.windows ?? 0} windows · {learning?.counts.ticks ?? 0} ticks ·{' '}
+              Memory: {learning?.counts.windows ?? 0} windows · {learning?.counts.ticks ?? 0} ticks ·{' '}
               {learning?.counts.matrixSnapshots ?? 0} matrix cells · {learning?.counts.postMortems ?? 0} post-mortems
             </p>
           </div>
@@ -375,7 +747,7 @@ export function WarRoomSection({
             </div>
           ) : (
             <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              No settled window autopsies recorded yet. Lessons populate automatically at t=300s or when running Shadow Replay.
+              No settled window autopsies recorded yet. Lessons populate automatically at t=300s.
             </div>
           )}
         </div>

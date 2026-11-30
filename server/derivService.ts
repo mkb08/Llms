@@ -191,6 +191,8 @@ export class DerivSessionBridge {
   private fullname?: string;
   private listeners = new Set<SessionEventListener>();
   private activeTickSubId: string | null = null;
+  private tickSubscriptions = new Map<string, string>();
+  private cachedNotouchSymbols: { symbols: string[]; fetchedAt: number } | null = null;
 
   constructor(sessionId: string, appId?: string) {
     this.sessionId = sessionId;
@@ -361,6 +363,8 @@ export class DerivSessionBridge {
     this.activeLoginid = targetLoginid;
     this.openContracts.clear();
     this.transactions = [];
+    this.tickSubscriptions.clear();
+    this.activeTickSubId = null;
 
     await this.connectSocketUrl(wsUrl);
 
@@ -487,6 +491,8 @@ export class DerivSessionBridge {
       this.ws = null;
     }
     this.connected = false;
+    this.tickSubscriptions.clear();
+    this.activeTickSubId = null;
   }
 
   public async close(): Promise<void> {
@@ -604,8 +610,13 @@ export class DerivSessionBridge {
       this.emit('snapshot', this.getSnapshot());
     } else if (msgType === 'tick' && msg.tick && typeof msg.tick === 'object') {
       const sub = msg.subscription as Record<string, unknown> | undefined;
+      const tickObj = msg.tick as Record<string, unknown>;
+      const sym = String(tickObj.symbol || tickObj.underlying_symbol || '');
       if (sub && typeof sub.id === 'string') {
         this.activeTickSubId = sub.id;
+        if (sym) {
+          this.tickSubscriptions.set(sym, sub.id);
+        }
       }
       this.emit('tick', msg.tick);
     }
@@ -783,6 +794,78 @@ export class DerivSessionBridge {
     return discovered;
   }
 
+  public async discoverNotouchIntradaySymbols(maxSymbols = 6): Promise<string[]> {
+    if (
+      this.cachedNotouchSymbols &&
+      Date.now() - this.cachedNotouchSymbols.fetchedAt < 10 * 60 * 1000 &&
+      this.cachedNotouchSymbols.symbols.length > 0
+    ) {
+      return this.cachedNotouchSymbols.symbols.slice(0, maxSymbols);
+    }
+
+    const fallback = ['R_100', 'R_75', 'R_50', '1HZ100V', '1HZ75V', '1HZ50V', 'R_25', '1HZ25V'];
+    try {
+      const symRes = await this.request({ active_symbols: 'brief' }, 8000);
+      const allSymbols = Array.isArray(symRes.active_symbols)
+        ? (symRes.active_symbols as Record<string, unknown>[])
+        : [];
+      const openSymbols = allSymbols.filter(
+        (s) => Number(s.exchange_is_open ?? 1) === 1 && Number(s.is_trading_suspended ?? 0) === 0
+      );
+
+      const priorityList = ['R_100', '1HZ100V', 'R_75', '1HZ75V', 'R_50', '1HZ50V', 'R_25', '1HZ25V', 'R_10', '1HZ10V'];
+      const ordered = openSymbols
+        .map((s) => ({
+          code: String(s.underlying_symbol || s.symbol || ''),
+          market: String(s.market || ''),
+        }))
+        .filter((s) => Boolean(s.code))
+        .sort((a, b) => {
+          const ia = priorityList.indexOf(a.code);
+          const ib = priorityList.indexOf(b.code);
+          if (ia !== -1 && ib !== -1) return ia - ib;
+          if (ia !== -1) return -1;
+          if (ib !== -1) return 1;
+          const synA = a.market.includes('synthetic') ? 0 : 1;
+          const synB = b.market.includes('synthetic') ? 0 : 1;
+          return synA - synB;
+        })
+        .slice(0, Math.max(maxSymbols * 2, 12));
+
+      const verified: string[] = [];
+      const checks = await Promise.all(
+        ordered.map(async (item) => {
+          try {
+            const cfRes = await this.request({ contracts_for: item.code }, 6000);
+            const cf = (cfRes.contracts_for as Record<string, unknown>) || {};
+            const avail = Array.isArray(cf.available) ? (cf.available as Record<string, unknown>[]) : [];
+            const hasNotouchIntraday = avail.some(
+              (c) => c.contract_type === 'NOTOUCH' && String(c.expiry_type || '') === 'intraday'
+            );
+            return hasNotouchIntraday ? item.code : null;
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      for (const sym of checks) {
+        if (sym && !verified.includes(sym)) {
+          verified.push(sym);
+        }
+      }
+
+      if (verified.length > 0) {
+        this.cachedNotouchSymbols = { symbols: verified, fetchedAt: Date.now() };
+        return verified.slice(0, maxSymbols);
+      }
+    } catch {
+      // Use reliable volatility fallback
+    }
+
+    return fallback.slice(0, maxSymbols);
+  }
+
   public async priceProposalMatrix(params: {
     symbol: string;
     stake: number;
@@ -875,15 +958,38 @@ export class DerivSessionBridge {
   }
 
   public async subscribeTicks(symbol: string): Promise<void> {
-    if (this.activeTickSubId) {
-      try {
-        await this.request({ forget: this.activeTickSubId }, 4000);
-      } catch {
-        // Ignore
+    await this.subscribeMultipleTicks([symbol]);
+  }
+
+  public async subscribeMultipleTicks(symbols: string[]): Promise<void> {
+    const cleanSymbols = Array.from(
+      new Set(
+        symbols
+          .map((s) => s.trim())
+          .filter((s) => /^[A-Za-z0-9_.-]{2,32}$/.test(s))
+      )
+    ).slice(0, 6);
+
+    if (cleanSymbols.length === 0) return;
+
+    // Unsubscribe any streams not in the target set
+    for (const [subSym, subId] of Array.from(this.tickSubscriptions.entries())) {
+      if (!cleanSymbols.includes(subSym)) {
+        try {
+          await this.request({ forget: subId }, 4000);
+        } catch {
+          // Ignore stale sub id
+        }
+        this.tickSubscriptions.delete(subSym);
       }
-      this.activeTickSubId = null;
     }
-    await this.request({ ticks: symbol, subscribe: 1 });
+
+    const toSubscribe = cleanSymbols.filter((sym) => !this.tickSubscriptions.has(sym));
+    await Promise.allSettled(
+      toSubscribe.map((sym) =>
+        this.request({ ticks: sym, subscribe: 1 }, 7000).catch(() => undefined)
+      )
+    );
   }
 }
 

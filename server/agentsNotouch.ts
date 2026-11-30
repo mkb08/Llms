@@ -67,7 +67,7 @@ export function evaluateAll20Agents(params: {
     fptProb: cell.fptSurvivalProb,
     yieldNorm: cell.yieldPct / 100,
   });
-  const infraOk = oauthValid && wsPingMs <= 120 && accountBalance >= stake;
+  const infraOk = oauthValid && wsPingMs <= 600 && accountBalance >= stake;
 
   const votes: AgentVote[] = [
     {

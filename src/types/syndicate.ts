@@ -190,10 +190,25 @@ export interface DebateMessage {
   message: string;
 }
 
+export interface MarketCandidateRank {
+  symbol: string;
+  tickCount: number;
+  volRatio: number;
+  bestBarrier: string;
+  bestDuration: string;
+  bestEvPct: number;
+  bestFptProb: number;
+  score: number;
+  councilVerdict: 'EXECUTE' | 'HOLD' | 'VETO' | 'RECON';
+  approvals: number;
+  selected: boolean;
+}
+
 export interface WarRoomStateSnapshot {
   running: boolean;
   settings: {
     symbol: string;
+    autoSelectMarket: boolean;
     stake: number;
     mode: WarRoomMode;
     maxTradesPerWindow: number;
@@ -204,6 +219,7 @@ export interface WarRoomStateSnapshot {
   recon: ReconSummary;
   latestMatrix: MatrixCellEvaluation[];
   latestVotes: AgentVote[];
+  marketRankings: MarketCandidateRank[];
   debateLog: DebateMessage[];
   tradesInCurrentWindow: number;
 }

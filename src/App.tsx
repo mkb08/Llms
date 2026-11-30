@@ -264,6 +264,8 @@ export default function App() {
                 sessionId={sessionId}
                 derivSnapshot={snapshot}
                 liveWarRoomState={liveWarRoomState}
+                onSnapshotUpdate={setSnapshot}
+                onNavigateToDeriv={() => setActiveTab('deriv')}
               />
             )}
           </div>

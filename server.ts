@@ -18,11 +18,10 @@ import {
 import { DATA_COLLECTOR } from './server/dataCollector.ts';
 import { LEARNING_ENGINE } from './server/selfLearningEngine.ts';
 import { evaluateAll20Agents } from './server/agentsNotouch.ts';
-import { WAR_ROOM_MANAGER } from './server/warRoomCouncil.ts';
+import { ensureBridgeTickIngestion, WAR_ROOM_MANAGER } from './server/warRoomCouncil.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
-const wiredTickBridges = new WeakSet<object>();
 
 function extractBearerSession(req: Request): string | null {
   const auth = req.headers.authorization || '';
@@ -337,25 +336,7 @@ async function startServer() {
         return;
       }
 
-      if (!wiredTickBridges.has(bridge)) {
-        wiredTickBridges.add(bridge);
-        bridge.subscribeListener((ev) => {
-          if (ev.type === 'tick' && ev.data && typeof ev.data === 'object') {
-            const tick = ev.data as Record<string, unknown>;
-            const sym = String(tick.symbol || '');
-            const quote = Number(tick.quote ?? 0);
-            const epoch = Number(tick.epoch ?? Date.now() / 1000);
-            if (sym && quote > 0) {
-              const { chrono, summary, closedWindow } = RECON_TRACKER.ingestTick(sym, quote, epoch);
-              DATA_COLLECTOR.recordTick(chrono.windowId, sym, epoch, quote, chrono.elapsedSec);
-              DATA_COLLECTOR.upsertWindowSummary(summary);
-              if (closedWindow) {
-                LEARNING_ENGINE.runCounterfactualReplay(closedWindow.windowId, closedWindow.symbol);
-              }
-            }
-          }
-        });
-      }
+      ensureBridgeTickIngestion(bridge);
 
       await bridge.subscribeTicks(symbol);
       res.json({ subscribed: symbol });
