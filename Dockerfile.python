@@ -1,0 +1,9 @@
+# Optional Python FastAPI Dockerfile for Cloud Run deployment of the Python Syndicate Engine
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY config.py deriv_oauth_and_ws.py brain_router.py window_clock_and_matrix.py data_collector.py self_learning_engine.py agents_notouch.py war_room_council.py app.py ./
+ENV PORT=8080
+EXPOSE 8080
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]

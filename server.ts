@@ -1,0 +1,516 @@
+import 'dotenv/config';
+import express, { Request, Response, NextFunction } from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import { WebSocketServer, WebSocket } from 'ws';
+import {
+  buildDerivOAuthUrl,
+  parseDerivOAuthInput,
+  SESSION_MANAGER,
+} from './server/derivService.ts';
+import { BRAIN_ROUTER, Last3MinEvaluationInput } from './server/brainRouter.ts';
+import {
+  evaluateMatrixCell,
+  getChronometerState,
+  MatrixCellEvaluation,
+  RECON_TRACKER,
+} from './server/windowMatrix.ts';
+import { DATA_COLLECTOR } from './server/dataCollector.ts';
+import { LEARNING_ENGINE } from './server/selfLearningEngine.ts';
+import { evaluateAll20Agents } from './server/agentsNotouch.ts';
+import { WAR_ROOM_MANAGER } from './server/warRoomCouncil.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+const wiredTickBridges = new WeakSet<object>();
+
+function extractBearerSession(req: Request): string | null {
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return null;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      status: 'ok',
+      phase: 4,
+      runtime: 'express-ws-vite',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/auth/deriv/url', (req: Request, res: Response) => {
+    const appId = typeof req.query.app_id === 'string' ? req.query.app_id.trim() : undefined;
+    const baseAppUrl = (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL')
+      ? process.env.APP_URL.replace(/\/$/, '')
+      : `${req.protocol}://${req.get('host')}`;
+    const redirectUri = `${baseAppUrl}/auth/callback`;
+    const url = buildDerivOAuthUrl({ appId, redirectUri });
+    res.json({
+      url,
+      redirectUri,
+      appId: appId || process.env.DERIV_APP_ID || '1089',
+    });
+  });
+
+  const handleOAuthCallback = async (req: Request, res: Response) => {
+    try {
+      const idx = req.originalUrl.indexOf('?');
+      const rawQuery = idx >= 0 ? req.originalUrl.slice(idx) : '';
+      if (!rawQuery) {
+        res.status(400).send('Missing Deriv OAuth callback query parameters.');
+        return;
+      }
+      const accounts = parseDerivOAuthInput(rawQuery);
+      const appId = typeof req.query.app_id === 'string' ? req.query.app_id : undefined;
+      const bridge = SESSION_MANAGER.createSession(appId);
+      const snapshot = await bridge.registerOAuthAccounts(accounts);
+      const oneTimeCode = SESSION_MANAGER.issueOneTimeCode(bridge.sessionId);
+
+      const postPayload = JSON.stringify({
+        type: 'DERIV_OAUTH_SUCCESS',
+        sessionId: bridge.sessionId,
+        snapshot,
+      });
+
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(`<!doctype html>
+<html lang="en">
+  <body style="font-family: system-ui, sans-serif; padding: 24px; background: #0f172a; color: #f8fafc;">
+    <p>Deriv authorization verified (${escapeHtml(snapshot.activeLoginid || '')}). Completing handshake...</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage(${postPayload}, '*');
+        window.close();
+      } else {
+        window.location.href = '/?oauth_code=${encodeURIComponent(oneTimeCode)}';
+      }
+    </script>
+  </body>
+</html>`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'OAuth callback error';
+      res.status(400).send(`Deriv OAuth Error: ${escapeHtml(message)}`);
+    }
+  };
+
+  app.get(['/auth/callback', '/auth/callback/'], (req: Request, res: Response) => {
+    void handleOAuthCallback(req, res);
+  });
+
+  app.post('/api/auth/deriv/exchange', (req: Request, res: Response) => {
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    if (!code) {
+      res.status(400).json({ error: 'Missing OAuth exchange code.' });
+      return;
+    }
+    const sessionId = SESSION_MANAGER.consumeOneTimeCode(code);
+    if (!sessionId) {
+      res.status(401).json({ error: 'OAuth exchange code expired or invalid.' });
+      return;
+    }
+    const bridge = SESSION_MANAGER.getSession(sessionId);
+    if (!bridge) {
+      res.status(404).json({ error: 'Session not found.' });
+      return;
+    }
+    res.json({ sessionId, snapshot: bridge.getSnapshot() });
+  });
+
+  app.post('/api/auth/deriv/fallback', async (req: Request, res: Response) => {
+    try {
+      const rawInput = typeof req.body?.redirectUrlOrToken === 'string' ? req.body.redirectUrlOrToken : '';
+      const appId = typeof req.body?.appId === 'string' ? req.body.appId.trim() : undefined;
+      const existingSessionId = extractBearerSession(req);
+      const accounts = parseDerivOAuthInput(rawInput);
+      const bridge = SESSION_MANAGER.getOrCreateSession(existingSessionId, appId);
+      if (appId) {
+        await bridge.connect(appId);
+      }
+      const snapshot = await bridge.registerOAuthAccounts(accounts);
+      res.json({ sessionId: bridge.sessionId, snapshot });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Fallback authentication failed.' });
+    }
+  });
+
+  const requireSession = (req: Request, res: Response, next: NextFunction) => {
+    const sid = extractBearerSession(req);
+    if (!sid) {
+      res.status(401).json({ error: 'Missing session authorization token.' });
+      return;
+    }
+    const bridge = SESSION_MANAGER.getSession(sid);
+    if (!bridge) {
+      res.status(401).json({ error: 'Session expired or not connected.' });
+      return;
+    }
+    (req as Request & { bridge: typeof bridge }).bridge = bridge;
+    next();
+  };
+
+  app.get('/api/deriv/snapshot', requireSession, (req: Request, res: Response) => {
+    const bridge = (req as Request & { bridge: ReturnType<typeof SESSION_MANAGER.createSession> }).bridge;
+    res.json(bridge.getSnapshot());
+  });
+
+  app.post('/api/deriv/switch-account', requireSession, async (req: Request, res: Response) => {
+    try {
+      const bridge = (req as Request & { bridge: ReturnType<typeof SESSION_MANAGER.createSession> }).bridge;
+      const loginid = typeof req.body?.loginid === 'string' ? req.body.loginid.trim() : '';
+      if (!loginid) {
+        res.status(400).json({ error: 'Missing target loginid.' });
+        return;
+      }
+      const snapshot = await bridge.switchAccount(loginid);
+      res.json({ snapshot });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Account switch failed.' });
+    }
+  });
+
+  app.get('/api/deriv/notouch-universe', requireSession, async (req: Request, res: Response) => {
+    try {
+      const bridge = (req as Request & { bridge: ReturnType<typeof SESSION_MANAGER.createSession> }).bridge;
+      const specs = await bridge.scanNotouchUniverse(18);
+      res.json({ contracts: specs });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to scan NOTOUCH universe.' });
+    }
+  });
+
+  app.post('/api/deriv/proposals', requireSession, async (req: Request, res: Response) => {
+    try {
+      const bridge = (req as Request & { bridge: ReturnType<typeof SESSION_MANAGER.createSession> }).bridge;
+      const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : '';
+      const stake = Number(req.body?.stake ?? 10);
+      const barriers = Array.isArray(req.body?.barriers)
+        ? (req.body.barriers as unknown[]).map((b) => String(b).trim()).filter(Boolean).slice(0, 8)
+        : [];
+      const durations = Array.isArray(req.body?.durations)
+        ? (req.body.durations as { duration: number; durationUnit: string }[]).slice(0, 4)
+        : [{ duration: 2, durationUnit: 'm' }];
+
+      if (!symbol || !/^[A-Za-z0-9_.-]{2,32}$/.test(symbol)) {
+        res.status(400).json({ error: 'Invalid Deriv symbol.' });
+        return;
+      }
+      if (Number.isNaN(stake) || stake < 0.35 || stake > 50000) {
+        res.status(400).json({ error: 'Stake must be between 0.35 and 50000.' });
+        return;
+      }
+      if (barriers.length === 0) {
+        res.status(400).json({ error: 'Provide at least one barrier offset.' });
+        return;
+      }
+
+      const quotes = await bridge.priceProposalMatrix({ symbol, stake, barriers, durations });
+      res.json({ quotes });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Proposal matrix failed.' });
+    }
+  });
+
+  app.post('/api/deriv/buy', requireSession, async (req: Request, res: Response) => {
+    try {
+      const bridge = (req as Request & { bridge: ReturnType<typeof SESSION_MANAGER.createSession> }).bridge;
+      const proposalId = typeof req.body?.proposalId === 'string' ? req.body.proposalId.trim() : '';
+      const maxPrice = Number(req.body?.maxPrice ?? 0);
+      if (!proposalId || Number.isNaN(maxPrice) || maxPrice <= 0) {
+        res.status(400).json({ error: 'Invalid proposalId or maxPrice.' });
+        return;
+      }
+      const bought = await bridge.buyContract(proposalId, maxPrice);
+      res.json({ buy: bought, snapshot: bridge.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Buy failed.' });
+    }
+  });
+
+  app.post('/api/deriv/sell', requireSession, async (req: Request, res: Response) => {
+    try {
+      const bridge = (req as Request & { bridge: ReturnType<typeof SESSION_MANAGER.createSession> }).bridge;
+      const contractId = Number(req.body?.contractId ?? 0);
+      const minPrice = Number(req.body?.minPrice ?? 0);
+      if (Number.isNaN(contractId) || contractId <= 0) {
+        res.status(400).json({ error: 'Invalid contractId.' });
+        return;
+      }
+      const sold = await bridge.sellContractEarly(contractId, Number.isNaN(minPrice) ? 0 : minPrice);
+      res.json({ sell: sold, snapshot: bridge.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Early sell failed.' });
+    }
+  });
+
+  app.post('/api/deriv/ticks/subscribe', requireSession, async (req: Request, res: Response) => {
+    try {
+      const bridge = (req as Request & { bridge: ReturnType<typeof SESSION_MANAGER.createSession> }).bridge;
+      const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : '';
+      if (!symbol || !/^[A-Za-z0-9_.-]{2,32}$/.test(symbol)) {
+        res.status(400).json({ error: 'Invalid symbol.' });
+        return;
+      }
+
+      if (!wiredTickBridges.has(bridge)) {
+        wiredTickBridges.add(bridge);
+        bridge.subscribeListener((ev) => {
+          if (ev.type === 'tick' && ev.data && typeof ev.data === 'object') {
+            const tick = ev.data as Record<string, unknown>;
+            const sym = String(tick.symbol || '');
+            const quote = Number(tick.quote ?? 0);
+            const epoch = Number(tick.epoch ?? Date.now() / 1000);
+            if (sym && quote > 0) {
+              const { chrono, summary, closedWindow } = RECON_TRACKER.ingestTick(sym, quote, epoch);
+              DATA_COLLECTOR.recordTick(chrono.windowId, sym, epoch, quote, chrono.elapsedSec);
+              DATA_COLLECTOR.upsertWindowSummary(summary);
+              if (closedWindow) {
+                LEARNING_ENGINE.runCounterfactualReplay(closedWindow.windowId, closedWindow.symbol);
+              }
+            }
+          }
+        });
+      }
+
+      await bridge.subscribeTicks(symbol);
+      res.json({ subscribed: symbol });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Tick subscription failed.' });
+    }
+  });
+
+  app.get('/api/matrix/chronometer', (req: Request, res: Response) => {
+    const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim() : 'R_100';
+    const chrono = getChronometerState();
+    const recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
+    res.json({ chrono, recon });
+  });
+
+  app.post('/api/matrix/evaluate', (req: Request, res: Response) => {
+    try {
+      const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : 'R_100';
+      const quotes = Array.isArray(req.body?.quotes)
+        ? (req.body.quotes as {
+            barrier: string;
+            duration: number;
+            durationUnit: string;
+            spot: number;
+            askPrice: number;
+            payout: number;
+          }[])
+        : [];
+      const chrono = getChronometerState();
+      const recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
+
+      const cells: MatrixCellEvaluation[] = quotes
+        .filter((q) => q && q.askPrice > 0 && q.payout > 0)
+        .map((q) => {
+          const direction = String(q.barrier).startsWith('+') ? 'UPPER' : 'LOWER';
+          const bucket = LEARNING_ENGINE.buildBucketKey(symbol, chrono.elapsedSec, direction, recon.volRatio);
+          const posterior = LEARNING_ENGINE.getPosterior(bucket);
+          const cell = evaluateMatrixCell({
+            chrono,
+            recon,
+            symbol,
+            barrier: String(q.barrier),
+            durationVal: Number(q.duration),
+            durationUnit: String(q.durationUnit),
+            spot: Number(q.spot || recon.currentPrice || 100),
+            askPrice: Number(q.askPrice),
+            payout: Number(q.payout),
+            posteriorProb: posterior.mean,
+          });
+          DATA_COLLECTOR.recordMatrixSnapshot({
+            windowId: cell.windowId,
+            symbol: cell.symbol,
+            elapsedSec: cell.elapsedSec,
+            durationStr: `${cell.durationVal}${cell.durationUnit}`,
+            durationSec: cell.durationSecEquiv,
+            barrier: cell.barrier,
+            direction: cell.direction,
+            spot: cell.spot,
+            askPrice: cell.askPrice,
+            payout: cell.payout,
+            yieldPct: cell.yieldPct,
+            fptProb: cell.fptSurvivalProb,
+            posteriorProb: cell.posteriorSurvivalProb,
+            evPct: cell.expectedValuePerDollar,
+            context: {
+              elapsedSec: cell.elapsedSec,
+              volRatio: recon.volRatio,
+              hurst: recon.hurstExponent,
+              fptProb: cell.fptSurvivalProb,
+              yieldNorm: cell.yieldPct / 100,
+            },
+          });
+          return cell;
+        })
+        .sort((a, b) => b.score - a.score);
+
+      res.json({ chrono, recon, cells });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Matrix evaluation error.' });
+    }
+  });
+
+  app.get('/api/learning/state', (_req: Request, res: Response) => {
+    res.json(LEARNING_ENGINE.getStateSummary());
+  });
+
+  app.post('/api/learning/replay', (req: Request, res: Response) => {
+    const chrono = getChronometerState();
+    const windowId = Number(req.body?.windowId || chrono.windowId);
+    const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : 'R_100';
+    const replay = LEARNING_ENGINE.runCounterfactualReplay(windowId, symbol);
+    res.json({ replay, state: LEARNING_ENGINE.getStateSummary() });
+  });
+
+  app.post('/api/agents/evaluate', (req: Request, res: Response) => {
+    try {
+      const cell = req.body?.cell as MatrixCellEvaluation | undefined;
+      const stake = Number(req.body?.stake ?? 10);
+      if (!cell || typeof cell.symbol !== 'string') {
+        res.status(400).json({ error: 'Missing MatrixCellEvaluation payload.' });
+        return;
+      }
+      const sid = extractBearerSession(req);
+      const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+      const snap = bridge?.getSnapshot();
+
+      const chrono = getChronometerState();
+      const recon = RECON_TRACKER.summarize(cell.symbol, chrono.windowId);
+      const evaluation = evaluateAll20Agents({
+        chrono,
+        recon,
+        cell,
+        wsPingMs: snap?.latencyMs ?? 42.0,
+        oauthValid: Boolean(snap?.connected && snap?.activeLoginid),
+        accountBalance: snap?.activeAccount?.balance ?? 0,
+        stake,
+      });
+
+      res.json({ chrono, recon, ...evaluation });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '20-Agent evaluation error.' });
+    }
+  });
+
+  app.get('/api/war-room/state', (req: Request, res: Response) => {
+    const sid = extractBearerSession(req);
+    const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+    const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
+    res.json(ctrl.getSnapshot());
+  });
+
+  app.post('/api/war-room/config', (req: Request, res: Response) => {
+    const sid = extractBearerSession(req);
+    const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+    const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
+    const next = ctrl.updateSettings(req.body ?? {});
+    res.json(next);
+  });
+
+  app.post('/api/war-room/pulse', async (req: Request, res: Response) => {
+    try {
+      const sid = extractBearerSession(req);
+      const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+      const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
+      const snap = await ctrl.runSingleCycle(true);
+      res.json(snap);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'War Room cycle failed.' });
+    }
+  });
+
+  app.get('/api/brain/diagnostics', (_req: Request, res: Response) => {
+    res.json(BRAIN_ROUTER.getDiagnostics());
+  });
+
+  app.post('/api/brain/test', async (req: Request, res: Response) => {
+    try {
+      const payload = req.body as Last3MinEvaluationInput;
+      const tier = req.body?.tier === 'fast' || req.body?.tier === 'deep' ? req.body.tier : 'tactical';
+      if (!payload || typeof payload.symbol !== 'string') {
+        res.status(400).json({ error: 'Invalid Last-3-Minutes evaluation payload.' });
+        return;
+      }
+      const outcome = await BRAIN_ROUTER.evaluateLast3MinCandidate(payload, tier);
+      res.json(outcome);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'BrainRouter evaluation error.' });
+    }
+  });
+
+  if (IS_PROD) {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('connection', (clientWs: WebSocket, req) => {
+    const reqUrl = new URL(req.url || '/ws', 'http://localhost');
+    const sessionId = reqUrl.searchParams.get('sessionId') || '';
+    const bridge = SESSION_MANAGER.getSession(sessionId);
+
+    if (!bridge) {
+      clientWs.send(JSON.stringify({ type: 'error', data: { message: 'Invalid or expired sessionId' } }));
+      clientWs.close();
+      return;
+    }
+
+    const warRoomCtrl = WAR_ROOM_MANAGER.getController(sessionId, bridge);
+    clientWs.send(JSON.stringify({ type: 'snapshot', data: bridge.getSnapshot() }));
+    clientWs.send(JSON.stringify({ type: 'war_room_state', data: warRoomCtrl.getSnapshot() }));
+
+    const unsubscribe = bridge.subscribeListener((event) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(event));
+      }
+    });
+
+    const unsubWarRoom = warRoomCtrl.subscribe((state) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ type: 'war_room_state', data: state }));
+      }
+    });
+
+    clientWs.on('close', () => {
+      unsubscribe();
+      unsubWarRoom();
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`NOTOUCH Syndicate Full System (Phases 1-4) listening on port ${PORT}`);
+  });
+}
+
+void startServer();

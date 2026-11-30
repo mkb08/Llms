@@ -1,0 +1,6 @@
+{
+  "name": "NOTOUCH 20-Agent Syndicate",
+  "description": "Autonomous 20-Agent Deriv NOTOUCH Quantitative Trading and Self-Learning Research Syndicate",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

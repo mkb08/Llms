@@ -1,0 +1,23 @@
+{
+  "framework": "vite",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "https://YOUR-CLOUD-RUN-SERVICE.a.run.app/api/$1"
+    },
+    {
+      "source": "/auth/callback",
+      "destination": "https://YOUR-CLOUD-RUN-SERVICE.a.run.app/auth/callback"
+    },
+    {
+      "source": "/auth/callback/",
+      "destination": "https://YOUR-CLOUD-RUN-SERVICE.a.run.app/auth/callback/"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}

@@ -1,0 +1,211 @@
+export interface DerivAccountPublic {
+  loginid: string;
+  currency: string;
+  isVirtual: boolean;
+  accountType: 'real' | 'demo' | 'pending';
+  balance: number;
+  landingCompany: string;
+  isActive: boolean;
+  hasToken: boolean;
+}
+
+export interface DerivSessionSnapshot {
+  connected: boolean;
+  appId: string;
+  latencyMs: number;
+  activeLoginid: string | null;
+  activeAccount: DerivAccountPublic | null;
+  accounts: DerivAccountPublic[];
+  openContracts: Record<string, unknown>[];
+  transactions: Record<string, unknown>[];
+  email?: string;
+  fullname?: string;
+}
+
+export interface NotouchContractSpec {
+  symbol: string;
+  displayName: string;
+  market: string;
+  submarket: string;
+  contractType: 'NOTOUCH';
+  barrierCategory: string;
+  barriers: number;
+  highBarrier?: string;
+  lowBarrier?: string;
+  barrier?: string;
+  minContractDuration: string;
+  maxContractDuration: string;
+  expiryType: string;
+}
+
+export interface ProposalQuote {
+  proposalId: string;
+  symbol: string;
+  barrier: string;
+  duration: number;
+  durationUnit: string;
+  askPrice: number;
+  payout: number;
+  netProfit: number;
+  yieldPct: number;
+  breakEvenWinProb: number;
+  spot: number;
+  longcode: string;
+  error?: string;
+}
+
+export interface BrainDiagnostics {
+  geminiSlotCount: number;
+  geminiAvailableSlots: number;
+  groqConfigured: boolean;
+  nvidiaConfigured: boolean;
+  models: {
+    fast: string;
+    tactical: string;
+    deep: string;
+  };
+  slots: {
+    slotId: string;
+    available: boolean;
+    cooldownRemainingSec: number;
+    totalCalls: number;
+    totalErrors: number;
+  }[];
+}
+
+export interface BrainEvaluationResponse {
+  provider: string;
+  model: string;
+  slotId: string;
+  result: {
+    verdict: 'EXECUTE' | 'WAIT' | 'VETO';
+    archetype: string;
+    expectedValue: number;
+    kellyFraction: number;
+    confidence: number;
+    rationale: string;
+    barrierRiskVector: string;
+  };
+}
+
+export interface ChronometerState {
+  windowId: number;
+  nowTs: number;
+  elapsedSec: number;
+  remainingSec: number;
+  phase: string;
+  executionGateOpen: boolean;
+  subWindowLabel: string;
+}
+
+export interface ReconSummary {
+  windowId: number;
+  symbol: string;
+  tickCount: number;
+  openPrice: number;
+  currentPrice: number;
+  reconHigh: number;
+  reconLow: number;
+  reconRange: number;
+  volRatio: number;
+  tickVelocity: number;
+  tickAcceleration: number;
+  driftPerSec: number;
+  hurstExponent: number;
+  sweptHighExhaustion: boolean;
+  sweptLowExhaustion: boolean;
+}
+
+export interface MatrixCellEvaluation {
+  windowId: number;
+  elapsedSec: number;
+  phase: string;
+  symbol: string;
+  durationVal: number;
+  durationUnit: string;
+  durationSecEquiv: number;
+  barrier: string;
+  direction: 'UPPER' | 'LOWER';
+  barrierDistance: number;
+  spot: number;
+  askPrice: number;
+  payout: number;
+  yieldPct: number;
+  breakEvenWinProb: number;
+  fptSurvivalProb: number;
+  posteriorSurvivalProb: number;
+  blendedSurvivalProb: number;
+  expectedValuePerDollar: number;
+  kellyFraction: number;
+  archetypeTag: string;
+  score: number;
+}
+
+export interface AgentVote {
+  agentId: number;
+  name: string;
+  specialty: string;
+  verdict: 'APPROVE' | 'HOLD' | 'VETO';
+  survivalProb: number;
+  confidence: number;
+  credibilityWeight: number;
+  argument: string;
+}
+
+export interface LearningStateSummary {
+  counts: {
+    windows: number;
+    ticks: number;
+    matrixSnapshots: number;
+    postMortems: number;
+  };
+  betaPriors: {
+    bucketKey: string;
+    alpha: number;
+    beta: number;
+    samples: number;
+    mean: number;
+    lowerCredibleBound: number;
+  }[];
+  agentWeights: Record<number, number>;
+  vetoRules: {
+    ruleId: string;
+    description: string;
+    touchRate: number;
+    supportCount: number;
+  }[];
+  recentLessons: string[];
+}
+
+export type WarRoomMode = 'STANDBY' | 'SHADOW' | 'AUTONOMOUS';
+
+export interface DebateMessage {
+  id: string;
+  timestamp: number;
+  windowId: number;
+  elapsedSec: number;
+  agentId: number;
+  speaker: string;
+  verdict: string;
+  message: string;
+}
+
+export interface WarRoomStateSnapshot {
+  running: boolean;
+  settings: {
+    symbol: string;
+    stake: number;
+    mode: WarRoomMode;
+    maxTradesPerWindow: number;
+    takeProfitRatio: number;
+    rescueDistanceRatio: number;
+  };
+  chrono: ChronometerState;
+  recon: ReconSummary;
+  latestMatrix: MatrixCellEvaluation[];
+  latestVotes: AgentVote[];
+  debateLog: DebateMessage[];
+  tradesInCurrentWindow: number;
+}
+
+export type WorkspaceTab = 'overview' | 'warroom' | 'deriv' | 'matrix' | 'council' | 'deploy';

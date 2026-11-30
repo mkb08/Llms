@@ -1,0 +1,297 @@
+import { useEffect, useRef, useState } from 'react';
+import { Moon, Sun } from 'lucide-react';
+import { OverviewSection } from './components/OverviewSection';
+import { WarRoomSection } from './components/WarRoomSection';
+import { DerivBridgeSection } from './components/DerivBridgeSection';
+import { SyndicateMatrixSection } from './components/SyndicateMatrixSection';
+import { LearningCouncilSection } from './components/LearningCouncilSection';
+import { BrainRouterSection } from './components/BrainRouterSection';
+import { DeploymentSection } from './components/DeploymentSection';
+import {
+  DerivSessionSnapshot,
+  WarRoomStateSnapshot,
+  WorkspaceTab,
+} from './types/syndicate';
+
+const NAV_ITEMS: { id: WorkspaceTab; label: string }[] = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'warroom', label: 'War Room' },
+  { id: 'deriv', label: 'Deriv Bridge' },
+  { id: 'council', label: 'Learning & Brain' },
+  { id: 'deploy', label: 'Deployment' },
+];
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
+  const [warRoomSubTab, setWarRoomSubTab] = useState<'live' | 'matrix'>('live');
+  const [councilSubTab, setCouncilSubTab] = useState<'council' | 'brain'>('council');
+  const [darkMode, setDarkMode] = useState(false);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<DerivSessionSnapshot | null>(null);
+  const [liveWarRoomState, setLiveWarRoomState] = useState<WarRoomStateSnapshot | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const oauthCode = url.searchParams.get('oauth_code');
+    if (oauthCode) {
+      url.searchParams.delete('oauth_code');
+      window.history.replaceState({}, '', url.pathname + url.search);
+      void (async () => {
+        const res = await fetch('/api/auth/deriv/exchange', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: oauthCode }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { sessionId: string; snapshot: DerivSessionSnapshot };
+          setSessionId(data.sessionId);
+          setSnapshot(data.snapshot);
+          setActiveTab('deriv');
+        }
+      })();
+    }
+  }, []);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const origin = event.origin;
+      if (
+        !origin.endsWith('.run.app') &&
+        !origin.includes('localhost') &&
+        !origin.includes('127.0.0.1') &&
+        origin !== window.location.origin
+      ) {
+        return;
+      }
+      if (event.data?.type === 'DERIV_OAUTH_SUCCESS' && event.data.sessionId) {
+        setSessionId(String(event.data.sessionId));
+        if (event.data.snapshot) {
+          setSnapshot(event.data.snapshot as DerivSessionSnapshot);
+        }
+        setActiveTab('deriv');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws?sessionId=${encodeURIComponent(sessionId)}`;
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
+
+    ws.onmessage = (msg) => {
+      try {
+        const parsed = JSON.parse(msg.data) as { type: string; data: unknown };
+        if (parsed.type === 'snapshot' && parsed.data) {
+          setSnapshot(parsed.data as DerivSessionSnapshot);
+        } else if (parsed.type === 'war_room_state' && parsed.data) {
+          setLiveWarRoomState(parsed.data as WarRoomStateSnapshot);
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    return () => {
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [sessionId]);
+
+  const primaryCtaLabel = snapshot?.activeAccount
+    ? `${snapshot.activeAccount.loginid} · ${snapshot.activeAccount.balance.toFixed(2)} ${snapshot.activeAccount.currency}`
+    : 'Connect Deriv';
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {/* Strict 3-Zone Top Bar Contract */}
+      <header className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+          <button
+            type="button"
+            onClick={() => setActiveTab('overview')}
+            className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            NOTOUCH Syndicate
+          </button>
+
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+            {NAV_ITEMS.map((item) => {
+              const isActive =
+                activeTab === item.id || (item.id === 'warroom' && activeTab === 'matrix');
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isActive
+                      ? 'border-slate-900 text-slate-900 dark:border-slate-100 dark:text-slate-50'
+                      : 'border-transparent text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveTab('deriv')}
+              className="px-4 py-2 text-xs font-semibold font-mono tabular-nums rounded-lg bg-slate-900 text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {primaryCtaLabel}
+            </button>
+          </div>
+        </div>
+
+        <div className="md:hidden border-t border-slate-200 dark:border-slate-800 px-4 py-2 flex items-center gap-4 overflow-x-auto text-xs font-medium">
+          {NAV_ITEMS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`whitespace-nowrap shrink-0 py-1 ${
+                activeTab === item.id
+                  ? 'text-slate-900 dark:text-slate-50 font-semibold'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950">
+        <div className="max-w-7xl mx-auto px-6 py-2.5 flex items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
+          <div>
+            Phases 1–4 Active ·{' '}
+            {snapshot?.connected
+              ? `Deriv WS Live (${snapshot.latencyMs.toFixed(1)} ms)`
+              : 'Deriv WS Disconnected'}
+          </div>
+          <button
+            type="button"
+            onClick={() => setDarkMode((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap shrink-0"
+          >
+            {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            {darkMode ? 'Light Surface' : 'Dark Surface'}
+          </button>
+        </div>
+      </div>
+
+      <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-8">
+        {activeTab === 'overview' && (
+          <OverviewSection snapshot={snapshot} onNavigate={setActiveTab} />
+        )}
+
+        {(activeTab === 'warroom' || activeTab === 'matrix') && (
+          <div className="space-y-6">
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setWarRoomSubTab('live');
+                  setActiveTab('warroom');
+                }}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  warRoomSubTab === 'live' && activeTab === 'warroom'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Live War Room & Heatmap
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWarRoomSubTab('matrix');
+                  setActiveTab('matrix');
+                }}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  warRoomSubTab === 'matrix' || activeTab === 'matrix'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Config Matrix & 20-Agent Bench
+              </button>
+            </div>
+
+            {warRoomSubTab === 'matrix' || activeTab === 'matrix' ? (
+              <SyndicateMatrixSection sessionId={sessionId} />
+            ) : (
+              <WarRoomSection
+                sessionId={sessionId}
+                derivSnapshot={snapshot}
+                liveWarRoomState={liveWarRoomState}
+              />
+            )}
+          </div>
+        )}
+
+        {activeTab === 'deriv' && (
+          <DerivBridgeSection
+            sessionId={sessionId}
+            snapshot={snapshot}
+            onAuthenticated={(sid, snap) => {
+              setSessionId(sid);
+              setSnapshot(snap);
+            }}
+            onSnapshotUpdate={setSnapshot}
+          />
+        )}
+
+        {activeTab === 'council' && (
+          <div className="space-y-6">
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setCouncilSubTab('council')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  councilSubTab === 'council'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Self-Learning Council (7 Methods)
+              </button>
+              <button
+                type="button"
+                onClick={() => setCouncilSubTab('brain')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  councilSubTab === 'brain'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Cognitive Brain Router & Schema Test
+              </button>
+            </div>
+
+            {councilSubTab === 'council' ? <LearningCouncilSection /> : <BrainRouterSection />}
+          </div>
+        )}
+
+        {activeTab === 'deploy' && <DeploymentSection />}
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,692 @@
+import { FormEvent, useState } from 'react';
+import {
+  ArrowLeftRight,
+  ExternalLink,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  TrendingUp,
+} from 'lucide-react';
+import {
+  DerivSessionSnapshot,
+  NotouchContractSpec,
+  ProposalQuote,
+} from '../types/syndicate';
+
+interface DerivBridgeSectionProps {
+  sessionId: string | null;
+  snapshot: DerivSessionSnapshot | null;
+  onAuthenticated: (sessionId: string, snapshot: DerivSessionSnapshot) => void;
+  onSnapshotUpdate: (snapshot: DerivSessionSnapshot) => void;
+}
+
+export function DerivBridgeSection({
+  sessionId,
+  snapshot,
+  onAuthenticated,
+  onSnapshotUpdate,
+}: DerivBridgeSectionProps) {
+  const [appId, setAppId] = useState('1089');
+  const [fallbackInput, setFallbackInput] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [switchBusyId, setSwitchBusyId] = useState<string | null>(null);
+
+  const [universe, setUniverse] = useState<NotouchContractSpec[]>([]);
+  const [scanBusy, setScanBusy] = useState(false);
+  const [selectedSymbol, setSelectedSymbol] = useState('R_100');
+  const [stake, setStake] = useState('10');
+  const [barriersCsv, setBarriersCsv] = useState('+2.5,-2.5,+3.5,-3.5');
+  const [durationVal, setDurationVal] = useState('2');
+  const [durationUnit, setDurationUnit] = useState('m');
+  const [quotes, setQuotes] = useState<ProposalQuote[]>([]);
+  const [quoteBusy, setQuoteBusy] = useState(false);
+  const [tradeFeedback, setTradeFeedback] = useState<string | null>(null);
+
+  const handleDerivPopupLogin = async () => {
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      const res = await fetch(`/api/auth/deriv/url?app_id=${encodeURIComponent(appId.trim() || '1089')}`);
+      const data = (await res.json()) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || 'Failed to construct Deriv OAuth URL.');
+      }
+      const popup = window.open(data.url, 'deriv_oauth_popup', 'width=640,height=740');
+      if (!popup) {
+        throw new Error('Popup blocked by browser. Allow popups or use the Redirect URL / Token Fallback below.');
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'OAuth launch failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleFallbackSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+
+      const res = await fetch('/api/auth/deriv/fallback', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          redirectUrlOrToken: fallbackInput,
+          appId: appId.trim() || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        sessionId?: string;
+        snapshot?: DerivSessionSnapshot;
+        error?: string;
+      };
+      if (!res.ok || !data.sessionId || !data.snapshot) {
+        throw new Error(data.error || 'Fallback authentication failed.');
+      }
+      setFallbackInput('');
+      onAuthenticated(data.sessionId, data.snapshot);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Fallback error.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSwitchAccount = async (loginid: string) => {
+    if (!sessionId) return;
+    setAuthError(null);
+    setSwitchBusyId(loginid);
+    try {
+      const res = await fetch('/api/deriv/switch-account', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionId}`,
+        },
+        body: JSON.stringify({ loginid }),
+      });
+      const data = (await res.json()) as { snapshot?: DerivSessionSnapshot; error?: string };
+      if (!res.ok || !data.snapshot) {
+        throw new Error(data.error || 'Account switch failed.');
+      }
+      onSnapshotUpdate(data.snapshot);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Failed to switch account.');
+    } finally {
+      setSwitchBusyId(null);
+    }
+  };
+
+  const handleScanUniverse = async () => {
+    if (!sessionId) return;
+    setScanBusy(true);
+    setTradeFeedback(null);
+    try {
+      const res = await fetch('/api/deriv/notouch-universe', {
+        headers: { Authorization: `Bearer ${sessionId}` },
+      });
+      const data = (await res.json()) as { contracts?: NotouchContractSpec[]; error?: string };
+      if (!res.ok || !data.contracts) {
+        throw new Error(data.error || 'Failed to scan active NOTOUCH symbols.');
+      }
+      setUniverse(data.contracts);
+      if (data.contracts.length > 0) {
+        const first = data.contracts[0];
+        setSelectedSymbol(first.symbol);
+        if (first.barrier) {
+          const val = first.barrier.replace(/^[+-]/, '');
+          setBarriersCsv(`+${val},-${val}`);
+        }
+      }
+    } catch (err) {
+      setTradeFeedback(err instanceof Error ? err.message : 'Universe scan failed.');
+    } finally {
+      setScanBusy(false);
+    }
+  };
+
+  const handlePriceMatrix = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!sessionId) return;
+    setQuoteBusy(true);
+    setTradeFeedback(null);
+    try {
+      const barriers = barriersCsv
+        .split(',')
+        .map((b) => b.trim())
+        .filter(Boolean);
+      const res = await fetch('/api/deriv/proposals', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionId}`,
+        },
+        body: JSON.stringify({
+          symbol: selectedSymbol,
+          stake: Number(stake),
+          barriers,
+          durations: [{ duration: Number(durationVal), durationUnit }],
+        }),
+      });
+      const data = (await res.json()) as { quotes?: ProposalQuote[]; error?: string };
+      if (!res.ok || !data.quotes) {
+        throw new Error(data.error || 'Proposal matrix failed.');
+      }
+      setQuotes(data.quotes);
+    } catch (err) {
+      setTradeFeedback(err instanceof Error ? err.message : 'Proposal pricing failed.');
+    } finally {
+      setQuoteBusy(false);
+    }
+  };
+
+  const handleBuyProposal = async (quote: ProposalQuote) => {
+    if (!sessionId || !quote.proposalId) return;
+    setTradeFeedback(null);
+    try {
+      const res = await fetch('/api/deriv/buy', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionId}`,
+        },
+        body: JSON.stringify({
+          proposalId: quote.proposalId,
+          maxPrice: quote.askPrice,
+        }),
+      });
+      const data = (await res.json()) as {
+        buy?: Record<string, unknown>;
+        snapshot?: DerivSessionSnapshot;
+        error?: string;
+      };
+      if (!res.ok || !data.buy) {
+        throw new Error(data.error || 'Buy execution rejected.');
+      }
+      if (data.snapshot) onSnapshotUpdate(data.snapshot);
+      setTradeFeedback(
+        `Executed NOTOUCH Contract #${String(data.buy.contract_id)} on ${quote.symbol} (${quote.barrier})`
+      );
+    } catch (err) {
+      setTradeFeedback(err instanceof Error ? err.message : 'Execution error.');
+    }
+  };
+
+  const handleSellEarly = async (contractId: number) => {
+    if (!sessionId) return;
+    setTradeFeedback(null);
+    try {
+      const res = await fetch('/api/deriv/sell', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionId}`,
+        },
+        body: JSON.stringify({ contractId, minPrice: 0 }),
+      });
+      const data = (await res.json()) as {
+        sell?: Record<string, unknown>;
+        snapshot?: DerivSessionSnapshot;
+        error?: string;
+      };
+      if (!res.ok || !data.sell) {
+        throw new Error(data.error || 'Early sell failed.');
+      }
+      if (data.snapshot) onSnapshotUpdate(data.snapshot);
+      setTradeFeedback(
+        `Best Way Out Early Sell complete for Contract #${contractId} · Sold @ ${String(data.sell.sold_for ?? '')}`
+      );
+    } catch (err) {
+      setTradeFeedback(err instanceof Error ? err.message : 'Sell error.');
+    }
+  };
+
+  return (
+    <div className="space-y-8">
+      {/* OAuth 2.0 & Fallback Authentication Panel */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <div className="lg:col-span-5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-5 flex flex-col justify-between">
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Official Deriv OAuth 2.0 · WebSocket v3
+            </p>
+            <h2 className="text-xl font-semibold text-slate-900 dark:text-slate-50">
+              Connect Deriv Real & Demo Accounts
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Sign in via official Deriv OAuth 2.0 to discover all linked Real (CR/MF) and Demo (VRTC) accounts and stream live balance, portfolio, and transaction updates.
+            </p>
+          </div>
+
+          <div className="space-y-3">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Deriv App ID (Public Client Identifier)
+              </span>
+              <input
+                type="text"
+                value={appId}
+                onChange={(e) => setAppId(e.target.value)}
+                placeholder="1089"
+                className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-300"
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={() => void handleDerivPopupLogin()}
+              disabled={authBusy}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <ExternalLink className="w-4 h-4" />
+              Sign in with Deriv
+            </button>
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => void handleFallbackSubmit(e)}
+          className="lg:col-span-7 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-4 flex flex-col justify-between"
+        >
+          <div className="space-y-1.5">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Paste OAuth Redirect URL / Token Fallback
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              If your Deriv App ID has a registered redirect_uri pointing elsewhere, paste the full redirected browser URL (?acct1=CR...&amp;token1=a1-...&amp;cur1=USD&amp;acct2=VRTC...) or a Deriv API token below. All linked accounts are extracted automatically.
+            </p>
+          </div>
+
+          <textarea
+            rows={3}
+            value={fallbackInput}
+            onChange={(e) => setFallbackInput(e.target.value)}
+            placeholder="https://your-redirect-uri/?acct1=CR12345&token1=a1-xxxx&cur1=USD&acct2=VRTC67890&token2=a1-yyyy&cur2=USD"
+            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-300"
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Tokens stay exclusively in server session memory and never touch localStorage.
+            </span>
+            <button
+              type="submit"
+              disabled={authBusy || !fallbackInput.trim()}
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {authBusy ? 'Authorizing...' : 'Extract Accounts & Connect'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {authError && (
+        <div className="border border-rose-300 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 rounded-lg px-4 py-3 text-xs font-medium">
+          {authError}
+        </div>
+      )}
+
+      {/* Account Switcher & Session Telemetry */}
+      <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Real & Demo Account Switcher
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {snapshot?.connected
+                ? `Connected · App ID ${snapshot.appId} · WebSocket RTT ${snapshot.latencyMs.toFixed(1)} ms`
+                : 'Not yet authenticated · Sign in above to discover CR/MF Real and VRTC Demo accounts'}
+            </p>
+          </div>
+          {snapshot?.activeAccount && (
+            <div className="text-right">
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Active ({snapshot.activeAccount.isVirtual ? 'Demo' : 'Real'})
+              </div>
+              <div className="text-sm font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+                {snapshot.activeAccount.loginid} · {snapshot.activeAccount.balance.toFixed(2)}{' '}
+                {snapshot.activeAccount.currency}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {snapshot && snapshot.accounts.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-950/40">
+                  <th className="py-3 px-4">Login ID</th>
+                  <th className="py-3 px-4">Class</th>
+                  <th className="py-3 px-4">Currency</th>
+                  <th className="py-3 px-4 text-right">Live Balance</th>
+                  <th className="py-3 px-4 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                {snapshot.accounts.map((acc) => (
+                  <tr key={acc.loginid} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="py-3 px-4 font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {acc.loginid}
+                    </td>
+                    <td className="py-3 px-4">
+                      <span
+                        className={
+                          acc.isVirtual
+                            ? 'font-medium text-amber-600 dark:text-amber-400'
+                            : 'font-medium text-emerald-600 dark:text-emerald-400'
+                        }
+                      >
+                        {acc.isVirtual ? 'Demo (VRTC)' : 'Real (CR/MF)'}
+                      </span>
+                      {acc.landingCompany ? ` · ${acc.landingCompany}` : ''}
+                    </td>
+                    <td className="py-3 px-4 font-mono">{acc.currency}</td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums font-medium">
+                      {acc.balance.toFixed(2)}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      {acc.isActive ? (
+                        <span className="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400">
+                          <ShieldCheck className="w-3.5 h-3.5" /> Active
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!acc.hasToken || switchBusyId === acc.loginid}
+                          onClick={() => void handleSwitchAccount(acc.loginid)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                        >
+                          <ArrowLeftRight className="w-3 h-3" />
+                          {switchBusyId === acc.loginid ? 'Switching...' : 'Switch'}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            No Deriv accounts connected yet. Use Sign in with Deriv or Paste OAuth Redirect URL above.
+          </div>
+        )}
+      </section>
+
+      {/* NOTOUCH Universe Scanner & Proposal Matrix */}
+      {sessionId && (
+        <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                Live NOTOUCH Discovery & Concurrent Proposal Matrix
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Queries Deriv contracts_for for NOTOUCH contracts and streams concurrent proposal payout yields
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleScanUniverse()}
+              disabled={scanBusy}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Search className="w-3.5 h-3.5" />
+              {scanBusy ? 'Scanning Markets...' : 'Scan NOTOUCH Markets'}
+            </button>
+          </div>
+
+          <form onSubmit={(e) => void handlePriceMatrix(e)} className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-300">Symbol</span>
+              {universe.length > 0 ? (
+                <select
+                  value={selectedSymbol}
+                  onChange={(e) => setSelectedSymbol(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                >
+                  {Array.from(new Map(universe.map((u) => [u.symbol, u])).values()).map((u) => (
+                    <option key={u.symbol} value={u.symbol}>
+                      {u.symbol} · {u.displayName}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={selectedSymbol}
+                  onChange={(e) => setSelectedSymbol(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                />
+              )}
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-300">Stake</span>
+              <input
+                type="number"
+                step="0.5"
+                min="0.35"
+                value={stake}
+                onChange={(e) => setStake(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-300">Duration</span>
+              <div className="flex gap-1.5">
+                <input
+                  type="number"
+                  min="1"
+                  value={durationVal}
+                  onChange={(e) => setDurationVal(e.target.value)}
+                  className="w-20 px-2.5 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                />
+                <select
+                  value={durationUnit}
+                  onChange={(e) => setDurationUnit(e.target.value)}
+                  className="flex-1 px-2.5 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                >
+                  <option value="m">Minutes (m)</option>
+                  <option value="s">Seconds (s)</option>
+                  <option value="t">Ticks (t)</option>
+                </select>
+              </div>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-300">Barrier Offsets (CSV)</span>
+              <input
+                type="text"
+                value={barriersCsv}
+                onChange={(e) => setBarriersCsv(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              />
+            </label>
+
+            <button
+              type="submit"
+              disabled={quoteBusy}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${quoteBusy ? 'animate-spin' : ''}`} />
+              {quoteBusy ? 'Pricing...' : 'Price Proposals'}
+            </button>
+          </form>
+
+          {tradeFeedback && (
+            <div className="border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-4 py-2.5 rounded-lg text-xs font-medium text-slate-800 dark:text-slate-200">
+              {tradeFeedback}
+            </div>
+          )}
+
+          {quotes.length > 0 && (
+            <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 text-slate-500 dark:text-slate-400">
+                    <th className="py-2.5 px-3">Barrier</th>
+                    <th className="py-2.5 px-3">Duration</th>
+                    <th className="py-2.5 px-3 text-right">Spot</th>
+                    <th className="py-2.5 px-3 text-right">Ask</th>
+                    <th className="py-2.5 px-3 text-right">Payout</th>
+                    <th className="py-2.5 px-3 text-right">Yield %</th>
+                    <th className="py-2.5 px-3 text-right">Break-Even P(Surv)</th>
+                    <th className="py-2.5 px-3 text-right">Execute</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {quotes.map((q, idx) => (
+                    <tr key={`${q.barrier}-${idx}`}>
+                      <td className="py-2.5 px-3 font-mono font-semibold">{q.barrier}</td>
+                      <td className="py-2.5 px-3 font-mono">
+                        {q.duration}
+                        {q.durationUnit}
+                      </td>
+                      {q.error ? (
+                        <td colSpan={6} className="py-2.5 px-3 text-rose-600 dark:text-rose-400">
+                          {q.error}
+                        </td>
+                      ) : (
+                        <>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">{q.spot}</td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">{q.askPrice.toFixed(2)}</td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">{q.payout.toFixed(2)}</td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-semibold">
+                            +{q.yieldPct.toFixed(2)}%
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                            {(q.breakEvenWinProb * 100).toFixed(2)}%
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => void handleBuyProposal(q)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer whitespace-nowrap"
+                            >
+                              <TrendingUp className="w-3 h-3" /> Buy
+                            </button>
+                          </td>
+                        </>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Official Deriv Position Mirror & Transaction Feed */}
+      {snapshot && (
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                Open Positions Mirror (proposal_open_contract)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Synchronized live with Deriv.com Trader’s Hub · Supports Agent 16 Best Way Out early sell
+              </p>
+            </div>
+            {snapshot.openContracts.length > 0 ? (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                {snapshot.openContracts.map((c) => {
+                  const cid = Number(c.contract_id);
+                  const profit = Number(c.profit ?? 0);
+                  const isValidSell = Number(c.is_valid_to_sell ?? 0) === 1;
+                  return (
+                    <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
+                      <div className="space-y-1">
+                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                          #{cid} · {String(c.underlying || c.symbol || '')} · {String(c.contract_type || 'NOTOUCH')}
+                        </div>
+                        <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          Barrier: {String(c.barrier || '-')} · Buy: {Number(c.buy_price ?? 0).toFixed(2)} · Bid:{' '}
+                          {Number(c.bid_price ?? 0).toFixed(2)}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span
+                          className={`font-mono font-semibold tabular-nums ${
+                            profit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {profit >= 0 ? '+' : ''}
+                          {profit.toFixed(2)}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!isValidSell}
+                          onClick={() => void handleSellEarly(cid)}
+                          className="px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                        >
+                          Sell Early
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                No open contracts on {snapshot.activeLoginid || 'active account'}. Trades opened here or on Deriv.com appear instantaneously.
+              </div>
+            )}
+          </div>
+
+          <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                Live Transaction Stream (transaction)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Real-time buys, early sells, and settlements synced from Deriv WebSocket v3
+              </p>
+            </div>
+            {snapshot.transactions.length > 0 ? (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
+                {snapshot.transactions.slice(0, 15).map((tx, idx) => {
+                  const amount = Number(tx.amount ?? 0);
+                  return (
+                    <div key={`${String(tx.transaction_id ?? idx)}`} className="p-3.5 flex items-center justify-between gap-4 text-xs">
+                      <div>
+                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                          {String(tx.action || '').toUpperCase()} · #{String(tx.contract_id || tx.transaction_id || '')}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {String(tx.longcode || tx.shortcode || '')}
+                        </div>
+                      </div>
+                      <div className="text-right font-mono tabular-nums shrink-0">
+                        <div className={amount >= 0 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-700 dark:text-slate-300 font-semibold'}>
+                          {amount >= 0 ? '+' : ''}
+                          {amount.toFixed(2)}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Bal: {Number(tx.balance_after ?? 0).toFixed(2)}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                Waiting for live account transactions.
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
