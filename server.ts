@@ -42,6 +42,8 @@ function escapeHtml(text: string): string {
 }
 
 async function startServer() {
+  await LEARNING_ENGINE.init();
+
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '1mb' }));
@@ -51,15 +53,18 @@ async function startServer() {
       status: 'ok',
       phase: 4,
       runtime: 'express-ws-vite',
+      database: DATA_COLLECTOR.getStorageMode(),
       timestamp: new Date().toISOString(),
     });
   });
 
   app.get('/api/auth/deriv/url', (req: Request, res: Response) => {
     const appId = typeof req.query.app_id === 'string' ? req.query.app_id.trim() : undefined;
+    const forwardedHost = req.get('x-forwarded-host') || req.get('host');
+    const forwardedProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
     const baseAppUrl = (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL')
       ? process.env.APP_URL.replace(/\/$/, '')
-      : `${req.protocol}://${req.get('host')}`;
+      : `${forwardedProto}://${forwardedHost}`;
     const redirectUri = `${baseAppUrl}/auth/callback`;
     const url = buildDerivOAuthUrl({ appId, redirectUri });
     res.json({
@@ -373,11 +378,11 @@ async function startServer() {
     res.json(LEARNING_ENGINE.getStateSummary());
   });
 
-  app.post('/api/learning/replay', (req: Request, res: Response) => {
+  app.post('/api/learning/replay', async (req: Request, res: Response) => {
     const chrono = getChronometerState();
     const windowId = Number(req.body?.windowId || chrono.windowId);
     const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : 'R_100';
-    const replay = LEARNING_ENGINE.runCounterfactualReplay(windowId, symbol);
+    const replay = await LEARNING_ENGINE.runCounterfactualReplayAsync(windowId, symbol);
     res.json({ replay, state: LEARNING_ENGINE.getStateSummary() });
   });
 

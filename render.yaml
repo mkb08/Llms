@@ -11,6 +11,8 @@ services:
         value: 10000
       - key: DERIV_APP_ID
         value: "1089"
+      - key: DATABASE_URL
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: APP_URL

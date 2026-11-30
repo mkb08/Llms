@@ -47,10 +47,10 @@ export function DeploymentSection() {
       {/* Free Backend Options */}
       <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-5 space-y-2">
-          <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Option 1 · Easiest on Phone</div>
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Render.com Free Web Service</h3>
+          <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Option 1 · Render + Neon (Recommended)</div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Render Free + Neon Postgres</h3>
           <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-            Includes render.yaml in this repo. Connect GitHub (mkb08/Llms), pick Free plan, add GEMINI_API_KEY + DERIV_APP_ID, and deploy in 2 taps.
+            Connect GitHub (mkb08/Llms) via render.yaml Blueprint, pick Free plan + same region as Neon, and paste DATABASE_URL, GEMINI_API_KEY, and DERIV_APP_ID.
           </p>
         </div>
         <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-5 space-y-2">

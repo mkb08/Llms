@@ -40,6 +40,15 @@ export class SelfLearningEngine {
     for (let i = 1; i <= 20; i++) {
       this.agentWeights.set(i, 1 / 20);
     }
+    this.loadHydratedState();
+  }
+
+  public async init(): Promise<void> {
+    await DATA_COLLECTOR.init();
+    this.loadHydratedState();
+  }
+
+  private loadHydratedState(): void {
     try {
       for (const row of DATA_COLLECTOR.loadAllBetaPriors()) {
         this.betaPriors.set(row.bucket_key, {
@@ -48,10 +57,17 @@ export class SelfLearningEngine {
           samples: row.samples,
         });
       }
+      for (const w of DATA_COLLECTOR.loadAllAgentWeights()) {
+        this.agentWeights.set(w.agent_id, w.weight);
+      }
+      const loadedLessons: string[] = [];
       for (const pm of DATA_COLLECTOR.getRecentPostMortems(10)) {
         if (typeof pm.lesson_summary === 'string') {
-          this.recentLessons.push(pm.lesson_summary);
+          loadedLessons.push(pm.lesson_summary);
         }
+      }
+      if (loadedLessons.length > 0) {
+        this.recentLessons = loadedLessons;
       }
     } catch {
       // Fresh database
@@ -178,7 +194,10 @@ export class SelfLearningEngine {
     const floored = raw.map((v) => Math.max(minW, v / sum));
     const normSum = floored.reduce((a, b) => a + b, 0);
     floored.forEach((v, idx) => {
-      this.agentWeights.set(idx + 1, Number((v / normSum).toFixed(5)));
+      const agentId = idx + 1;
+      const weight = Number((v / normSum).toFixed(5));
+      this.agentWeights.set(agentId, weight);
+      DATA_COLLECTOR.saveAgentWeight(agentId, `Agent ${agentId}`, weight, 1);
     });
   }
 
@@ -198,6 +217,11 @@ export class SelfLearningEngine {
       }
     }
     return triggers;
+  }
+
+  public async runCounterfactualReplayAsync(windowId: number, symbol: string) {
+    await DATA_COLLECTOR.syncWindowFromPostgres(windowId, symbol);
+    return this.runCounterfactualReplay(windowId, symbol);
   }
 
   public runCounterfactualReplay(windowId: number, symbol: string): {
@@ -293,6 +317,7 @@ export class SelfLearningEngine {
   public getStateSummary() {
     const counts = DATA_COLLECTOR.getCounts();
     return {
+      storageMode: DATA_COLLECTOR.getStorageMode(),
       counts,
       betaPriors: Array.from(this.betaPriors.keys()).map((k) => this.getPosterior(k)),
       agentWeights: this.getAgentWeights(),

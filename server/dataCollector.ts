@@ -1,18 +1,45 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Pool } from 'pg';
+
+export interface DbCounts {
+  windows: number;
+  ticks: number;
+  matrixSnapshots: number;
+  postMortems: number;
+}
 
 export class SyndicateDataCollector {
   private db: DatabaseSync;
+  private pgPool: Pool | null = null;
+  private pgReady = false;
+  private initPromise: Promise<void> | null = null;
+  private remoteCounts: DbCounts | null = null;
 
   constructor(dbPath = process.env.DATABASE_PATH || './data/notouch_syndicate.db') {
     const resolved = path.resolve(dbPath);
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
     this.db = new DatabaseSync(resolved);
-    this.initialize();
+    this.initializeSqlite();
+
+    const pgUrl = (process.env.DATABASE_URL || '').trim();
+    if (pgUrl && /^postgres(ql)?:\/\//i.test(pgUrl)) {
+      const isLocal = /localhost|127\.0\.0\.1/i.test(pgUrl);
+      this.pgPool = new Pool({
+        connectionString: pgUrl,
+        max: 5,
+        idleTimeoutMillis: 30_000,
+        connectionTimeoutMillis: 10_000,
+        ssl: isLocal ? false : { rejectUnauthorized: false },
+      });
+      this.pgPool.on('error', (err) => {
+        console.error('[Neon/PG Pool] Background client error:', err.message);
+      });
+    }
   }
 
-  private initialize(): void {
+  private initializeSqlite(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
 
@@ -93,11 +120,220 @@ export class SyndicateDataCollector {
     `);
   }
 
+  public async init(): Promise<void> {
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.initPostgresAndHydrate();
+    return this.initPromise;
+  }
+
+  private async initPostgresAndHydrate(): Promise<void> {
+    if (!this.pgPool) return;
+    try {
+      await this.pgPool.query(`
+        CREATE TABLE IF NOT EXISTS windows (
+          window_id BIGINT NOT NULL,
+          symbol TEXT NOT NULL,
+          start_ts BIGINT NOT NULL,
+          end_ts BIGINT NOT NULL,
+          recon_high DOUBLE PRECISION,
+          recon_low DOUBLE PRECISION,
+          recon_range DOUBLE PRECISION,
+          recon_sigma DOUBLE PRECISION,
+          last3m_sigma DOUBLE PRECISION,
+          vol_ratio DOUBLE PRECISION,
+          hurst DOUBLE PRECISION,
+          summary_json TEXT,
+          PRIMARY KEY (window_id, symbol)
+        );
+
+        CREATE TABLE IF NOT EXISTS ticks (
+          id BIGSERIAL PRIMARY KEY,
+          window_id BIGINT NOT NULL,
+          symbol TEXT NOT NULL,
+          epoch DOUBLE PRECISION NOT NULL,
+          quote DOUBLE PRECISION NOT NULL,
+          elapsed_sec DOUBLE PRECISION NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ticks_win_sym ON ticks (window_id, symbol, epoch);
+
+        CREATE TABLE IF NOT EXISTS matrix_snapshots (
+          id BIGSERIAL PRIMARY KEY,
+          window_id BIGINT NOT NULL,
+          symbol TEXT NOT NULL,
+          elapsed_sec DOUBLE PRECISION NOT NULL,
+          duration_str TEXT NOT NULL,
+          duration_sec DOUBLE PRECISION NOT NULL,
+          barrier TEXT NOT NULL,
+          direction TEXT NOT NULL,
+          spot DOUBLE PRECISION NOT NULL,
+          ask_price DOUBLE PRECISION NOT NULL,
+          payout DOUBLE PRECISION NOT NULL,
+          yield_pct DOUBLE PRECISION NOT NULL,
+          fpt_prob DOUBLE PRECISION NOT NULL,
+          posterior_prob DOUBLE PRECISION NOT NULL,
+          ev_pct DOUBLE PRECISION NOT NULL,
+          was_traded INTEGER NOT NULL DEFAULT 0,
+          context_json TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS post_mortems (
+          id BIGSERIAL PRIMARY KEY,
+          window_id BIGINT NOT NULL,
+          symbol TEXT NOT NULL,
+          traded_contract_id BIGINT,
+          best_counterfactual_cell TEXT,
+          best_counterfactual_ev DOUBLE PRECISION,
+          counterfactual_evaluated INTEGER NOT NULL DEFAULT 0,
+          counterfactual_wins INTEGER NOT NULL DEFAULT 0,
+          lesson_summary TEXT NOT NULL,
+          created_at DOUBLE PRECISION NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS beta_priors (
+          bucket_key TEXT PRIMARY KEY,
+          alpha DOUBLE PRECISION NOT NULL,
+          beta DOUBLE PRECISION NOT NULL,
+          samples INTEGER NOT NULL,
+          updated_at DOUBLE PRECISION NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_weights (
+          agent_id INTEGER PRIMARY KEY,
+          agent_name TEXT NOT NULL,
+          weight DOUBLE PRECISION NOT NULL,
+          evaluations INTEGER NOT NULL DEFAULT 0,
+          updated_at DOUBLE PRECISION NOT NULL
+        );
+      `);
+
+      // Hydrate beta priors from Neon into local SQLite
+      const priors = await this.pgPool.query<{
+        bucket_key: string;
+        alpha: number;
+        beta: number;
+        samples: number;
+        updated_at: number;
+      }>('SELECT bucket_key, alpha, beta, samples, updated_at FROM beta_priors');
+      const upsertPrior = this.db.prepare(`
+        INSERT INTO beta_priors (bucket_key, alpha, beta, samples, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(bucket_key) DO UPDATE SET
+          alpha = excluded.alpha,
+          beta = excluded.beta,
+          samples = excluded.samples,
+          updated_at = excluded.updated_at
+      `);
+      for (const r of priors.rows) {
+        upsertPrior.run(r.bucket_key, Number(r.alpha), Number(r.beta), Number(r.samples), Number(r.updated_at));
+      }
+
+      // Hydrate agent weights
+      const weights = await this.pgPool.query<{
+        agent_id: number;
+        agent_name: string;
+        weight: number;
+        evaluations: number;
+        updated_at: number;
+      }>('SELECT agent_id, agent_name, weight, evaluations, updated_at FROM agent_weights');
+      const upsertWeight = this.db.prepare(`
+        INSERT INTO agent_weights (agent_id, agent_name, weight, evaluations, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET
+          agent_name = excluded.agent_name,
+          weight = excluded.weight,
+          evaluations = excluded.evaluations,
+          updated_at = excluded.updated_at
+      `);
+      for (const w of weights.rows) {
+        upsertWeight.run(Number(w.agent_id), w.agent_name, Number(w.weight), Number(w.evaluations), Number(w.updated_at));
+      }
+
+      // Hydrate recent post-mortems if SQLite is empty
+      const localPmCount = (this.db.prepare('SELECT COUNT(*) AS c FROM post_mortems').get() as { c: number }).c;
+      if (localPmCount === 0) {
+        const pms = await this.pgPool.query<{
+          window_id: string | number;
+          symbol: string;
+          traded_contract_id: string | number | null;
+          best_counterfactual_cell: string | null;
+          best_counterfactual_ev: number | null;
+          counterfactual_evaluated: number;
+          counterfactual_wins: number;
+          lesson_summary: string;
+          created_at: number;
+        }>('SELECT window_id, symbol, traded_contract_id, best_counterfactual_cell, best_counterfactual_ev, counterfactual_evaluated, counterfactual_wins, lesson_summary, created_at FROM post_mortems ORDER BY id DESC LIMIT 25');
+        const insertPm = this.db.prepare(`
+          INSERT INTO post_mortems (
+            window_id, symbol, traded_contract_id, best_counterfactual_cell,
+            best_counterfactual_ev, counterfactual_evaluated, counterfactual_wins,
+            lesson_summary, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const pm of [...pms.rows].reverse()) {
+          insertPm.run(
+            Number(pm.window_id),
+            pm.symbol,
+            pm.traded_contract_id !== null ? Number(pm.traded_contract_id) : null,
+            pm.best_counterfactual_cell,
+            pm.best_counterfactual_ev,
+            Number(pm.counterfactual_evaluated),
+            Number(pm.counterfactual_wins),
+            pm.lesson_summary,
+            Number(pm.created_at)
+          );
+        }
+      }
+
+      // Refresh total Neon row counts
+      const [wRes, tRes, mRes, pRes] = await Promise.all([
+        this.pgPool.query<{ c: string }>('SELECT COUNT(*)::text AS c FROM windows'),
+        this.pgPool.query<{ c: string }>('SELECT COUNT(*)::text AS c FROM ticks'),
+        this.pgPool.query<{ c: string }>('SELECT COUNT(*)::text AS c FROM matrix_snapshots'),
+        this.pgPool.query<{ c: string }>('SELECT COUNT(*)::text AS c FROM post_mortems'),
+      ]);
+      this.remoteCounts = {
+        windows: Number(wRes.rows[0]?.c || 0),
+        ticks: Number(tRes.rows[0]?.c || 0),
+        matrixSnapshots: Number(mRes.rows[0]?.c || 0),
+        postMortems: Number(pRes.rows[0]?.c || 0),
+      };
+
+      this.pgReady = true;
+      console.log('[SyndicateDataCollector] Connected to Neon PostgreSQL & hydrated brain priors.');
+    } catch (err) {
+      this.pgReady = false;
+      console.error('[SyndicateDataCollector] Neon PostgreSQL initialization failed, falling back to local SQLite:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  public isPostgresActive(): boolean {
+    return this.pgReady && this.pgPool !== null;
+  }
+
+  public getStorageMode(): 'neon-postgres' | 'sqlite-local' {
+    return this.isPostgresActive() ? 'neon-postgres' : 'sqlite-local';
+  }
+
+  private mirrorQuery(text: string, values: unknown[]): void {
+    if (!this.pgPool || !this.pgReady) return;
+    void this.pgPool.query(text, values).catch((err) => {
+      console.error('[Neon Mirror Write Error]', err instanceof Error ? err.message : err);
+    });
+  }
+
   public recordTick(windowId: number, symbol: string, epoch: number, quote: number, elapsedSec: number): void {
     const stmt = this.db.prepare(
       'INSERT INTO ticks (window_id, symbol, epoch, quote, elapsed_sec) VALUES (?, ?, ?, ?, ?)'
     );
     stmt.run(windowId, symbol, epoch, quote, elapsedSec);
+
+    if (this.pgReady) {
+      if (this.remoteCounts) this.remoteCounts.ticks += 1;
+      this.mirrorQuery(
+        'INSERT INTO ticks (window_id, symbol, epoch, quote, elapsed_sec) VALUES ($1, $2, $3, $4, $5)',
+        [windowId, symbol, epoch, quote, elapsedSec]
+      );
+    }
   }
 
   public upsertWindowSummary(summary: {
@@ -111,6 +347,10 @@ export class SyndicateDataCollector {
     volRatio: number;
     hurstExponent: number;
   }): void {
+    const existed = this.db
+      .prepare('SELECT 1 FROM windows WHERE window_id = ? AND symbol = ?')
+      .get(summary.windowId, summary.symbol);
+
     const stmt = this.db.prepare(`
       INSERT INTO windows (
         window_id, symbol, start_ts, end_ts, recon_high, recon_low,
@@ -126,6 +366,7 @@ export class SyndicateDataCollector {
         hurst = excluded.hurst,
         summary_json = excluded.summary_json
     `);
+    const summaryJson = JSON.stringify(summary);
     stmt.run(
       summary.windowId,
       summary.symbol,
@@ -138,8 +379,41 @@ export class SyndicateDataCollector {
       summary.last3mSigmaPerSqrtS,
       summary.volRatio,
       summary.hurstExponent,
-      JSON.stringify(summary)
+      summaryJson
     );
+
+    if (this.pgReady) {
+      if (!existed && this.remoteCounts) this.remoteCounts.windows += 1;
+      this.mirrorQuery(
+        `INSERT INTO windows (
+          window_id, symbol, start_ts, end_ts, recon_high, recon_low,
+          recon_range, recon_sigma, last3m_sigma, vol_ratio, hurst, summary_json
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ON CONFLICT (window_id, symbol) DO UPDATE SET
+          recon_high = EXCLUDED.recon_high,
+          recon_low = EXCLUDED.recon_low,
+          recon_range = EXCLUDED.recon_range,
+          recon_sigma = EXCLUDED.recon_sigma,
+          last3m_sigma = EXCLUDED.last3m_sigma,
+          vol_ratio = EXCLUDED.vol_ratio,
+          hurst = EXCLUDED.hurst,
+          summary_json = EXCLUDED.summary_json`,
+        [
+          summary.windowId,
+          summary.symbol,
+          summary.windowId,
+          summary.windowId + 300,
+          summary.reconHigh,
+          summary.reconLow,
+          summary.reconRange,
+          summary.reconSigmaPerSqrtS,
+          summary.last3mSigmaPerSqrtS,
+          summary.volRatio,
+          summary.hurstExponent,
+          summaryJson,
+        ]
+      );
+    }
   }
 
   public recordMatrixSnapshot(params: {
@@ -160,6 +434,7 @@ export class SyndicateDataCollector {
     wasTraded?: number;
     context: Record<string, number>;
   }): void {
+    const contextJson = JSON.stringify(params.context);
     const stmt = this.db.prepare(`
       INSERT INTO matrix_snapshots (
         window_id, symbol, elapsed_sec, duration_str, duration_sec, barrier,
@@ -183,8 +458,99 @@ export class SyndicateDataCollector {
       params.posteriorProb,
       params.evPct,
       params.wasTraded ?? 0,
-      JSON.stringify(params.context)
+      contextJson
     );
+
+    if (this.pgReady) {
+      if (this.remoteCounts) this.remoteCounts.matrixSnapshots += 1;
+      this.mirrorQuery(
+        `INSERT INTO matrix_snapshots (
+          window_id, symbol, elapsed_sec, duration_str, duration_sec, barrier,
+          direction, spot, ask_price, payout, yield_pct, fpt_prob,
+          posterior_prob, ev_pct, was_traded, context_json
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+        [
+          params.windowId,
+          params.symbol,
+          params.elapsedSec,
+          params.durationStr,
+          params.durationSec,
+          params.barrier,
+          params.direction,
+          params.spot,
+          params.askPrice,
+          params.payout,
+          params.yieldPct,
+          params.fptProb,
+          params.posteriorProb,
+          params.evPct,
+          params.wasTraded ?? 0,
+          contextJson,
+        ]
+      );
+    }
+  }
+
+  public async syncWindowFromPostgres(windowId: number, symbol: string): Promise<void> {
+    if (!this.pgPool || !this.pgReady) return;
+    const localTickCount = (
+      this.db
+        .prepare('SELECT COUNT(*) AS c FROM ticks WHERE window_id = ? AND symbol = ?')
+        .get(windowId, symbol) as { c: number }
+    ).c;
+
+    if (localTickCount === 0) {
+      const pgTicks = await this.pgPool.query<{ epoch: number; quote: number; elapsed_sec: number }>(
+        'SELECT epoch, quote, elapsed_sec FROM ticks WHERE window_id = $1 AND symbol = $2 ORDER BY epoch ASC',
+        [windowId, symbol]
+      );
+      const insertTick = this.db.prepare(
+        'INSERT INTO ticks (window_id, symbol, epoch, quote, elapsed_sec) VALUES (?, ?, ?, ?, ?)'
+      );
+      for (const t of pgTicks.rows) {
+        insertTick.run(windowId, symbol, Number(t.epoch), Number(t.quote), Number(t.elapsed_sec));
+      }
+    }
+
+    const localSnapCount = (
+      this.db
+        .prepare('SELECT COUNT(*) AS c FROM matrix_snapshots WHERE window_id = ? AND symbol = ?')
+        .get(windowId, symbol) as { c: number }
+    ).c;
+
+    if (localSnapCount === 0) {
+      const pgSnaps = await this.pgPool.query<Record<string, unknown>>(
+        'SELECT elapsed_sec, duration_str, duration_sec, barrier, direction, spot, ask_price, payout, yield_pct, fpt_prob, posterior_prob, ev_pct, was_traded, context_json FROM matrix_snapshots WHERE window_id = $1 AND symbol = $2 ORDER BY elapsed_sec ASC',
+        [windowId, symbol]
+      );
+      const insertSnap = this.db.prepare(`
+        INSERT INTO matrix_snapshots (
+          window_id, symbol, elapsed_sec, duration_str, duration_sec, barrier,
+          direction, spot, ask_price, payout, yield_pct, fpt_prob,
+          posterior_prob, ev_pct, was_traded, context_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const s of pgSnaps.rows) {
+        insertSnap.run(
+          windowId,
+          symbol,
+          Number(s.elapsed_sec),
+          String(s.duration_str),
+          Number(s.duration_sec),
+          String(s.barrier),
+          String(s.direction),
+          Number(s.spot),
+          Number(s.ask_price),
+          Number(s.payout),
+          Number(s.yield_pct),
+          Number(s.fpt_prob),
+          Number(s.posterior_prob),
+          Number(s.ev_pct),
+          Number(s.was_traded ?? 0),
+          s.context_json ? String(s.context_json) : null
+        );
+      }
+    }
   }
 
   public getTicksForWindow(windowId: number, symbol: string): { epoch: number; quote: number; elapsed_sec: number }[] {
@@ -202,6 +568,7 @@ export class SyndicateDataCollector {
   }
 
   public saveBetaPrior(bucketKey: string, alpha: number, beta: number, samples: number): void {
+    const now = Date.now() / 1000;
     const stmt = this.db.prepare(`
       INSERT INTO beta_priors (bucket_key, alpha, beta, samples, updated_at)
       VALUES (?, ?, ?, ?, ?)
@@ -211,7 +578,18 @@ export class SyndicateDataCollector {
         samples = excluded.samples,
         updated_at = excluded.updated_at
     `);
-    stmt.run(bucketKey, alpha, beta, samples, Date.now() / 1000);
+    stmt.run(bucketKey, alpha, beta, samples, now);
+
+    this.mirrorQuery(
+      `INSERT INTO beta_priors (bucket_key, alpha, beta, samples, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (bucket_key) DO UPDATE SET
+         alpha = EXCLUDED.alpha,
+         beta = EXCLUDED.beta,
+         samples = EXCLUDED.samples,
+         updated_at = EXCLUDED.updated_at`,
+      [bucketKey, alpha, beta, samples, now]
+    );
   }
 
   public loadAllBetaPriors(): { bucket_key: string; alpha: number; beta: number; samples: number }[] {
@@ -221,6 +599,38 @@ export class SyndicateDataCollector {
       beta: number;
       samples: number;
     }[];
+  }
+
+  public saveAgentWeight(agentId: number, agentName: string, weight: number, evaluations = 1): void {
+    const now = Date.now() / 1000;
+    this.db
+      .prepare(
+        `INSERT INTO agent_weights (agent_id, agent_name, weight, evaluations, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           agent_name = excluded.agent_name,
+           weight = excluded.weight,
+           evaluations = agent_weights.evaluations + excluded.evaluations,
+           updated_at = excluded.updated_at`
+      )
+      .run(agentId, agentName, weight, evaluations, now);
+
+    this.mirrorQuery(
+      `INSERT INTO agent_weights (agent_id, agent_name, weight, evaluations, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (agent_id) DO UPDATE SET
+         agent_name = EXCLUDED.agent_name,
+         weight = EXCLUDED.weight,
+         evaluations = agent_weights.evaluations + EXCLUDED.evaluations,
+         updated_at = EXCLUDED.updated_at`,
+      [agentId, agentName, weight, evaluations, now]
+    );
+  }
+
+  public loadAllAgentWeights(): { agent_id: number; agent_name: string; weight: number }[] {
+    return this.db
+      .prepare('SELECT agent_id, agent_name, weight FROM agent_weights ORDER BY agent_id ASC')
+      .all() as { agent_id: number; agent_name: string; weight: number }[];
   }
 
   public recordPostMortem(pm: {
@@ -233,6 +643,7 @@ export class SyndicateDataCollector {
     counterfactualWins: number;
     lessonSummary: string;
   }): void {
+    const now = Date.now() / 1000;
     const stmt = this.db.prepare(`
       INSERT INTO post_mortems (
         window_id, symbol, traded_contract_id, best_counterfactual_cell,
@@ -249,8 +660,30 @@ export class SyndicateDataCollector {
       pm.counterfactualEvaluated,
       pm.counterfactualWins,
       pm.lessonSummary,
-      Date.now() / 1000
+      now
     );
+
+    if (this.pgReady) {
+      if (this.remoteCounts) this.remoteCounts.postMortems += 1;
+      this.mirrorQuery(
+        `INSERT INTO post_mortems (
+          window_id, symbol, traded_contract_id, best_counterfactual_cell,
+          best_counterfactual_ev, counterfactual_evaluated, counterfactual_wins,
+          lesson_summary, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          pm.windowId,
+          pm.symbol,
+          pm.tradedContractId ?? null,
+          pm.bestCounterfactualCell ?? null,
+          pm.bestCounterfactualEv ?? 0,
+          pm.counterfactualEvaluated,
+          pm.counterfactualWins,
+          pm.lessonSummary,
+          now,
+        ]
+      );
+    }
   }
 
   public getRecentPostMortems(limit = 15): Record<string, unknown>[] {
@@ -259,11 +692,19 @@ export class SyndicateDataCollector {
       .all(limit) as Record<string, unknown>[];
   }
 
-  public getCounts(): { windows: number; ticks: number; matrixSnapshots: number; postMortems: number } {
+  public getCounts(): DbCounts {
     const w = (this.db.prepare('SELECT COUNT(*) AS c FROM windows').get() as { c: number }).c;
     const t = (this.db.prepare('SELECT COUNT(*) AS c FROM ticks').get() as { c: number }).c;
     const m = (this.db.prepare('SELECT COUNT(*) AS c FROM matrix_snapshots').get() as { c: number }).c;
     const p = (this.db.prepare('SELECT COUNT(*) AS c FROM post_mortems').get() as { c: number }).c;
+    if (this.remoteCounts && this.pgReady) {
+      return {
+        windows: Math.max(w, this.remoteCounts.windows),
+        ticks: Math.max(t, this.remoteCounts.ticks),
+        matrixSnapshots: Math.max(m, this.remoteCounts.matrixSnapshots),
+        postMortems: Math.max(p, this.remoteCounts.postMortems),
+      };
+    }
     return { windows: w, ticks: t, matrixSnapshots: m, postMortems: p };
   }
 }
