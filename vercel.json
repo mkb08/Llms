@@ -6,15 +6,15 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://YOUR-FREE-BACKEND.onrender.com/api/$1"
+      "destination": "https://llms-pdpf.onrender.com/api/$1"
     },
     {
       "source": "/auth/callback",
-      "destination": "https://YOUR-FREE-BACKEND.onrender.com/auth/callback"
+      "destination": "https://llms-pdpf.onrender.com/auth/callback"
     },
     {
       "source": "/auth/callback/",
-      "destination": "https://YOUR-FREE-BACKEND.onrender.com/auth/callback/"
+      "destination": "https://llms-pdpf.onrender.com/auth/callback/"
     },
     {
       "source": "/(.*)",
