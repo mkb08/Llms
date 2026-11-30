@@ -60,7 +60,11 @@ export interface WarRoomStateSnapshot {
   tradesInCurrentWindow: number;
 }
 
-const DEFAULT_CANDIDATE_MARKETS = ['R_100', '1HZ100V', 'R_75', '1HZ75V', 'R_50', '1HZ50V'];
+const DEFAULT_CANDIDATE_MARKETS = [
+  'R_100', '1HZ100V', 'R_75', '1HZ75V', 'R_50', '1HZ50V',
+  'R_25', '1HZ25V', 'R_10', '1HZ10V', '1HZ15V', '1HZ30V',
+  '1HZ90V', 'RDBEAR', 'RDBULL',
+];
 const wiredTickBridges = new WeakSet<DerivSessionBridge>();
 
 export function ensureBridgeTickIngestion(bridge: DerivSessionBridge): void {
@@ -126,6 +130,8 @@ export class WarRoomController {
   private lastReconBeatWindow = -1;
   private candidateMarkets: string[] = [...DEFAULT_CANDIDATE_MARKETS];
   private marketsDiscoveredAt = 0;
+  private scanCursor = 0;
+  private lastRankBySymbol = new Map<string, MarketCandidateRank>();
   private cachedBarriers = new Map<string, { barriers: string[]; minSec: number; fetchedAt: number }>();
   private subscribers = new Set<(state: WarRoomStateSnapshot) => void>();
 
@@ -143,7 +149,7 @@ export class WarRoomController {
           (ev.data as { connected?: boolean }).connected === true
         ) {
           if (this.settings.mode !== 'STANDBY') {
-            void this.ensureMarketStreams();
+            void this.ensureMarketStreams().catch(() => undefined);
           }
           this.emitState();
         } else if (ev.type === 'snapshot') {
@@ -172,10 +178,13 @@ export class WarRoomController {
   }
 
   public getSnapshot(): WarRoomStateSnapshot {
+    if (this.settings.mode !== 'STANDBY' && !this.timer) {
+      this.startLoop();
+    }
     const chrono = getChronometerState();
     const recon = RECON_TRACKER.summarize(this.settings.symbol, chrono.windowId);
     return {
-      running: this.timer !== null,
+      running: this.settings.mode !== 'STANDBY',
       settings: { ...this.settings },
       chrono,
       recon,
@@ -199,7 +208,7 @@ export class WarRoomController {
 
     if (Date.now() - this.marketsDiscoveredAt > 10 * 60 * 1000 || this.candidateMarkets.length === 0) {
       try {
-        const discovered = await this.bridge.discoverNotouchIntradaySymbols(6);
+        const discovered = await this.bridge.discoverNotouchIntradaySymbols(35);
         if (discovered.length > 0) {
           this.candidateMarkets = discovered;
           this.marketsDiscoveredAt = Date.now();
@@ -276,7 +285,7 @@ export class WarRoomController {
         (prevMode === 'STANDBY' || prevSymbol !== this.settings.symbol || prevAuto !== this.settings.autoSelectMarket)
       ) {
         ensureBridgeTickIngestion(this.bridge);
-        void this.ensureMarketStreams();
+        void this.ensureMarketStreams().catch(() => undefined);
       }
       this.startLoop();
     }
@@ -430,7 +439,8 @@ export class WarRoomController {
       const connectedReady = Boolean(this.bridge && snap?.connected && snap.activeLoginid);
 
       let activeUniverse = [this.settings.symbol];
-      if (connectedReady) {
+      if (this.bridge && connectedReady) {
+        await this.bridge.syncPortfolioAndHistory(false).catch(() => undefined);
         activeUniverse = await this.ensureMarketStreams();
       } else if (this.settings.autoSelectMarket) {
         activeUniverse = this.candidateMarkets;
@@ -474,23 +484,35 @@ export class WarRoomController {
             1,
             'Agent 01 · Window Chronometrist',
             'RECON_LOCK',
-            `Min 0–2 Reconnaissance active across ${activeUniverse.length} market(s) (${activeUniverse.join(', ')}). Execution gate opens at t=120s (${Math.max(0, Math.round(120 - chrono.elapsedSec))}s remaining).`
+            `Min 0–2 Reconnaissance active across all ${activeUniverse.length} eligible Deriv NOTOUCH markets. Execution gate opens at t=120s (${Math.max(0, Math.round(120 - chrono.elapsedSec))}s remaining).`
           );
         }
         this.emitState();
         return this.getSnapshot();
       }
 
-      // Rank markets by live recon readiness first, then quote top candidates (up to 3 in auto mode)
-      const symbolsToQuote = this.settings.autoSelectMarket
-        ? [...activeUniverse]
-            .sort((a, b) => {
-              const ra = RECON_TRACKER.summarize(a, chrono.windowId);
-              const rb = RECON_TRACKER.summarize(b, chrono.windowId);
-              return scoreReconQuality(rb) - scoreReconQuality(ra);
-            })
-            .slice(0, 3)
-        : [this.settings.symbol];
+      // Quote top recon markets PLUS a rotating slice of the rest of the universe so ALL NOTOUCH markets are scanned & traded
+      let symbolsToQuote: string[];
+      if (!this.settings.autoSelectMarket) {
+        symbolsToQuote = [this.settings.symbol];
+      } else {
+        const byRecon = [...activeUniverse].sort((a, b) => {
+          const ra = RECON_TRACKER.summarize(a, chrono.windowId);
+          const rb = RECON_TRACKER.summarize(b, chrono.windowId);
+          return scoreReconQuality(rb) - scoreReconQuality(ra);
+        });
+        const topCore = byRecon.slice(0, 4);
+        const remainder = byRecon.slice(4);
+        const rotating: string[] = [];
+        if (remainder.length > 0) {
+          const batchSize = Math.min(4, remainder.length);
+          for (let i = 0; i < batchSize; i++) {
+            rotating.push(remainder[(this.scanCursor + i) % remainder.length]);
+          }
+          this.scanCursor = (this.scanCursor + batchSize) % remainder.length;
+        }
+        symbolsToQuote = Array.from(new Set([...topCore, ...rotating]));
+      }
 
       type MarketEvalResult = {
         symbol: string;
@@ -523,123 +545,129 @@ export class WarRoomController {
       const marketEvaluations: MarketEvalResult[] = [];
 
       for (const candSym of symbolsToQuote) {
-        const candRecon = RECON_TRACKER.summarize(candSym, chrono.windowId);
-        let rawQuotes: {
-          proposalId: string;
-          barrier: string;
-          duration: number;
-          durationUnit: string;
-          spot: number;
-          askPrice: number;
-          payout: number;
-        }[] = [];
+        try {
+          const candRecon = RECON_TRACKER.summarize(candSym, chrono.windowId);
+          let rawQuotes: {
+            proposalId: string;
+            barrier: string;
+            duration: number;
+            durationUnit: string;
+            spot: number;
+            askPrice: number;
+            payout: number;
+          }[] = [];
 
-        if (this.bridge && connectedReady) {
-          const { barriers, minSec } = await this.resolveAdaptiveBarriers(candSym);
-          const alignedSec = Math.max(minSec, Math.min(180, Math.floor(chrono.remainingSec)));
-          const durations =
-            !this.settings.autoSelectMarket && alignedSec > 125
-              ? [
-                  { duration: 2, durationUnit: 'm' },
-                  { duration: alignedSec, durationUnit: 's' },
-                ]
-              : [{ duration: Math.max(2, Math.ceil(minSec / 60)), durationUnit: 'm' }];
+          if (this.bridge && connectedReady) {
+            const { barriers, minSec } = await this.resolveAdaptiveBarriers(candSym);
+            const alignedSec = Math.max(minSec, Math.min(180, Math.floor(chrono.remainingSec)));
+            const isTopCore = symbolsToQuote.indexOf(candSym) < 4;
+            const barriersSubset = isTopCore ? barriers : barriers.slice(0, 2);
+            const durations =
+              !this.settings.autoSelectMarket && alignedSec > 125
+                ? [
+                    { duration: 2, durationUnit: 'm' },
+                    { duration: alignedSec, durationUnit: 's' },
+                  ]
+                : [{ duration: Math.max(2, Math.ceil(minSec / 60)), durationUnit: 'm' }];
 
-          const quotes = await this.bridge.priceProposalMatrix({
-            symbol: candSym,
-            stake: this.settings.stake,
-            barriers,
-            durations,
-          });
-          rawQuotes = quotes
-            .filter((q) => !q.error && q.askPrice > 0 && q.proposalId)
-            .map((q) => ({
-              proposalId: q.proposalId,
-              barrier: q.barrier,
-              duration: q.duration,
-              durationUnit: q.durationUnit,
-              spot: q.spot,
-              askPrice: q.askPrice,
-              payout: q.payout,
-            }));
-        }
-
-        if (rawQuotes.length === 0 && forcePreview && candSym === symbolsToQuote[0]) {
-          const spot = candRecon.currentPrice > 0 ? candRecon.currentPrice : 360;
-          const st = this.settings.stake;
-          rawQuotes = [
-            { proposalId: '', barrier: '+0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.48 },
-            { proposalId: '', barrier: '-0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.46 },
-            { proposalId: '', barrier: '+0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
-            { proposalId: '', barrier: '-0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
-          ];
-        }
-
-        if (rawQuotes.length === 0) continue;
-
-        const evaluated = rawQuotes
-          .map((q) => {
-            const direction = q.barrier.startsWith('+') ? 'UPPER' : 'LOWER';
-            const bucket = LEARNING_ENGINE.buildBucketKey(candSym, chrono.elapsedSec, direction, candRecon.volRatio);
-            const post = LEARNING_ENGINE.getPosterior(bucket);
-            const cell = evaluateMatrixCell({
-              chrono,
-              recon: candRecon,
+            const quotes = await this.bridge.priceProposalMatrix({
               symbol: candSym,
-              barrier: q.barrier,
-              durationVal: q.duration,
-              durationUnit: q.durationUnit,
-              spot: q.spot,
-              askPrice: q.askPrice,
-              payout: q.payout,
-              posteriorProb: post.mean,
+              stake: this.settings.stake,
+              barriers: barriersSubset,
+              durations,
             });
-            DATA_COLLECTOR.recordMatrixSnapshot({
-              windowId: cell.windowId,
-              symbol: cell.symbol,
-              elapsedSec: cell.elapsedSec,
-              durationStr: `${cell.durationVal}${cell.durationUnit}`,
-              durationSec: cell.durationSecEquiv,
-              barrier: cell.barrier,
-              direction: cell.direction,
-              spot: cell.spot,
-              askPrice: cell.askPrice,
-              payout: cell.payout,
-              yieldPct: cell.yieldPct,
-              fptProb: cell.fptSurvivalProb,
-              posteriorProb: cell.posteriorSurvivalProb,
-              evPct: cell.expectedValuePerDollar,
-              context: {
+            rawQuotes = quotes
+              .filter((q) => !q.error && q.askPrice > 0 && q.proposalId)
+              .map((q) => ({
+                proposalId: q.proposalId,
+                barrier: q.barrier,
+                duration: q.duration,
+                durationUnit: q.durationUnit,
+                spot: q.spot,
+                askPrice: q.askPrice,
+                payout: q.payout,
+              }));
+          }
+
+          if (rawQuotes.length === 0 && forcePreview && candSym === symbolsToQuote[0]) {
+            const spot = candRecon.currentPrice > 0 ? candRecon.currentPrice : 360;
+            const st = this.settings.stake;
+            rawQuotes = [
+              { proposalId: '', barrier: '+0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.48 },
+              { proposalId: '', barrier: '-0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.46 },
+              { proposalId: '', barrier: '+0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
+              { proposalId: '', barrier: '-0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
+            ];
+          }
+
+          if (rawQuotes.length === 0) continue;
+
+          const evaluated = rawQuotes
+            .map((q) => {
+              const direction = q.barrier.startsWith('+') ? 'UPPER' : 'LOWER';
+              const bucket = LEARNING_ENGINE.buildBucketKey(candSym, chrono.elapsedSec, direction, candRecon.volRatio);
+              const post = LEARNING_ENGINE.getPosterior(bucket);
+              const cell = evaluateMatrixCell({
+                chrono,
+                recon: candRecon,
+                symbol: candSym,
+                barrier: q.barrier,
+                durationVal: q.duration,
+                durationUnit: q.durationUnit,
+                spot: q.spot,
+                askPrice: q.askPrice,
+                payout: q.payout,
+                posteriorProb: post.mean,
+              });
+              DATA_COLLECTOR.recordMatrixSnapshot({
+                windowId: cell.windowId,
+                symbol: cell.symbol,
                 elapsedSec: cell.elapsedSec,
-                volRatio: candRecon.volRatio,
-                hurst: candRecon.hurstExponent,
+                durationStr: `${cell.durationVal}${cell.durationUnit}`,
+                durationSec: cell.durationSecEquiv,
+                barrier: cell.barrier,
+                direction: cell.direction,
+                spot: cell.spot,
+                askPrice: cell.askPrice,
+                payout: cell.payout,
+                yieldPct: cell.yieldPct,
                 fptProb: cell.fptSurvivalProb,
-                yieldNorm: cell.yieldPct / 100,
-              },
-            });
-            return { cell, quote: q };
-          })
-          .sort((a, b) => b.cell.score - a.cell.score);
+                posteriorProb: cell.posteriorSurvivalProb,
+                evPct: cell.expectedValuePerDollar,
+                context: {
+                  elapsedSec: cell.elapsedSec,
+                  volRatio: candRecon.volRatio,
+                  hurst: candRecon.hurstExponent,
+                  fptProb: cell.fptSurvivalProb,
+                  yieldNorm: cell.yieldPct / 100,
+                },
+              });
+              return { cell, quote: q };
+            })
+            .sort((a, b) => b.cell.score - a.cell.score);
 
-        const top = evaluated[0];
-        const council = evaluateAll20Agents({
-          chrono,
-          recon: candRecon,
-          cell: top.cell,
-          wsPingMs: snap?.latencyMs ?? 45,
-          oauthValid: connectedReady,
-          accountBalance: activeAccount?.balance ?? 0,
-          stake: this.settings.stake,
-        });
+          const top = evaluated[0];
+          const council = evaluateAll20Agents({
+            chrono,
+            recon: candRecon,
+            cell: top.cell,
+            wsPingMs: snap?.latencyMs ?? 45,
+            oauthValid: connectedReady,
+            accountBalance: activeAccount?.balance ?? 0,
+            stake: this.settings.stake,
+          });
 
-        marketEvaluations.push({
-          symbol: candSym,
-          recon: candRecon,
-          evaluated,
-          topCell: top.cell,
-          topQuote: top.quote,
-          council,
-        });
+          marketEvaluations.push({
+            symbol: candSym,
+            recon: candRecon,
+            evaluated,
+            topCell: top.cell,
+            topQuote: top.quote,
+            council,
+          });
+        } catch {
+          // Skip transient error on individual symbol and continue scanning the rest
+        }
       }
 
       if (marketEvaluations.length === 0) {
@@ -647,7 +675,6 @@ export class WarRoomController {
         return this.getSnapshot();
       }
 
-      // Rank markets: consensus EXECUTE > HOLD > VETO, then highest topCell.score
       const verdictPriority = { EXECUTE: 3, HOLD: 2, VETO: 1 };
       marketEvaluations.sort((a, b) => {
         const pa = verdictPriority[a.council.consensusVerdict];
@@ -666,23 +693,51 @@ export class WarRoomController {
           3,
           'Agent 03 · Auto-Market Scanner',
           'MARKET_SWITCH',
-          `Auto-selected best market ${winner.symbol} (EV ${(winner.topCell.expectedValuePerDollar * 100).toFixed(2)}%, FPT ${(winner.topCell.fptSurvivalProb * 100).toFixed(1)}%, ${winner.council.approvals}/19 approvals) over ${marketEvaluations.slice(1).map((m) => m.symbol).join(', ') || prevSymbol}.`
+          `Auto-selected best market ${winner.symbol} (EV ${(winner.topCell.expectedValuePerDollar * 100).toFixed(2)}%, FPT ${(winner.topCell.fptSurvivalProb * 100).toFixed(1)}%, ${winner.council.approvals}/19 approvals) across ${activeUniverse.length} Deriv NOTOUCH markets.`
         );
       }
 
-      this.marketRankings = marketEvaluations.map((m, idx) => ({
-        symbol: m.symbol,
-        tickCount: m.recon.tickCount,
-        volRatio: m.recon.volRatio,
-        bestBarrier: m.topCell.barrier,
-        bestDuration: `${m.topCell.durationVal}${m.topCell.durationUnit}`,
-        bestEvPct: Number((m.topCell.expectedValuePerDollar * 100).toFixed(2)),
-        bestFptProb: m.topCell.fptSurvivalProb,
-        score: m.topCell.score,
-        councilVerdict: m.council.consensusVerdict,
-        approvals: m.council.approvals,
-        selected: idx === 0,
-      }));
+      for (const m of marketEvaluations) {
+        this.lastRankBySymbol.set(m.symbol, {
+          symbol: m.symbol,
+          tickCount: m.recon.tickCount,
+          volRatio: m.recon.volRatio,
+          bestBarrier: m.topCell.barrier,
+          bestDuration: `${m.topCell.durationVal}${m.topCell.durationUnit}`,
+          bestEvPct: Number((m.topCell.expectedValuePerDollar * 100).toFixed(2)),
+          bestFptProb: m.topCell.fptSurvivalProb,
+          score: m.topCell.score,
+          councilVerdict: m.council.consensusVerdict,
+          approvals: m.council.approvals,
+          selected: m.symbol === winner.symbol,
+        });
+      }
+
+      this.marketRankings = activeUniverse
+        .map((sym) => {
+          const existing = this.lastRankBySymbol.get(sym);
+          if (existing) {
+            return { ...existing, selected: sym === winner.symbol };
+          }
+          const r = RECON_TRACKER.summarize(sym, chrono.windowId);
+          return {
+            symbol: sym,
+            tickCount: r.tickCount,
+            volRatio: r.volRatio,
+            bestBarrier: '-',
+            bestDuration: '2m',
+            bestEvPct: 0,
+            bestFptProb: 0,
+            score: scoreReconQuality(r),
+            councilVerdict: 'RECON' as const,
+            approvals: 0,
+            selected: sym === winner.symbol,
+          };
+        })
+        .sort((a, b) => {
+          if (a.selected !== b.selected) return a.selected ? -1 : 1;
+          return b.score - a.score;
+        });
 
       this.latestMatrix = winner.evaluated.map((e) => e.cell);
       this.latestVotes = winner.council.votes;
@@ -735,6 +790,18 @@ export class WarRoomController {
         }
       }
 
+      this.emitState();
+      return this.getSnapshot();
+    } catch (err) {
+      const chrono = getChronometerState();
+      this.pushDebate(
+        chrono.windowId,
+        chrono.elapsedSec,
+        19,
+        'System Watchdog',
+        'HOLD',
+        `Transient scan error (${err instanceof Error ? err.message : 'Network hiccup'}). Loop stays active and retries automatically.`
+      );
       this.emitState();
       return this.getSnapshot();
     } finally {

@@ -17,6 +17,7 @@ export interface DerivSessionSnapshot {
   activeAccount: DerivAccountPublic | null;
   accounts: DerivAccountPublic[];
   openContracts: Record<string, unknown>[];
+  closedContracts?: Record<string, unknown>[];
   transactions: Record<string, unknown>[];
   email?: string;
   fullname?: string;
@@ -222,6 +223,7 @@ export interface WarRoomStateSnapshot {
   marketRankings: MarketCandidateRank[];
   debateLog: DebateMessage[];
   tradesInCurrentWindow: number;
+  sessionExpired?: boolean;
 }
 
 export type WorkspaceTab = 'overview' | 'warroom' | 'deriv' | 'matrix' | 'council' | 'deploy';

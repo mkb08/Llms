@@ -23,6 +23,14 @@ import { ensureBridgeTickIngestion, WAR_ROOM_MANAGER } from './server/warRoomCou
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process Guard] Unhandled Promise Rejection:', reason instanceof Error ? reason.stack || reason.message : reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Process Guard] Uncaught Exception:', err instanceof Error ? err.stack || err.message : err);
+});
+
 function extractBearerSession(req: Request): string | null {
   const auth = req.headers.authorization || '';
   if (auth.startsWith('Bearer ')) {
@@ -233,8 +241,9 @@ async function startServer() {
     next();
   };
 
-  app.get('/api/deriv/snapshot', requireSession, (req: Request, res: Response) => {
+  app.get('/api/deriv/snapshot', requireSession, async (req: Request, res: Response) => {
     const bridge = (req as Request & { bridge: ReturnType<typeof SESSION_MANAGER.createSession> }).bridge;
+    await bridge.syncPortfolioAndHistory(false).catch(() => undefined);
     res.json(bridge.getSnapshot());
   });
 
@@ -256,7 +265,7 @@ async function startServer() {
   app.get('/api/deriv/notouch-universe', requireSession, async (req: Request, res: Response) => {
     try {
       const bridge = (req as Request & { bridge: ReturnType<typeof SESSION_MANAGER.createSession> }).bridge;
-      const specs = await bridge.scanNotouchUniverse(18);
+      const specs = await bridge.scanNotouchUniverse(100);
       res.json({ contracts: specs });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to scan NOTOUCH universe.' });
@@ -464,6 +473,13 @@ async function startServer() {
   app.get('/api/war-room/state', (req: Request, res: Response) => {
     const sid = extractBearerSession(req);
     const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+    if (sid && !bridge) {
+      res.json({
+        ...WAR_ROOM_MANAGER.getController(null, undefined).getSnapshot(),
+        sessionExpired: true,
+      });
+      return;
+    }
     const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
     res.json(ctrl.getSnapshot());
   });
@@ -471,6 +487,10 @@ async function startServer() {
   app.post('/api/war-room/config', (req: Request, res: Response) => {
     const sid = extractBearerSession(req);
     const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+    if (sid && !bridge) {
+      res.status(401).json({ error: 'Deriv session expired on server. Please reconnect your account in Deriv Bridge.' });
+      return;
+    }
     const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
     const next = ctrl.updateSettings(req.body ?? {});
     res.json(next);
@@ -480,6 +500,10 @@ async function startServer() {
     try {
       const sid = extractBearerSession(req);
       const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+      if (sid && !bridge) {
+        res.status(401).json({ error: 'Deriv session expired on server. Please reconnect your account in Deriv Bridge.' });
+        return;
+      }
       const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
       const snap = await ctrl.runSingleCycle(true);
       res.json(snap);

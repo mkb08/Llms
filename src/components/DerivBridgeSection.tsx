@@ -626,26 +626,26 @@ export function DerivBridgeSection({
 
       {/* Official Deriv Position Mirror & Transaction Feed */}
       {snapshot && (
-        <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                Open Positions Mirror (proposal_open_contract)
+                Open Positions Mirror
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Synchronized live with Deriv.com Trader’s Hub · Supports Agent 16 Best Way Out early sell
+                Live contracts on Deriv.com · Agent 16 Best Way Out armed
               </p>
             </div>
             {snapshot.openContracts.length > 0 ? (
-              <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
                 {snapshot.openContracts.map((c) => {
                   const cid = Number(c.contract_id);
                   const profit = Number(c.profit ?? 0);
                   const isValidSell = Number(c.is_valid_to_sell ?? 0) === 1;
                   return (
                     <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
-                      <div className="space-y-1">
-                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      <div className="space-y-1 min-w-0">
+                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
                           #{cid} · {String(c.underlying_symbol || c.underlying || c.symbol || '')} · {String(c.contract_type || 'NOTOUCH')}
                         </div>
                         <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -677,7 +677,7 @@ export function DerivBridgeSection({
               </div>
             ) : (
               <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                No open contracts on {snapshot.activeLoginid || 'active account'}. Trades opened here or on Deriv.com appear instantaneously.
+                No open contracts on {snapshot.activeLoginid || 'active account'}.
               </div>
             )}
           </div>
@@ -685,10 +685,55 @@ export function DerivBridgeSection({
           <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                Live Transaction Stream (transaction)
+                Closed Positions (Settled)
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Real-time buys, early sells, and settlements synced from Deriv WebSocket v3
+                Completed &amp; early-sold trades synced from Deriv profit_table
+              </p>
+            </div>
+            {(snapshot.closedContracts?.length ?? 0) > 0 ? (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
+                {(snapshot.closedContracts ?? []).map((c) => {
+                  const cid = Number(c.contract_id);
+                  const buyP = Number(c.buy_price ?? 0);
+                  const sellP = Number(c.sell_price ?? c.bid_price ?? 0);
+                  const profit = c.profit !== undefined ? Number(c.profit) : Number((sellP - buyP).toFixed(2));
+                  return (
+                    <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
+                      <div className="space-y-1 min-w-0">
+                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          #{cid} · {String(c.underlying_symbol || c.shortcode || 'NOTOUCH')}
+                        </div>
+                        <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          Buy: {buyP.toFixed(2)} → Sell: {sellP.toFixed(2)}
+                        </div>
+                      </div>
+                      <span
+                        className={`font-mono font-semibold tabular-nums shrink-0 ${
+                          profit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {profit >= 0 ? '+' : ''}
+                        {profit.toFixed(2)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                No closed contracts recorded yet.
+              </div>
+            )}
+          </div>
+
+          <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                Live Transaction Stream
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Real-time buys, early sells, and settlements synced from Deriv
               </p>
             </div>
             {snapshot.transactions.length > 0 ? (
@@ -697,11 +742,11 @@ export function DerivBridgeSection({
                   const amount = Number(tx.amount ?? 0);
                   return (
                     <div key={`${String(tx.transaction_id ?? idx)}`} className="p-3.5 flex items-center justify-between gap-4 text-xs">
-                      <div>
+                      <div className="min-w-0">
                         <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                           {String(tx.action || '').toUpperCase()} · #{String(tx.contract_id || tx.transaction_id || '')}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                           {String(tx.longcode || tx.shortcode || '')}
                         </div>
                       </div>

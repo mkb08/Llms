@@ -62,6 +62,7 @@ export interface DerivSessionSnapshot {
   activeAccount: DerivAccountPublic | null;
   accounts: DerivAccountPublic[];
   openContracts: Record<string, unknown>[];
+  closedContracts: Record<string, unknown>[];
   transactions: Record<string, unknown>[];
   email?: string;
   fullname?: string;
@@ -186,6 +187,7 @@ export class DerivSessionBridge {
   private accounts = new Map<string, DerivAccountInternal>();
   private activeLoginid: string | null = null;
   private openContracts = new Map<number, Record<string, unknown>>();
+  private closedContracts = new Map<number, Record<string, unknown>>();
   private transactions: Record<string, unknown>[] = [];
   private email?: string;
   private fullname?: string;
@@ -193,6 +195,8 @@ export class DerivSessionBridge {
   private activeTickSubId: string | null = null;
   private tickSubscriptions = new Map<string, string>();
   private cachedNotouchSymbols: { symbols: string[]; fetchedAt: number } | null = null;
+  private connectInFlight: Promise<void> | null = null;
+  private lastPortfolioSyncAt = 0;
 
   constructor(sessionId: string, appId?: string) {
     this.sessionId = sessionId;
@@ -238,6 +242,9 @@ export class DerivSessionBridge {
       hasToken: Boolean(this.bearerToken || acc.token),
     }));
     const activeAccount = accountsList.find((a) => a.isActive) || null;
+    const closedList = Array.from(this.closedContracts.values()).sort(
+      (a, b) => Number(b.sell_time ?? b.purchase_time ?? 0) - Number(a.sell_time ?? a.purchase_time ?? 0)
+    );
     return {
       connected: this.connected,
       appId: this.appId,
@@ -246,6 +253,7 @@ export class DerivSessionBridge {
       activeAccount,
       accounts: accountsList,
       openContracts: Array.from(this.openContracts.values()),
+      closedContracts: closedList.slice(0, 30),
       transactions: this.transactions.slice(0, 50),
       email: this.email,
       fullname: this.fullname,
@@ -362,6 +370,7 @@ export class DerivSessionBridge {
     this.wsUrlOverride = wsUrl;
     this.activeLoginid = targetLoginid;
     this.openContracts.clear();
+    this.closedContracts.clear();
     this.transactions = [];
     this.tickSubscriptions.clear();
     this.activeTickSubId = null;
@@ -374,35 +383,84 @@ export class DerivSessionBridge {
       this.request({ proposal_open_contract: 1, subscribe: 1 }, 8000),
     ]);
 
+    await this.syncPortfolioAndHistory(true);
+
+    const snap = this.getSnapshot();
+    this.emit('snapshot', snap);
+    return snap;
+  }
+
+  public async syncPortfolioAndHistory(force = false): Promise<void> {
+    if (!this.connected || !this.activeLoginid) return;
+    if (!force && Date.now() - this.lastPortfolioSyncAt < 4500) return;
+    this.lastPortfolioSyncAt = Date.now();
+
     try {
       const portfolioRes = await this.request({ portfolio: 1 }, 8000);
       const portfolio = (portfolioRes.portfolio as Record<string, unknown>) || {};
       const contracts = Array.isArray(portfolio.contracts) ? (portfolio.contracts as Record<string, unknown>[]) : [];
+      const liveIds = new Set<number>();
+
       for (const c of contracts) {
         const cid = Number(c.contract_id);
         if (!Number.isNaN(cid) && cid > 0) {
-          this.openContracts.set(cid, c);
-          await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }, 6000).catch(() => undefined);
+          liveIds.add(cid);
+          const alreadyTracked = this.openContracts.has(cid);
+          const existing = this.openContracts.get(cid);
+          this.openContracts.set(cid, existing ? { ...c, ...existing } : c);
+          if (!alreadyTracked) {
+            await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }, 5000).catch(
+              () => undefined
+            );
+          }
+        }
+      }
+
+      for (const existingCid of Array.from(this.openContracts.keys())) {
+        if (!liveIds.has(existingCid)) {
+          this.openContracts.delete(existingCid);
         }
       }
     } catch {
-      // Portfolio empty or unsupported
+      // Portfolio unsupported or transiently busy
     }
 
     try {
-      const stmtRes = await this.request({ statement: 1, description: 1, limit: 20 }, 8000);
+      const ptRes = await this.request({ profit_table: 1, description: 1, limit: 25 }, 8000);
+      const pt = (ptRes.profit_table as Record<string, unknown>) || {};
+      const rows = Array.isArray(pt.transactions) ? (pt.transactions as Record<string, unknown>[]) : [];
+      for (const row of rows) {
+        const cid = Number(row.contract_id);
+        if (!Number.isNaN(cid) && cid > 0) {
+          const buyP = Number(row.buy_price ?? 0);
+          const sellP = Number(row.sell_price ?? 0);
+          const profit = Number((sellP - buyP).toFixed(2));
+          const existing = this.closedContracts.get(cid) || {};
+          this.closedContracts.set(cid, {
+            ...existing,
+            ...row,
+            contract_id: cid,
+            buy_price: buyP,
+            sell_price: sellP,
+            profit,
+            status: profit >= 0 ? 'won' : 'lost',
+          });
+        }
+      }
+    } catch {
+      // Profit table unavailable
+    }
+
+    try {
+      const stmtRes = await this.request({ statement: 1, description: 1, limit: 25 }, 8000);
       const stmt = (stmtRes.statement as Record<string, unknown>) || {};
       const txs = Array.isArray(stmt.transactions) ? (stmt.transactions as Record<string, unknown>[]) : [];
-      if (txs.length > 0 && this.transactions.length === 0) {
+      if (txs.length > 0) {
         this.transactions = txs;
       }
     } catch {
       // Ignore statement limitation
     }
-
-    const snap = this.getSnapshot();
-    this.emit('snapshot', snap);
-    return snap;
   }
 
   public async connect(appId?: string): Promise<void> {
@@ -418,19 +476,32 @@ export class DerivSessionBridge {
       return;
     }
 
-    if (this.wsUrlOverride) {
-      await this.connectSocketUrl(this.wsUrlOverride);
+    if (this.connectInFlight) {
+      await this.connectInFlight;
       return;
     }
 
-    // Default to new Deriv Options public WS if no OTP URL is set yet
-    const publicBase = (
-      process.env.DERIV_WS_URL || 'wss://api.derivws.com/trading/v1/options/ws/public'
-    ).trim();
-    const url = publicBase.includes('/trading/v1/options/')
-      ? publicBase
-      : `${publicBase}?app_id=${encodeURIComponent(this.appId)}`;
-    await this.connectSocketUrl(url);
+    this.connectInFlight = (async () => {
+      if (this.bearerToken && this.activeLoginid) {
+        await this.connectAccountViaOtp(this.activeLoginid);
+        return;
+      }
+
+      // Default to new Deriv Options public WS if no authenticated OTP session is active
+      const publicBase = (
+        process.env.DERIV_WS_URL || 'wss://api.derivws.com/trading/v1/options/ws/public'
+      ).trim();
+      const url = publicBase.includes('/trading/v1/options/')
+        ? publicBase
+        : `${publicBase}?app_id=${encodeURIComponent(this.appId)}`;
+      await this.connectSocketUrl(url);
+    })();
+
+    try {
+      await this.connectInFlight;
+    } finally {
+      this.connectInFlight = null;
+    }
   }
 
   private async connectSocketUrl(url: string): Promise<void> {
@@ -456,10 +527,12 @@ export class DerivSessionBridge {
         }
       });
 
-      socket.once('error', (err) => {
+      socket.on('error', (err) => {
         if (!settled) {
           settled = true;
           reject(err);
+        } else {
+          console.error('[DerivSessionBridge] Runtime WebSocket error:', err.message);
         }
       });
 
@@ -469,6 +542,9 @@ export class DerivSessionBridge {
 
       socket.on('close', () => {
         this.connected = false;
+        this.wsUrlOverride = null;
+        this.tickSubscriptions.clear();
+        this.activeTickSubId = null;
         this.stopPingLoop();
         this.rejectAllPending(new Error('Deriv WebSocket connection closed.'));
         this.emit('connection', { connected: false, appId: this.appId });
@@ -600,8 +676,9 @@ export class DerivSessionBridge {
       const poc = msg.proposal_open_contract as Record<string, unknown>;
       const cid = Number(poc.contract_id);
       if (!Number.isNaN(cid) && cid > 0) {
-        if (Number(poc.is_sold) === 1 || poc.status !== 'open') {
+        if (Number(poc.is_sold) === 1 || (poc.status && poc.status !== 'open')) {
           this.openContracts.delete(cid);
+          this.closedContracts.set(cid, poc);
         } else {
           this.openContracts.set(cid, poc);
         }
@@ -794,7 +871,7 @@ export class DerivSessionBridge {
     return discovered;
   }
 
-  public async discoverNotouchIntradaySymbols(maxSymbols = 6): Promise<string[]> {
+  public async discoverNotouchIntradaySymbols(maxSymbols = 35): Promise<string[]> {
     if (
       this.cachedNotouchSymbols &&
       Date.now() - this.cachedNotouchSymbols.fetchedAt < 10 * 60 * 1000 &&
@@ -803,9 +880,13 @@ export class DerivSessionBridge {
       return this.cachedNotouchSymbols.symbols.slice(0, maxSymbols);
     }
 
-    const fallback = ['R_100', 'R_75', 'R_50', '1HZ100V', '1HZ75V', '1HZ50V', 'R_25', '1HZ25V'];
+    const fallback = [
+      'R_100', '1HZ100V', 'R_75', '1HZ75V', 'R_50', '1HZ50V',
+      'R_25', '1HZ25V', 'R_10', '1HZ10V', '1HZ15V', '1HZ30V',
+      '1HZ90V', 'RDBEAR', 'RDBULL',
+    ];
     try {
-      const symRes = await this.request({ active_symbols: 'brief' }, 8000);
+      const symRes = await this.request({ active_symbols: 'brief' }, 10000);
       const allSymbols = Array.isArray(symRes.active_symbols)
         ? (symRes.active_symbols as Record<string, unknown>[])
         : [];
@@ -813,7 +894,11 @@ export class DerivSessionBridge {
         (s) => Number(s.exchange_is_open ?? 1) === 1 && Number(s.is_trading_suspended ?? 0) === 0
       );
 
-      const priorityList = ['R_100', '1HZ100V', 'R_75', '1HZ75V', 'R_50', '1HZ50V', 'R_25', '1HZ25V', 'R_10', '1HZ10V'];
+      const priorityList = [
+        'R_100', '1HZ100V', 'R_75', '1HZ75V', 'R_50', '1HZ50V',
+        'R_25', '1HZ25V', 'R_10', '1HZ10V', '1HZ15V', '1HZ30V',
+        '1HZ90V', 'RDBEAR', 'RDBULL',
+      ];
       const ordered = openSymbols
         .map((s) => ({
           code: String(s.underlying_symbol || s.symbol || ''),
@@ -829,29 +914,31 @@ export class DerivSessionBridge {
           const synA = a.market.includes('synthetic') ? 0 : 1;
           const synB = b.market.includes('synthetic') ? 0 : 1;
           return synA - synB;
-        })
-        .slice(0, Math.max(maxSymbols * 2, 12));
+        });
 
       const verified: string[] = [];
-      const checks = await Promise.all(
-        ordered.map(async (item) => {
-          try {
-            const cfRes = await this.request({ contracts_for: item.code }, 6000);
-            const cf = (cfRes.contracts_for as Record<string, unknown>) || {};
-            const avail = Array.isArray(cf.available) ? (cf.available as Record<string, unknown>[]) : [];
-            const hasNotouchIntraday = avail.some(
-              (c) => c.contract_type === 'NOTOUCH' && String(c.expiry_type || '') === 'intraday'
-            );
-            return hasNotouchIntraday ? item.code : null;
-          } catch {
-            return null;
+      const batchSize = 10;
+      for (let i = 0; i < ordered.length; i += batchSize) {
+        const batch = ordered.slice(i, i + batchSize);
+        const checks = await Promise.all(
+          batch.map(async (item) => {
+            try {
+              const cfRes = await this.request({ contracts_for: item.code }, 6000);
+              const cf = (cfRes.contracts_for as Record<string, unknown>) || {};
+              const avail = Array.isArray(cf.available) ? (cf.available as Record<string, unknown>[]) : [];
+              const hasNotouchIntraday = avail.some(
+                (c) => c.contract_type === 'NOTOUCH' && String(c.expiry_type || '') === 'intraday'
+              );
+              return hasNotouchIntraday ? item.code : null;
+            } catch {
+              return null;
+            }
+          })
+        );
+        for (const sym of checks) {
+          if (sym && !verified.includes(sym)) {
+            verified.push(sym);
           }
-        })
-      );
-
-      for (const sym of checks) {
-        if (sym && !verified.includes(sym)) {
-          verified.push(sym);
         }
       }
 
@@ -947,13 +1034,25 @@ export class DerivSessionBridge {
     const bought = res.buy as Record<string, unknown>;
     const cid = Number(bought.contract_id);
     if (!Number.isNaN(cid) && cid > 0) {
+      this.openContracts.set(cid, {
+        contract_id: cid,
+        buy_price: Number(bought.buy_price ?? maxPrice),
+        payout: Number(bought.payout ?? 0),
+        longcode: bought.longcode,
+        shortcode: bought.shortcode,
+        purchase_time: bought.purchase_time,
+        status: 'open',
+      });
       await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }).catch(() => undefined);
     }
+    void this.syncPortfolioAndHistory(true);
+    this.emit('snapshot', this.getSnapshot());
     return bought;
   }
 
   public async sellContractEarly(contractId: number, minPrice = 0): Promise<Record<string, unknown>> {
     const res = await this.request({ sell: Number(contractId), price: Number(minPrice.toFixed(2)) });
+    void this.syncPortfolioAndHistory(true);
     return res.sell as Record<string, unknown>;
   }
 
@@ -968,7 +1067,7 @@ export class DerivSessionBridge {
           .map((s) => s.trim())
           .filter((s) => /^[A-Za-z0-9_.-]{2,32}$/.test(s))
       )
-    ).slice(0, 6);
+    ).slice(0, 35);
 
     if (cleanSymbols.length === 0) return;
 
@@ -985,11 +1084,14 @@ export class DerivSessionBridge {
     }
 
     const toSubscribe = cleanSymbols.filter((sym) => !this.tickSubscriptions.has(sym));
-    await Promise.allSettled(
-      toSubscribe.map((sym) =>
-        this.request({ ticks: sym, subscribe: 1 }, 7000).catch(() => undefined)
-      )
-    );
+    for (let i = 0; i < toSubscribe.length; i += 8) {
+      const batch = toSubscribe.slice(i, i + 8);
+      await Promise.allSettled(
+        batch.map((sym) =>
+          this.request({ ticks: sym, subscribe: 1 }, 7000).catch(() => undefined)
+        )
+      );
+    }
   }
 }
 

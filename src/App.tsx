@@ -133,6 +133,32 @@ export default function App() {
     };
   }, [sessionId]);
 
+  useEffect(() => {
+    if (!sessionId) return;
+    let cancelled = false;
+    const syncSnapshot = async () => {
+      try {
+        const res = await fetch('/api/deriv/snapshot', {
+          headers: { Authorization: `Bearer ${sessionId}` },
+        });
+        if (!cancelled && res.ok) {
+          const data = (await res.json()) as DerivSessionSnapshot;
+          setSnapshot(data);
+        }
+      } catch {
+        // Ignore transient network hiccup
+      }
+    };
+    void syncSnapshot();
+    const timer = setInterval(() => {
+      void syncSnapshot();
+    }, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [sessionId]);
+
   const primaryCtaLabel = snapshot?.activeAccount
     ? `${snapshot.activeAccount.loginid} · ${snapshot.activeAccount.balance.toFixed(2)} ${snapshot.activeAccount.currency}`
     : 'Connect Deriv';

@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Activity, Play, ShieldAlert, ShieldCheck, Sparkles, Square } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Activity, Play, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Square } from 'lucide-react';
 import {
   DerivSessionSnapshot,
   LearningStateSummary,
@@ -33,6 +33,7 @@ export function WarRoomSection({
   const [switchingAccount, setSwitchingAccount] = useState(false);
   const [sellingCid, setSellingCid] = useState<number | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const configSeqRef = useRef(0);
 
   useEffect(() => {
     if (liveWarRoomState) {
@@ -44,21 +45,40 @@ export function WarRoomSection({
   }, [liveWarRoomState]);
 
   const fetchAll = async () => {
+    const seqAtStart = configSeqRef.current;
     const headers: Record<string, string> = {};
     if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
-    const [wRes, lRes] = await Promise.all([
+
+    const requests: Promise<Response>[] = [
       fetch('/api/war-room/state', { headers }),
       fetch('/api/learning/state'),
-    ]);
-    if (wRes.ok) {
+    ];
+    if (sessionId) {
+      requests.push(fetch('/api/deriv/snapshot', { headers }));
+    }
+
+    const [wRes, lRes, dRes] = await Promise.all(requests);
+    if (seqAtStart !== configSeqRef.current) {
+      // Discard stale poll that started before a Start/Stop/Config mutation
+      return;
+    }
+
+    if (wRes?.ok) {
       const wData = (await wRes.json()) as WarRoomStateSnapshot;
       setState(wData);
       if (wData.settings.autoSelectMarket) {
         setSymbol(wData.settings.symbol);
       }
+      if (wData.sessionExpired && sessionId) {
+        setErrMsg('Backend session expired or restarted. Reconnect your Deriv account in Deriv Bridge to continue.');
+      }
     }
-    if (lRes.ok) {
+    if (lRes?.ok) {
       setLearning((await lRes.json()) as LearningStateSummary);
+    }
+    if (dRes?.ok && onSnapshotUpdate) {
+      const dData = (await dRes.json()) as DerivSessionSnapshot;
+      onSnapshotUpdate(dData);
     }
   };
 
@@ -88,6 +108,7 @@ export function WarRoomSection({
     const nextAuto = overrideAuto ?? autoSelectMarket;
     const nextSym = (overrideSymbol ?? symbol).trim() || 'R_100';
 
+    configSeqRef.current += 1;
     setBusy(true);
     setErrMsg(null);
     try {
@@ -207,8 +228,17 @@ export function WarRoomSection({
   const accounts = derivSnapshot?.accounts ?? [];
   const currency = activeAcc?.currency || 'USD';
   const openContracts = derivSnapshot?.openContracts ?? [];
+  const closedContracts = derivSnapshot?.closedContracts ?? [];
   const recentTx = derivSnapshot?.transactions ?? [];
   const marketRankings = state?.marketRankings ?? [];
+
+  const paramsChangedWhileRunning =
+    isRunning &&
+    state &&
+    (Math.abs(Number(stake) - state.settings.stake) > 0.001 ||
+      (!autoSelectMarket && symbol.trim() !== state.settings.symbol) ||
+      Math.abs((Number(tpPct) || 14) / 100 - state.settings.takeProfitRatio) > 0.001 ||
+      Math.abs((Number(rescuePct) || 20) / 100 - state.settings.rescueDistanceRatio) > 0.001);
 
   return (
     <div className="space-y-8">
@@ -217,7 +247,7 @@ export function WarRoomSection({
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div className="space-y-1">
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Autonomous NOTOUCH Loop · Auto-Select Best Market · Selected Real or Demo Account
+              Continuous Auto-Trader · Scans All Deriv NOTOUCH Markets · Runs Until You Stop It
             </p>
             <h2 className="text-xl font-semibold text-slate-900 dark:text-slate-50">
               Auto-Trading Control & Fixed Stake Console
@@ -260,6 +290,17 @@ export function WarRoomSection({
               >
                 <Square className="w-4 h-4" />
                 Stop Auto-Trading
+              </button>
+            )}
+
+            {paramsChangedWhileRunning && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void applyParamsWhileRunning()}
+                className="px-3.5 py-2.5 text-xs font-semibold rounded-lg bg-sky-600 text-white hover:bg-sky-700 cursor-pointer whitespace-nowrap"
+              >
+                Apply Stake / Settings
               </button>
             )}
 
@@ -329,7 +370,9 @@ export function WarRoomSection({
               min="0.35"
               value={stake}
               onChange={(e) => setStake(e.target.value)}
-              onBlur={() => void applyParamsWhileRunning()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void applyParamsWhileRunning();
+              }}
               className="w-full px-3 py-2 font-mono font-semibold tabular-nums rounded-lg border border-slate-400 dark:border-slate-600 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-50"
             />
           </label>
@@ -348,7 +391,7 @@ export function WarRoomSection({
                 }`}
               >
                 <Sparkles className="w-3 h-3" />
-                {autoSelectMarket ? 'AUTO' : 'MANUAL'}
+                {autoSelectMarket ? 'AUTO ALL' : 'MANUAL'}
               </button>
             </div>
             <input
@@ -356,7 +399,9 @@ export function WarRoomSection({
               disabled={autoSelectMarket}
               value={autoSelectMarket ? `AUTO · ${state?.settings.symbol || symbol}` : symbol}
               onChange={(e) => setSymbol(e.target.value)}
-              onBlur={() => void applyParamsWhileRunning()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void applyParamsWhileRunning();
+              }}
               className="w-full px-2.5 py-2 font-mono font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 disabled:opacity-80"
             />
           </div>
@@ -367,7 +412,6 @@ export function WarRoomSection({
               type="number"
               value={tpPct}
               onChange={(e) => setTpPct(e.target.value)}
-              onBlur={() => void applyParamsWhileRunning()}
               className="w-full px-2.5 py-2 font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
             />
           </label>
@@ -378,7 +422,6 @@ export function WarRoomSection({
               type="number"
               value={rescuePct}
               onChange={(e) => setRescuePct(e.target.value)}
-              onBlur={() => void applyParamsWhileRunning()}
               className="w-full px-2.5 py-2 font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
             />
           </label>
@@ -395,19 +438,19 @@ export function WarRoomSection({
           </div>
         </div>
 
-        {/* Auto-Market Scanner Leaderboard */}
+        {/* Auto-Market Scanner Leaderboard across ALL Eligible Deriv NOTOUCH Markets */}
         {marketRankings.length > 0 && (
           <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-slate-50/70 dark:bg-slate-950/60 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-sky-500" />
-                Auto-Market Scanner (Best NOTOUCH Market Ranked Live)
+                Scanning All {marketRankings.length} Eligible Deriv NOTOUCH Markets Live
               </span>
               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                 Active Winner: <strong className="text-slate-900 dark:text-slate-100">{state?.settings.symbol}</strong>
               </span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-xs">
               {marketRankings.map((m) => (
                 <div
                   key={m.symbol}
@@ -421,11 +464,13 @@ export function WarRoomSection({
                     <span className="text-slate-900 dark:text-slate-100">{m.symbol}</span>
                     <span
                       className={
-                        m.councilVerdict === 'EXECUTE'
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : m.councilVerdict === 'VETO'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-amber-600 dark:text-amber-400'
+                        m.selected
+                          ? 'text-sky-600 dark:text-sky-400'
+                          : m.councilVerdict === 'EXECUTE'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : m.councilVerdict === 'VETO'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
                       }
                     >
                       {m.selected ? 'ACTIVE' : m.councilVerdict}
@@ -451,20 +496,20 @@ export function WarRoomSection({
         {errMsg && (
           <div className="border border-rose-300 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 rounded-lg px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3">
             <span>{errMsg}</span>
-            {!activeAcc && onNavigateToDeriv && (
+            {(!activeAcc || state?.sessionExpired) && onNavigateToDeriv && (
               <button
                 type="button"
                 onClick={onNavigateToDeriv}
                 className="px-3 py-1.5 text-xs font-semibold rounded-md bg-rose-700 text-white hover:bg-rose-800 cursor-pointer whitespace-nowrap"
               >
-                Connect Deriv Account
+                Reconnect Deriv Account
               </button>
             )}
           </div>
         )}
       </section>
 
-      {/* Live Open Positions & Deriv Transaction Mirror right inside War Room */}
+      {/* Live Open Positions + Closed Positions + Deriv Transaction Mirror */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
         <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
@@ -473,24 +518,34 @@ export function WarRoomSection({
                 Live Open Positions (Mirrored on Deriv.com)
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Every trade executed on your {activeAcc ? (activeAcc.isVirtual ? 'Demo' : 'Real') : 'selected'} account appears here · Agent 16 monitors every tick
+                Synced live from Deriv portfolio on {activeAcc ? (activeAcc.isVirtual ? `Demo ${activeAcc.loginid}` : `Real ${activeAcc.loginid}`) : 'your account'}
               </p>
             </div>
-            <span className="text-xs font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-300">
-              {openContracts.length} Open
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-xs font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-300">
+                {openContracts.length} Open
+              </span>
+              <button
+                type="button"
+                onClick={() => void fetchAll()}
+                title="Refresh live & closed positions"
+                className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
+              </button>
+            </div>
           </div>
 
           {openContracts.length > 0 ? (
-            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
               {openContracts.map((c) => {
                 const cid = Number(c.contract_id);
                 const profit = Number(c.profit ?? 0);
                 const isValidSell = Number(c.is_valid_to_sell ?? 0) === 1;
                 return (
                   <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
-                    <div className="space-y-1">
-                      <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                    <div className="space-y-1 min-w-0">
+                      <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
                         #{cid} · {String(c.underlying_symbol || c.underlying || c.symbol || '')} ·{' '}
                         {String(c.contract_type || 'NOTOUCH')}
                       </div>
@@ -498,6 +553,11 @@ export function WarRoomSection({
                         Barrier: {String(c.barrier || '-')} · Stake: {Number(c.buy_price ?? 0).toFixed(2)} · Bid:{' '}
                         {Number(c.bid_price ?? 0).toFixed(2)}
                       </div>
+                      {Boolean(c.longcode) && (
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {String(c.longcode)}
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
                       <span
@@ -524,7 +584,7 @@ export function WarRoomSection({
           ) : (
             <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
               {activeAcc
-                ? 'No open NOTOUCH contracts right now. Trades opened automatically inside the Last 3 Minutes (or manually on Deriv.com) appear here live.'
+                ? 'No open NOTOUCH contracts right now. Any open trade executed by Auto-Trading or on Deriv.com syncs here every 3 seconds.'
                 : 'Connect your Deriv account to mirror live open positions here.'}
             </div>
           )}
@@ -534,39 +594,49 @@ export function WarRoomSection({
           <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
             <div>
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                Executed & Settled Deriv Transactions
+                Closed Positions (Settled / Sold on Deriv)
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Real-time buys, early profit-locks, and settlements synced from Deriv
+                All completed &amp; early-sold Deriv positions synced from profit_table &amp; contract settlements
               </p>
             </div>
             <span className="text-xs font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-300">
-              {recentTx.length} Events
+              {closedContracts.length} Closed
             </span>
           </div>
 
-          {recentTx.length > 0 ? (
-            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-72 overflow-y-auto">
-              {recentTx.slice(0, 12).map((tx, idx) => {
-                const amount = Number(tx.amount ?? 0);
+          {closedContracts.length > 0 ? (
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
+              {closedContracts.map((c) => {
+                const cid = Number(c.contract_id);
+                const buyPrice = Number(c.buy_price ?? 0);
+                const sellPrice = Number(c.sell_price ?? c.bid_price ?? 0);
+                const profit =
+                  c.profit !== undefined ? Number(c.profit) : Number((sellPrice - buyPrice).toFixed(2));
+                const won = profit >= 0;
                 return (
-                  <div key={`${String(tx.transaction_id ?? idx)}`} className="p-3.5 flex items-center justify-between gap-4 text-xs">
-                    <div>
-                      <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                        {String(tx.action || '').toUpperCase()} · #{String(tx.contract_id || tx.transaction_id || '')}
+                  <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
+                    <div className="space-y-1 min-w-0">
+                      <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        #{cid} · {String(c.underlying_symbol || c.shortcode || c.contract_type || 'NOTOUCH')}
                       </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {String(tx.longcode || tx.shortcode || '')}
+                      <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        Buy: {buyPrice.toFixed(2)} → Sell: {sellPrice.toFixed(2)} {currency} ·{' '}
+                        <span className={won ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-rose-600 dark:text-rose-400 font-semibold'}>
+                          {won ? 'WON' : 'LOST'}
+                        </span>
                       </div>
+                      {Boolean(c.longcode) && (
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {String(c.longcode)}
+                        </div>
+                      )}
                     </div>
-                    <div className="text-right font-mono tabular-nums shrink-0">
-                      <div className={amount >= 0 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-700 dark:text-slate-300 font-semibold'}>
-                        {amount >= 0 ? '+' : ''}
-                        {amount.toFixed(2)} {currency}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Bal: {Number(tx.balance_after ?? 0).toFixed(2)}
-                      </div>
+                    <div className="text-right font-mono font-semibold tabular-nums shrink-0">
+                      <span className={won ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                        {profit >= 0 ? '+' : ''}
+                        {profit.toFixed(2)} {currency}
+                      </span>
                     </div>
                   </div>
                 );
@@ -574,10 +644,62 @@ export function WarRoomSection({
             </div>
           ) : (
             <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              Waiting for Deriv account executions and settlements.
+              {activeAcc
+                ? 'No closed positions recorded yet on this account.'
+                : 'Connect your Deriv account to view settled & closed positions.'}
             </div>
           )}
         </div>
+      </section>
+
+      {/* Executed & Settled Deriv Transactions Ledger */}
+      <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Executed &amp; Settled Deriv Account Ledger
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Real-time buys, early profit-locks, and settlements synced from Deriv statement &amp; transaction stream
+            </p>
+          </div>
+          <span className="text-xs font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-300">
+            {recentTx.length} Events
+          </span>
+        </div>
+
+        {recentTx.length > 0 ? (
+          <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-64 overflow-y-auto">
+            {recentTx.slice(0, 15).map((tx, idx) => {
+              const amount = Number(tx.amount ?? 0);
+              return (
+                <div key={`${String(tx.transaction_id ?? idx)}`} className="p-3.5 flex items-center justify-between gap-4 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {String(tx.action || '').toUpperCase()} · #{String(tx.contract_id || tx.transaction_id || '')}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {String(tx.longcode || tx.shortcode || '')}
+                    </div>
+                  </div>
+                  <div className="text-right font-mono tabular-nums shrink-0">
+                    <div className={amount >= 0 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-700 dark:text-slate-300 font-semibold'}>
+                      {amount >= 0 ? '+' : ''}
+                      {amount.toFixed(2)} {currency}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Bal: {Number(tx.balance_after ?? 0).toFixed(2)}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            Waiting for Deriv account executions and settlements.
+          </div>
+        )}
       </section>
 
       {/* Live Config Matrix Heatmap & Live 20-Agent Debate Stream */}
