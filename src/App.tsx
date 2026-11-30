@@ -29,6 +29,7 @@ export default function App() {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<DerivSessionSnapshot | null>(null);
   const [liveWarRoomState, setLiveWarRoomState] = useState<WarRoomStateSnapshot | null>(null);
+  const [oauthError, setOauthError] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -42,6 +43,14 @@ export default function App() {
 
   useEffect(() => {
     const url = new URL(window.location.href);
+    const oauthErr = url.searchParams.get('oauth_error');
+    if (oauthErr) {
+      url.searchParams.delete('oauth_error');
+      window.history.replaceState({}, '', url.pathname + url.search);
+      setOauthError(oauthErr);
+      setActiveTab('deriv');
+      return;
+    }
     const oauthCode = url.searchParams.get('oauth_code');
     if (oauthCode) {
       url.searchParams.delete('oauth_code');
@@ -54,6 +63,7 @@ export default function App() {
         });
         if (res.ok) {
           const data = (await res.json()) as { sessionId: string; snapshot: DerivSessionSnapshot };
+          setOauthError(null);
           setSessionId(data.sessionId);
           setSnapshot(data.snapshot);
           setActiveTab('deriv');
@@ -78,10 +88,14 @@ export default function App() {
         return;
       }
       if (event.data?.type === 'DERIV_OAUTH_SUCCESS' && event.data.sessionId) {
+        setOauthError(null);
         setSessionId(String(event.data.sessionId));
         if (event.data.snapshot) {
           setSnapshot(event.data.snapshot as DerivSessionSnapshot);
         }
+        setActiveTab('deriv');
+      } else if (event.data?.type === 'DERIV_OAUTH_ERROR' && event.data.error) {
+        setOauthError(String(event.data.error));
         setActiveTab('deriv');
       }
     };
@@ -259,7 +273,9 @@ export default function App() {
           <DerivBridgeSection
             sessionId={sessionId}
             snapshot={snapshot}
+            oauthError={oauthError}
             onAuthenticated={(sid, snap) => {
+              setOauthError(null);
               setSessionId(sid);
               setSnapshot(snap);
             }}

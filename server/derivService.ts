@@ -67,80 +67,99 @@ export interface DerivSessionSnapshot {
   fullname?: string;
 }
 
-export function buildDerivOAuthUrl(params: {
-  appId?: string;
-  redirectUri?: string;
-  language?: string;
-  brand?: string;
-}): string {
-  const baseUrl = (process.env.DERIV_OAUTH_URL || 'https://oauth.deriv.com/oauth2/authorize').trim();
-  const appId = (params.appId || process.env.DERIV_APP_ID || '1089').trim();
-  const search = new URLSearchParams({
-    app_id: appId,
-    l: params.language || 'EN',
-    brand: params.brand || 'deriv',
-  });
-  if (params.redirectUri) {
-    search.set('redirect_uri', params.redirectUri.trim());
-  }
-  return `${baseUrl}?${search.toString()}`;
+export type ParsedDerivFallback =
+  | { kind: 'bearer'; token: string }
+  | { kind: 'oauth_code'; code: string; state?: string }
+  | { kind: 'legacy_accounts'; accounts: DerivAccountInternal[] };
+
+const DERIV_API_REST_BASE = (process.env.DERIV_API_REST_URL || 'https://api.derivws.com').replace(/\/$/, '');
+const DERIV_OAUTH_AUTH_BASE = (process.env.DERIV_OAUTH_URL || 'https://auth.deriv.com/oauth2/auth').trim();
+const DERIV_OAUTH_TOKEN_URL = (process.env.DERIV_OAUTH_TOKEN_URL || 'https://auth.deriv.com/oauth2/token').trim();
+const DERIV_WS_HEADERS = {
+  Origin: 'https://developers.deriv.com',
+  'User-Agent': 'Mozilla/5.0 (compatible; NOTOUCH-Syndicate/1.0)',
+};
+
+function base64Url(buf: Buffer): string {
+  return buf.toString('base64').replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 }
 
-export function parseDerivOAuthInput(rawInput: string): DerivAccountInternal[] {
+export function isValidDerivAppId(appId: string): boolean {
+  return /^[A-Za-z0-9_-]{2,64}$/.test(appId.trim());
+}
+
+export function parseDerivFallbackInput(rawInput: string): ParsedDerivFallback {
   const cleaned = rawInput.trim();
   if (!cleaned) {
-    throw new Error('OAuth redirect URL or token string cannot be empty.');
+    throw new Error('OAuth redirect URL or Personal Access Token cannot be empty.');
   }
 
-  let queryStr = '';
-  if (cleaned.includes('?')) {
-    const idx = cleaned.indexOf('?');
-    queryStr = cleaned.slice(idx + 1).split('#')[0];
-  } else if (cleaned.includes('acct1=') || cleaned.includes('token1=')) {
-    queryStr = cleaned.replace(/^\?/, '').split('#')[0];
-  } else {
-    if (!/^[A-Za-z0-9_-]{8,128}$/.test(cleaned)) {
-      throw new Error('Unrecognized Deriv OAuth redirect URL or API token format.');
+  // Check if pasted string is a URL or query string
+  if (cleaned.includes('?') || cleaned.includes('code=') || cleaned.includes('acct1=') || cleaned.includes('token1=')) {
+    const queryStr = cleaned.includes('?')
+      ? cleaned.slice(cleaned.indexOf('?') + 1).split('#')[0]
+      : cleaned.replace(/^\?/, '').split('#')[0];
+    const params = new URLSearchParams(queryStr);
+
+    const oauthErr = params.get('error_description') || params.get('error');
+    if (oauthErr) {
+      throw new Error(`Deriv OAuth returned an error: ${oauthErr}`);
     }
-    return [
-      {
-        loginid: 'PENDING_DISCOVERY',
-        token: cleaned,
-        currency: 'USD',
-        isVirtual: false,
-        accountType: 'pending',
-        balance: 0,
-        landingCompany: '',
-      },
-    ];
-  }
 
-  const params = new URLSearchParams(queryStr);
-  const accounts: DerivAccountInternal[] = [];
-  let idx = 1;
-  while (params.has(`token${idx}`) || params.has(`acct${idx}`)) {
-    const loginid = (params.get(`acct${idx}`) || '').trim();
-    const token = (params.get(`token${idx}`) || '').trim();
-    const currency = (params.get(`cur${idx}`) || 'USD').trim().toUpperCase();
-    if (loginid && token) {
-      const isVirtual = loginid.toUpperCase().startsWith('VRT');
-      accounts.push({
-        loginid,
-        token,
-        currency,
-        isVirtual,
-        accountType: isVirtual ? 'demo' : 'real',
-        balance: 0,
-        landingCompany: '',
-      });
+    const code = (params.get('code') || '').trim();
+    if (code) {
+      const state = (params.get('state') || '').trim() || undefined;
+      return { kind: 'oauth_code', code, state };
     }
-    idx += 1;
+
+    const accounts: DerivAccountInternal[] = [];
+    let idx = 1;
+    while (params.has(`token${idx}`) || params.has(`acct${idx}`)) {
+      const loginid = (params.get(`acct${idx}`) || '').trim();
+      const token = (params.get(`token${idx}`) || '').trim();
+      const currency = (params.get(`cur${idx}`) || 'USD').trim().toUpperCase();
+      if (loginid && token) {
+        const isVirtual = loginid.toUpperCase().startsWith('VRT');
+        accounts.push({
+          loginid,
+          token,
+          currency,
+          isVirtual,
+          accountType: isVirtual ? 'demo' : 'real',
+          balance: 0,
+          landingCompany: '',
+        });
+      }
+      idx += 1;
+    }
+    if (accounts.length > 0) {
+      return { kind: 'legacy_accounts', accounts };
+    }
+    throw new Error('No authorization code or acctN/tokenN pairs found in pasted URL.');
   }
 
-  if (accounts.length === 0) {
-    throw new Error('No valid acctN/tokenN pairs found in Deriv OAuth redirect URL.');
+  // Direct Personal Access Token (pat_...) or OAuth Bearer token / JWT
+  if (!/^[A-Za-z0-9._-]{10,4096}$/.test(cleaned)) {
+    throw new Error('Unrecognized Deriv token or redirect URL format.');
   }
-  return accounts;
+  return { kind: 'bearer', token: cleaned };
+}
+
+async function extractDerivRestError(res: Response): Promise<string> {
+  const text = await res.text();
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+      const first = parsed.errors[0] as Record<string, unknown>;
+      return String(first.message || first.code || `HTTP ${res.status}`);
+    }
+    if (typeof parsed.error_description === 'string') return parsed.error_description;
+    if (typeof parsed.message === 'string') return parsed.message;
+    if (typeof parsed.error === 'string') return parsed.error;
+  } catch {
+    // Plain text response
+  }
+  return text.trim() || `Deriv HTTP ${res.status}`;
 }
 
 type PendingResolver = {
@@ -155,6 +174,8 @@ export class DerivSessionBridge {
   public readonly sessionId: string;
   private appId: string;
   private ws: WebSocket | null = null;
+  private wsUrlOverride: string | null = null;
+  private bearerToken: string | null = null;
   private reqCounter = 0;
   private pending = new Map<number, PendingResolver>();
   private pingInterval: NodeJS.Timeout | null = null;
@@ -174,6 +195,16 @@ export class DerivSessionBridge {
   constructor(sessionId: string, appId?: string) {
     this.sessionId = sessionId;
     this.appId = (appId || process.env.DERIV_APP_ID || '1089').trim();
+  }
+
+  public getAppId(): string {
+    return this.appId;
+  }
+
+  public setAppId(appId?: string): void {
+    if (appId && appId.trim() && isValidDerivAppId(appId)) {
+      this.appId = appId.trim();
+    }
   }
 
   public subscribeListener(listener: SessionEventListener): () => void {
@@ -202,7 +233,7 @@ export class DerivSessionBridge {
       balance: acc.balance,
       landingCompany: acc.landingCompany,
       isActive: acc.loginid === this.activeLoginid,
-      hasToken: Boolean(acc.token),
+      hasToken: Boolean(this.bearerToken || acc.token),
     }));
     const activeAccount = accountsList.find((a) => a.isActive) || null;
     return {
@@ -219,10 +250,161 @@ export class DerivSessionBridge {
     };
   }
 
+  private buildDerivHeaders(token: string): Record<string, string> {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+    };
+    if (this.appId) {
+      headers['Deriv-App-ID'] = this.appId;
+    }
+    return headers;
+  }
+
+  public async authorizeBearerToken(bearerToken: string, appId?: string): Promise<DerivSessionSnapshot> {
+    if (appId) this.setAppId(appId);
+    const token = bearerToken.trim();
+    if (!token) {
+      throw new Error('Bearer / Personal Access Token is required.');
+    }
+
+    const res = await fetch(`${DERIV_API_REST_BASE}/trading/v1/options/accounts`, {
+      method: 'GET',
+      headers: this.buildDerivHeaders(token),
+    });
+
+    if (!res.ok) {
+      const msg = await extractDerivRestError(res);
+      throw new Error(`Deriv authentication rejected (${res.status}): ${msg}`);
+    }
+
+    const payload = (await res.json()) as Record<string, unknown>;
+    const rawList = Array.isArray(payload.data)
+      ? (payload.data as Record<string, unknown>[])
+      : Array.isArray(payload)
+        ? (payload as unknown as Record<string, unknown>[])
+        : [];
+
+    if (rawList.length === 0) {
+      throw new Error(
+        'Authenticated with Deriv, but no Options accounts were returned. Create a Demo or Real Options account in Deriv Trader Hub first.'
+      );
+    }
+
+    this.bearerToken = token;
+    this.accounts.clear();
+
+    for (const item of rawList) {
+      const loginid = String(item.account_id ?? item.id ?? item.loginid ?? '').trim();
+      if (!loginid) continue;
+      const rawType = String(item.account_type ?? item.type ?? '').toLowerCase();
+      const isVirtual =
+        rawType === 'demo' ||
+        rawType === 'virtual' ||
+        Number(item.is_virtual ?? 0) === 1 ||
+        loginid.toUpperCase().startsWith('VRT');
+      const currency = String(item.currency ?? 'USD').toUpperCase();
+      const balance = Number(item.balance ?? 0);
+      const landingCompany = String(item.group ?? item.landing_company_name ?? '');
+
+      this.accounts.set(loginid, {
+        loginid,
+        token,
+        currency,
+        isVirtual,
+        accountType: isVirtual ? 'demo' : 'real',
+        balance: Number.isNaN(balance) ? 0 : balance,
+        landingCompany,
+      });
+    }
+
+    const allAccounts = Array.from(this.accounts.values());
+    if (allAccounts.length === 0) {
+      throw new Error('Deriv returned account records without valid account IDs.');
+    }
+
+    // Default to Demo account first when available for immediate safe verification
+    const preferred = allAccounts.find((a) => a.isVirtual) || allAccounts[0];
+    return await this.connectAccountViaOtp(preferred.loginid);
+  }
+
+  public async connectAccountViaOtp(targetLoginid: string): Promise<DerivSessionSnapshot> {
+    if (!this.bearerToken) {
+      throw new Error('No Deriv session token found. Please sign in again.');
+    }
+    const acc = this.accounts.get(targetLoginid);
+    if (!acc) {
+      throw new Error(`Account ${targetLoginid} not found.`);
+    }
+
+    const otpRes = await fetch(
+      `${DERIV_API_REST_BASE}/trading/v1/options/accounts/${encodeURIComponent(targetLoginid)}/otp`,
+      {
+        method: 'POST',
+        headers: this.buildDerivHeaders(this.bearerToken),
+      }
+    );
+
+    if (!otpRes.ok) {
+      const msg = await extractDerivRestError(otpRes);
+      throw new Error(`Failed to open WebSocket OTP for ${targetLoginid}: ${msg}`);
+    }
+
+    const otpJson = (await otpRes.json()) as { data?: { url?: string }; url?: string };
+    const wsUrl = (otpJson?.data?.url || otpJson?.url || '').trim();
+    if (!wsUrl || !wsUrl.startsWith('wss://')) {
+      throw new Error('Deriv OTP endpoint did not return a valid wss:// WebSocket URL.');
+    }
+
+    await this.disconnectWsOnly();
+    this.wsUrlOverride = wsUrl;
+    this.activeLoginid = targetLoginid;
+    this.openContracts.clear();
+    this.transactions = [];
+
+    await this.connectSocketUrl(wsUrl);
+
+    await Promise.allSettled([
+      this.request({ balance: 1, subscribe: 1 }, 8000),
+      this.request({ transaction: 1, subscribe: 1 }, 8000),
+      this.request({ proposal_open_contract: 1, subscribe: 1 }, 8000),
+    ]);
+
+    try {
+      const portfolioRes = await this.request({ portfolio: 1 }, 8000);
+      const portfolio = (portfolioRes.portfolio as Record<string, unknown>) || {};
+      const contracts = Array.isArray(portfolio.contracts) ? (portfolio.contracts as Record<string, unknown>[]) : [];
+      for (const c of contracts) {
+        const cid = Number(c.contract_id);
+        if (!Number.isNaN(cid) && cid > 0) {
+          this.openContracts.set(cid, c);
+          await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }, 6000).catch(() => undefined);
+        }
+      }
+    } catch {
+      // Portfolio empty or unsupported
+    }
+
+    try {
+      const stmtRes = await this.request({ statement: 1, description: 1, limit: 20 }, 8000);
+      const stmt = (stmtRes.statement as Record<string, unknown>) || {};
+      const txs = Array.isArray(stmt.transactions) ? (stmt.transactions as Record<string, unknown>[]) : [];
+      if (txs.length > 0 && this.transactions.length === 0) {
+        this.transactions = txs;
+      }
+    } catch {
+      // Ignore statement limitation
+    }
+
+    const snap = this.getSnapshot();
+    this.emit('snapshot', snap);
+    return snap;
+  }
+
   public async connect(appId?: string): Promise<void> {
     if (appId && appId.trim()) {
       const nextAppId = appId.trim();
-      if (nextAppId !== this.appId && this.ws) {
+      if (nextAppId !== this.appId && this.ws && !this.wsUrlOverride) {
         await this.disconnectWsOnly();
       }
       this.appId = nextAppId;
@@ -232,12 +414,26 @@ export class DerivSessionBridge {
       return;
     }
 
+    if (this.wsUrlOverride) {
+      await this.connectSocketUrl(this.wsUrlOverride);
+      return;
+    }
+
+    // Default to new Deriv Options public WS if no OTP URL is set yet
+    const publicBase = (
+      process.env.DERIV_WS_URL || 'wss://api.derivws.com/trading/v1/options/ws/public'
+    ).trim();
+    const url = publicBase.includes('/trading/v1/options/')
+      ? publicBase
+      : `${publicBase}?app_id=${encodeURIComponent(this.appId)}`;
+    await this.connectSocketUrl(url);
+  }
+
+  private async connectSocketUrl(url: string): Promise<void> {
     this.closing = false;
-    const base = (process.env.DERIV_WS_URL || 'wss://ws.derivws.com/websockets/v3').trim();
-    const url = `${base}?app_id=${encodeURIComponent(this.appId)}`;
 
     await new Promise<void>((resolve, reject) => {
-      const socket = new WebSocket(url);
+      const socket = new WebSocket(url, { headers: DERIV_WS_HEADERS });
       let settled = false;
 
       socket.once('open', () => {
@@ -247,6 +443,13 @@ export class DerivSessionBridge {
         this.startPingLoop();
         this.emit('connection', { connected: true, appId: this.appId });
         resolve();
+      });
+
+      socket.once('unexpected-response', (_req, res) => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`Unexpected Deriv WebSocket response: HTTP ${res.statusCode}`));
+        }
       });
 
       socket.once('error', (err) => {
@@ -276,7 +479,11 @@ export class DerivSessionBridge {
     this.stopPingLoop();
     if (this.ws) {
       this.ws.removeAllListeners();
-      this.ws.close();
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore close errors
+      }
       this.ws = null;
     }
     this.connected = false;
@@ -322,15 +529,19 @@ export class DerivSessionBridge {
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
       try {
+        if (this.bearerToken && this.activeLoginid) {
+          await this.connectAccountViaOtp(this.activeLoginid);
+          return;
+        }
         await this.connect(this.appId);
         const active = this.activeLoginid ? this.accounts.get(this.activeLoginid) : undefined;
-        if (active?.token) {
+        if (active?.token && !this.bearerToken) {
           await this.authorizeToken(active.token);
         }
       } catch {
         this.scheduleReconnect();
       }
-    }, 2500);
+    }, 3000);
   }
 
   private rejectAllPending(err: Error): void {
@@ -365,7 +576,7 @@ export class DerivSessionBridge {
     const msgType = typeof msg.msg_type === 'string' ? msg.msg_type : '';
     if (msgType === 'balance' && msg.balance && typeof msg.balance === 'object') {
       const bal = msg.balance as Record<string, unknown>;
-      const loginid = typeof bal.loginid === 'string' ? bal.loginid : '';
+      const loginid = String(bal.account_id || bal.loginid || this.activeLoginid || '');
       if (loginid && this.accounts.has(loginid)) {
         const acc = this.accounts.get(loginid)!;
         acc.balance = Number(bal.balance ?? acc.balance);
@@ -431,17 +642,21 @@ export class DerivSessionBridge {
         this.accounts.set(acc.loginid, acc);
       }
     }
-    // Prefer Demo if available? Keep user's first returned account (usually primary selected) or Real/Demo switchable
     return await this.authorizeToken(accounts[0].token);
   }
 
   public async authorizeToken(token: string): Promise<DerivSessionSnapshot> {
+    if (token.startsWith('pat_') || token.includes('.')) {
+      return await this.authorizeBearerToken(token);
+    }
+
+    // Legacy WS v3 authorize fallback if legacy a1- token is provided
     await this.connect(this.appId);
     for (const stream of ['balance', 'transaction', 'proposal_open_contract']) {
       try {
-        await this.request({ forget_all: stream }, 5000);
+        await this.request({ forget_all: stream }, 4000);
       } catch {
-        // Ignore if no prior subscription
+        // Ignore
       }
     }
 
@@ -484,36 +699,10 @@ export class DerivSessionBridge {
 
     this.openContracts.clear();
     await Promise.allSettled([
-      this.request({ balance: 1, account: 'all', subscribe: 1 }),
+      this.request({ balance: 1, subscribe: 1 }),
       this.request({ transaction: 1, subscribe: 1 }),
       this.request({ proposal_open_contract: 1, subscribe: 1 }),
     ]);
-
-    try {
-      const portfolioRes = await this.request({ portfolio: 1 });
-      const portfolio = (portfolioRes.portfolio as Record<string, unknown>) || {};
-      const contracts = Array.isArray(portfolio.contracts) ? (portfolio.contracts as Record<string, unknown>[]) : [];
-      for (const c of contracts) {
-        const cid = Number(c.contract_id);
-        if (!Number.isNaN(cid) && cid > 0) {
-          this.openContracts.set(cid, c);
-          await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 });
-        }
-      }
-    } catch {
-      // Portfolio may be empty
-    }
-
-    try {
-      const stmtRes = await this.request({ statement: 1, description: 1, limit: 20 });
-      const stmt = (stmtRes.statement as Record<string, unknown>) || {};
-      const txs = Array.isArray(stmt.transactions) ? (stmt.transactions as Record<string, unknown>[]) : [];
-      if (txs.length > 0 && this.transactions.length === 0) {
-        this.transactions = txs;
-      }
-    } catch {
-      // Ignore statement read error if scope is limited
-    }
 
     const snap = this.getSnapshot();
     this.emit('snapshot', snap);
@@ -525,19 +714,21 @@ export class DerivSessionBridge {
     if (!acc) {
       throw new Error(`Account ${targetLoginid} not found in session.`);
     }
+    if (this.bearerToken) {
+      return await this.connectAccountViaOtp(targetLoginid);
+    }
     if (!acc.token) {
-      throw new Error(`No OAuth token stored for ${targetLoginid}. Re-authenticate with Deriv OAuth to unlock all accounts.`);
+      throw new Error(`No token stored for ${targetLoginid}. Re-authenticate with Deriv to unlock all accounts.`);
     }
     this.transactions = [];
     return await this.authorizeToken(acc.token);
   }
 
   public async scanNotouchUniverse(maxSymbols = 18): Promise<NotouchContractSpec[]> {
-    const symRes = await this.request({ active_symbols: 'brief', product_type: 'basic' });
+    const symRes = await this.request({ active_symbols: 'brief' });
     const allSymbols = Array.isArray(symRes.active_symbols) ? (symRes.active_symbols as Record<string, unknown>[]) : [];
-    // Prioritize synthetic volatility / 1s / jump indices first, then forex
     const sorted = allSymbols
-      .filter((s) => Number(s.exchange_is_open ?? 1) === 1)
+      .filter((s) => Number(s.exchange_is_open ?? 1) === 1 && Number(s.is_trading_suspended ?? 0) === 0)
       .sort((a, b) => {
         const ma = String(a.market || '');
         const mb = String(b.market || '');
@@ -547,20 +738,17 @@ export class DerivSessionBridge {
       })
       .slice(0, maxSymbols);
 
-    const currency = this.activeLoginid ? this.accounts.get(this.activeLoginid)?.currency || 'USD' : 'USD';
     const discovered: NotouchContractSpec[] = [];
-
     const chunkSize = 5;
+
     for (let i = 0; i < sorted.length; i += chunkSize) {
       const batch = sorted.slice(i, i + chunkSize);
       const batchResults = await Promise.all(
         batch.map(async (sym) => {
-          const symbolCode = String(sym.symbol);
+          const symbolCode = String(sym.underlying_symbol || sym.symbol || '');
+          if (!symbolCode) return [];
           try {
-            const cfRes = await this.request(
-              { contracts_for: symbolCode, currency, product_type: 'basic' },
-              8000
-            );
+            const cfRes = await this.request({ contracts_for: symbolCode }, 8000);
             const cf = (cfRes.contracts_for as Record<string, unknown>) || {};
             const avail = Array.isArray(cf.available) ? (cf.available as Record<string, unknown>[]) : [];
             return avail
@@ -568,7 +756,7 @@ export class DerivSessionBridge {
               .map(
                 (c): NotouchContractSpec => ({
                   symbol: symbolCode,
-                  displayName: String(sym.display_name || symbolCode),
+                  displayName: String(sym.underlying_symbol_name || sym.display_name || symbolCode),
                   market: String(sym.market_display_name || sym.market || ''),
                   submarket: String(sym.submarket_display_name || sym.submarket || ''),
                   contractType: 'NOTOUCH',
@@ -625,7 +813,7 @@ export class DerivSessionBridge {
                 currency,
                 duration: cell.duration,
                 duration_unit: cell.durationUnit,
-                symbol: params.symbol,
+                underlying_symbol: params.symbol,
                 barrier: cell.barrier,
               },
               9000
@@ -676,7 +864,7 @@ export class DerivSessionBridge {
     const bought = res.buy as Record<string, unknown>;
     const cid = Number(bought.contract_id);
     if (!Number.isNaN(cid) && cid > 0) {
-      await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 });
+      await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }).catch(() => undefined);
     }
     return bought;
   }
@@ -699,9 +887,18 @@ export class DerivSessionBridge {
   }
 }
 
+interface PendingOAuthState {
+  codeVerifier: string;
+  appId: string;
+  redirectUri: string;
+  scope: string;
+  createdAt: number;
+}
+
 class DerivSessionManager {
   private sessions = new Map<string, DerivSessionBridge>();
   private oneTimeCodes = new Map<string, string>();
+  private oauthStates = new Map<string, PendingOAuthState>();
 
   public createSession(appId?: string): DerivSessionBridge {
     const sessionId = crypto.randomBytes(24).toString('hex');
@@ -716,9 +913,102 @@ class DerivSessionManager {
 
   public getOrCreateSession(sessionId?: string | null, appId?: string): DerivSessionBridge {
     if (sessionId && this.sessions.has(sessionId)) {
-      return this.sessions.get(sessionId)!;
+      const existing = this.sessions.get(sessionId)!;
+      if (appId) existing.setAppId(appId);
+      return existing;
     }
     return this.createSession(appId);
+  }
+
+  public issueOAuthUrl(params: {
+    appId?: string;
+    redirectUri: string;
+    scope?: string;
+  }): { url: string; appId: string; redirectUri: string; state: string } {
+    const appId = (params.appId || process.env.DERIV_APP_ID || '1089').trim();
+    if (!isValidDerivAppId(appId)) {
+      throw new Error('Invalid Deriv App ID format.');
+    }
+    const scope = (params.scope || 'trade').trim() || 'trade';
+    const state = crypto.randomBytes(16).toString('hex');
+    const codeVerifier = base64Url(crypto.randomBytes(48));
+    const codeChallenge = base64Url(crypto.createHash('sha256').update(codeVerifier).digest());
+
+    this.oauthStates.set(state, {
+      codeVerifier,
+      appId,
+      redirectUri: params.redirectUri.trim(),
+      scope,
+      createdAt: Date.now(),
+    });
+    setTimeout(() => {
+      this.oauthStates.delete(state);
+    }, 15 * 60 * 1000);
+
+    const search = new URLSearchParams({
+      response_type: 'code',
+      client_id: appId,
+      redirect_uri: params.redirectUri.trim(),
+      scope,
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+    });
+
+    return {
+      url: `${DERIV_OAUTH_AUTH_BASE}?${search.toString()}`,
+      appId,
+      redirectUri: params.redirectUri.trim(),
+      state,
+    };
+  }
+
+  public async exchangeOAuthCode(params: {
+    code: string;
+    state?: string;
+    fallbackAppId?: string;
+    fallbackRedirectUri?: string;
+  }): Promise<{ accessToken: string; appId: string }> {
+    const pending = params.state ? this.oauthStates.get(params.state) : undefined;
+    if (params.state && pending) {
+      this.oauthStates.delete(params.state);
+    }
+
+    const appId = pending?.appId || params.fallbackAppId || (process.env.DERIV_APP_ID || '1089').trim();
+    const redirectUri = pending?.redirectUri || params.fallbackRedirectUri || '';
+
+    const form = new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: appId,
+      code: params.code,
+    });
+    if (pending?.codeVerifier) {
+      form.set('code_verifier', pending.codeVerifier);
+    }
+    if (redirectUri) {
+      form.set('redirect_uri', redirectUri);
+    }
+
+    const tokenRes = await fetch(DERIV_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: form.toString(),
+    });
+
+    if (!tokenRes.ok) {
+      const errMsg = await extractDerivRestError(tokenRes);
+      throw new Error(`Deriv OAuth token exchange failed: ${errMsg}`);
+    }
+
+    const tokenJson = (await tokenRes.json()) as { access_token?: string };
+    const accessToken = (tokenJson.access_token || '').trim();
+    if (!accessToken) {
+      throw new Error('Deriv OAuth token endpoint did not return an access_token.');
+    }
+    return { accessToken, appId };
   }
 
   public issueOneTimeCode(sessionId: string): string {

@@ -4,8 +4,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
-  buildDerivOAuthUrl,
-  parseDerivOAuthInput,
+  isValidDerivAppId,
+  parseDerivFallbackInput,
   SESSION_MANAGER,
 } from './server/derivService.ts';
 import { BRAIN_ROUTER, Last3MinEvaluationInput } from './server/brainRouter.ts';
@@ -41,6 +41,15 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;');
 }
 
+function resolveAppBaseUrl(req: Request): string {
+  if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
+    return process.env.APP_URL.replace(/\/$/, '');
+  }
+  const forwardedHost = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
+  const forwardedProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  return `${forwardedProto}://${forwardedHost}`;
+}
+
 async function startServer() {
   await LEARNING_ENGINE.init();
 
@@ -54,24 +63,25 @@ async function startServer() {
       phase: 4,
       runtime: 'express-ws-vite',
       database: DATA_COLLECTOR.getStorageMode(),
+      defaultAppId: process.env.DERIV_APP_ID && process.env.DERIV_APP_ID !== '1089' ? process.env.DERIV_APP_ID : '',
       timestamp: new Date().toISOString(),
     });
   });
 
   app.get('/api/auth/deriv/url', (req: Request, res: Response) => {
-    const appId = typeof req.query.app_id === 'string' ? req.query.app_id.trim() : undefined;
-    const forwardedHost = req.get('x-forwarded-host') || req.get('host');
-    const forwardedProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
-    const baseAppUrl = (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL')
-      ? process.env.APP_URL.replace(/\/$/, '')
-      : `${forwardedProto}://${forwardedHost}`;
-    const redirectUri = `${baseAppUrl}/auth/callback`;
-    const url = buildDerivOAuthUrl({ appId, redirectUri });
-    res.json({
-      url,
-      redirectUri,
-      appId: appId || process.env.DERIV_APP_ID || '1089',
-    });
+    try {
+      const appId = typeof req.query.app_id === 'string' && req.query.app_id.trim()
+        ? req.query.app_id.trim()
+        : undefined;
+      const scope = typeof req.query.scope === 'string' && req.query.scope.trim()
+        ? req.query.scope.trim()
+        : 'trade';
+      const redirectUri = `${resolveAppBaseUrl(req)}/auth/callback`;
+      const issued = SESSION_MANAGER.issueOAuthUrl({ appId, redirectUri, scope });
+      res.json(issued);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate Deriv OAuth URL.' });
+    }
   });
 
   const handleOAuthCallback = async (req: Request, res: Response) => {
@@ -79,15 +89,34 @@ async function startServer() {
       const idx = req.originalUrl.indexOf('?');
       const rawQuery = idx >= 0 ? req.originalUrl.slice(idx) : '';
       if (!rawQuery) {
-        res.status(400).send('Missing Deriv OAuth callback query parameters.');
-        return;
+        throw new Error('Missing Deriv OAuth callback query parameters.');
       }
-      const accounts = parseDerivOAuthInput(rawQuery);
-      const appId = typeof req.query.app_id === 'string' ? req.query.app_id : undefined;
-      const bridge = SESSION_MANAGER.createSession(appId);
-      const snapshot = await bridge.registerOAuthAccounts(accounts);
-      const oneTimeCode = SESSION_MANAGER.issueOneTimeCode(bridge.sessionId);
 
+      const parsed = parseDerivFallbackInput(rawQuery);
+      const qAppId = typeof req.query.app_id === 'string' ? req.query.app_id.trim() : undefined;
+      const fallbackRedirectUri = `${resolveAppBaseUrl(req)}/auth/callback`;
+
+      let bridge;
+      let snapshot;
+
+      if (parsed.kind === 'oauth_code') {
+        const exchanged = await SESSION_MANAGER.exchangeOAuthCode({
+          code: parsed.code,
+          state: parsed.state,
+          fallbackAppId: qAppId,
+          fallbackRedirectUri,
+        });
+        bridge = SESSION_MANAGER.createSession(exchanged.appId);
+        snapshot = await bridge.authorizeBearerToken(exchanged.accessToken, exchanged.appId);
+      } else if (parsed.kind === 'legacy_accounts') {
+        bridge = SESSION_MANAGER.createSession(qAppId);
+        snapshot = await bridge.registerOAuthAccounts(parsed.accounts);
+      } else {
+        bridge = SESSION_MANAGER.createSession(qAppId);
+        snapshot = await bridge.authorizeBearerToken(parsed.token, qAppId);
+      }
+
+      const oneTimeCode = SESSION_MANAGER.issueOneTimeCode(bridge.sessionId);
       const postPayload = JSON.stringify({
         type: 'DERIV_OAUTH_SUCCESS',
         sessionId: bridge.sessionId,
@@ -111,7 +140,25 @@ async function startServer() {
 </html>`);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'OAuth callback error';
-      res.status(400).send(`Deriv OAuth Error: ${escapeHtml(message)}`);
+      const errPayload = JSON.stringify({
+        type: 'DERIV_OAUTH_ERROR',
+        error: message,
+      });
+      res.status(400).setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(`<!doctype html>
+<html lang="en">
+  <body style="font-family: system-ui, sans-serif; padding: 24px; background: #0f172a; color: #fecaca;">
+    <p>Deriv OAuth Error: ${escapeHtml(message)}</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage(${errPayload}, '*');
+        setTimeout(() => window.close(), 1200);
+      } else {
+        window.location.href = '/?oauth_error=' + encodeURIComponent(${JSON.stringify(message)});
+      }
+    </script>
+  </body>
+</html>`);
     }
   };
 
@@ -141,14 +188,31 @@ async function startServer() {
   app.post('/api/auth/deriv/fallback', async (req: Request, res: Response) => {
     try {
       const rawInput = typeof req.body?.redirectUrlOrToken === 'string' ? req.body.redirectUrlOrToken : '';
-      const appId = typeof req.body?.appId === 'string' ? req.body.appId.trim() : undefined;
-      const existingSessionId = extractBearerSession(req);
-      const accounts = parseDerivOAuthInput(rawInput);
-      const bridge = SESSION_MANAGER.getOrCreateSession(existingSessionId, appId);
-      if (appId) {
-        await bridge.connect(appId);
+      const rawAppId = typeof req.body?.appId === 'string' ? req.body.appId.trim() : '';
+      if (rawAppId && !isValidDerivAppId(rawAppId)) {
+        res.status(400).json({ error: 'Invalid Deriv App ID format.' });
+        return;
       }
-      const snapshot = await bridge.registerOAuthAccounts(accounts);
+      const appId = rawAppId || undefined;
+      const existingSessionId = extractBearerSession(req);
+      const parsed = parseDerivFallbackInput(rawInput);
+      const bridge = SESSION_MANAGER.getOrCreateSession(existingSessionId, appId);
+
+      let snapshot;
+      if (parsed.kind === 'bearer') {
+        snapshot = await bridge.authorizeBearerToken(parsed.token, appId);
+      } else if (parsed.kind === 'oauth_code') {
+        const exchanged = await SESSION_MANAGER.exchangeOAuthCode({
+          code: parsed.code,
+          state: parsed.state,
+          fallbackAppId: appId,
+          fallbackRedirectUri: `${resolveAppBaseUrl(req)}/auth/callback`,
+        });
+        snapshot = await bridge.authorizeBearerToken(exchanged.accessToken, exchanged.appId);
+      } else {
+        if (appId) await bridge.connect(appId);
+        snapshot = await bridge.registerOAuthAccounts(parsed.accounts);
+      }
       res.json({ sessionId: bridge.sessionId, snapshot });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Fallback authentication failed.' });

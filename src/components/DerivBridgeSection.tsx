@@ -1,4 +1,4 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   ExternalLink,
@@ -16,6 +16,7 @@ import {
 interface DerivBridgeSectionProps {
   sessionId: string | null;
   snapshot: DerivSessionSnapshot | null;
+  oauthError?: string | null;
   onAuthenticated: (sessionId: string, snapshot: DerivSessionSnapshot) => void;
   onSnapshotUpdate: (snapshot: DerivSessionSnapshot) => void;
 }
@@ -23,10 +24,12 @@ interface DerivBridgeSectionProps {
 export function DerivBridgeSection({
   sessionId,
   snapshot,
+  oauthError,
   onAuthenticated,
   onSnapshotUpdate,
 }: DerivBridgeSectionProps) {
-  const [appId, setAppId] = useState('1089');
+  const [appId, setAppId] = useState('');
+  const [oauthScope, setOauthScope] = useState('trade');
   const [fallbackInput, setFallbackInput] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -36,25 +39,48 @@ export function DerivBridgeSection({
   const [scanBusy, setScanBusy] = useState(false);
   const [selectedSymbol, setSelectedSymbol] = useState('R_100');
   const [stake, setStake] = useState('10');
-  const [barriersCsv, setBarriersCsv] = useState('+2.5,-2.5,+3.5,-3.5');
+  const [barriersCsv, setBarriersCsv] = useState('+0.60,-0.60,+1.20,-1.20');
   const [durationVal, setDurationVal] = useState('2');
   const [durationUnit, setDurationUnit] = useState('m');
   const [quotes, setQuotes] = useState<ProposalQuote[]>([]);
   const [quoteBusy, setQuoteBusy] = useState(false);
   const [tradeFeedback, setTradeFeedback] = useState<string | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await fetch('/api/health');
+        if (!res.ok) return;
+        const data = (await res.json()) as { defaultAppId?: string };
+        if (active && data.defaultAppId && !appId) {
+          setAppId(data.defaultAppId);
+        }
+      } catch {
+        // Ignore
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleDerivPopupLogin = async () => {
     setAuthError(null);
     setAuthBusy(true);
     try {
-      const res = await fetch(`/api/auth/deriv/url?app_id=${encodeURIComponent(appId.trim() || '1089')}`);
+      const qs = new URLSearchParams();
+      if (appId.trim()) qs.set('app_id', appId.trim());
+      if (oauthScope.trim()) qs.set('scope', oauthScope.trim());
+      const res = await fetch(`/api/auth/deriv/url?${qs.toString()}`);
       const data = (await res.json()) as { url?: string; error?: string };
       if (!res.ok || !data.url) {
         throw new Error(data.error || 'Failed to construct Deriv OAuth URL.');
       }
       const popup = window.open(data.url, 'deriv_oauth_popup', 'width=640,height=740');
       if (!popup) {
-        throw new Error('Popup blocked by browser. Allow popups or use the Redirect URL / Token Fallback below.');
+        // Mobile browsers often block popups: guide user or navigate in current tab cleanly
+        window.location.href = data.url;
       }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'OAuth launch failed.');
@@ -265,14 +291,27 @@ export function DerivBridgeSection({
           <div className="space-y-3">
             <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Deriv App ID (Public Client Identifier)
+                Deriv App ID (Alphanumeric or Numeric)
               </span>
               <input
                 type="text"
                 value={appId}
                 onChange={(e) => setAppId(e.target.value)}
-                placeholder="1089"
+                placeholder="e.g. 356mjf4UaNxdoqMSlxm3D"
                 className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-300"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                OAuth 2.0 PKCE Scope
+              </span>
+              <input
+                type="text"
+                value={oauthScope}
+                onChange={(e) => setOauthScope(e.target.value)}
+                placeholder="trade"
+                className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-300"
               />
             </label>
 
@@ -283,7 +322,7 @@ export function DerivBridgeSection({
               className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-60 transition-colors cursor-pointer"
             >
               <ExternalLink className="w-4 h-4" />
-              Sign in with Deriv
+              Sign in with Deriv (OAuth 2.0 PKCE)
             </button>
           </div>
         </div>
@@ -294,10 +333,10 @@ export function DerivBridgeSection({
         >
           <div className="space-y-1.5">
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-              Paste OAuth Redirect URL / Token Fallback
+              Personal Access Token (pat_...) or Redirect URL Fallback
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              If your Deriv App ID has a registered redirect_uri pointing elsewhere, paste the full redirected browser URL (?acct1=CR...&amp;token1=a1-...&amp;cur1=USD&amp;acct2=VRTC...) or a Deriv API token below. All linked accounts are extracted automatically.
+              Enter your Deriv App ID on the left, then paste a Personal Access Token (pat_...) from developers.deriv.com or a redirected OAuth callback URL (?code=...&amp;state=...). All Demo &amp; Real Options accounts are discovered automatically.
             </p>
           </div>
 
@@ -305,7 +344,7 @@ export function DerivBridgeSection({
             rows={3}
             value={fallbackInput}
             onChange={(e) => setFallbackInput(e.target.value)}
-            placeholder="https://your-redirect-uri/?acct1=CR12345&token1=a1-xxxx&cur1=USD&acct2=VRTC67890&token2=a1-yyyy&cur2=USD"
+            placeholder="pat_xxxxxxxxxxxxxxxxxxxxxxxx  OR  https://your-redirect-uri/?code=...&state=..."
             className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-300"
           />
 
@@ -318,15 +357,15 @@ export function DerivBridgeSection({
               disabled={authBusy || !fallbackInput.trim()}
               className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              {authBusy ? 'Authorizing...' : 'Extract Accounts & Connect'}
+              {authBusy ? 'Authorizing...' : 'Connect & Discover Accounts'}
             </button>
           </div>
         </form>
       </section>
 
-      {authError && (
+      {(authError || oauthError) && (
         <div className="border border-rose-300 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 rounded-lg px-4 py-3 text-xs font-medium">
-          {authError}
+          {authError || oauthError}
         </div>
       )}
 
@@ -607,7 +646,7 @@ export function DerivBridgeSection({
                     <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
                       <div className="space-y-1">
                         <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                          #{cid} · {String(c.underlying || c.symbol || '')} · {String(c.contract_type || 'NOTOUCH')}
+                          #{cid} · {String(c.underlying_symbol || c.underlying || c.symbol || '')} · {String(c.contract_type || 'NOTOUCH')}
                         </div>
                         <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
                           Barrier: {String(c.barrier || '-')} · Buy: {Number(c.buy_price ?? 0).toFixed(2)} · Bid:{' '}
