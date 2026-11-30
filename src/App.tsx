@@ -67,6 +67,10 @@ export default function App() {
       const origin = event.origin;
       if (
         !origin.endsWith('.run.app') &&
+        !origin.endsWith('.vercel.app') &&
+        !origin.endsWith('.onrender.com') &&
+        !origin.endsWith('.koyeb.app') &&
+        !origin.endsWith('.hf.space') &&
         !origin.includes('localhost') &&
         !origin.includes('127.0.0.1') &&
         origin !== window.location.origin
@@ -87,8 +91,12 @@ export default function App() {
 
   useEffect(() => {
     if (!sessionId) return;
+    const configuredWs = (import.meta.env.VITE_BACKEND_WS_URL || '').trim();
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws?sessionId=${encodeURIComponent(sessionId)}`;
+    const baseWs = configuredWs
+      ? configuredWs.replace(/^http(s?):\/\//i, 'ws$1://').replace(/\/$/, '')
+      : `${protocol}//${window.location.host}`;
+    const wsUrl = `${baseWs}/ws?sessionId=${encodeURIComponent(sessionId)}`;
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 

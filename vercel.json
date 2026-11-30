@@ -5,15 +5,15 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://YOUR-CLOUD-RUN-SERVICE.a.run.app/api/$1"
+      "destination": "https://YOUR-FREE-BACKEND.onrender.com/api/$1"
     },
     {
       "source": "/auth/callback",
-      "destination": "https://YOUR-CLOUD-RUN-SERVICE.a.run.app/auth/callback"
+      "destination": "https://YOUR-FREE-BACKEND.onrender.com/auth/callback"
     },
     {
       "source": "/auth/callback/",
-      "destination": "https://YOUR-CLOUD-RUN-SERVICE.a.run.app/auth/callback/"
+      "destination": "https://YOUR-FREE-BACKEND.onrender.com/auth/callback/"
     },
     {
       "source": "/(.*)",

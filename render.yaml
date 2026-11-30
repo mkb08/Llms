@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: notouch-syndicate
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: DERIV_APP_ID
+        value: "1089"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: APP_URL
+        sync: false

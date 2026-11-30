@@ -15,39 +15,17 @@ export function DeploymentSection() {
     }
   };
 
-  const step1Auth = `gcloud auth login
-gcloud config set project YOUR_GCP_PROJECT_ID
-gcloud services enable run.googleapis.com cloudbuild.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com`;
-
-  const step2Secret = `echo -n "YOUR_GEMINI_API_KEY" | gcloud secrets create GEMINI_API_KEY --data-file=-
-# Grant Cloud Run compute service account access to read GEMINI_API_KEY:
-PROJECT_NUM=$(gcloud projects describe YOUR_GCP_PROJECT_ID --format="value(projectNumber)")
-gcloud secrets add-iam-policy-binding GEMINI_API_KEY \\
-  --member="serviceAccount:\${PROJECT_NUM}-compute@developer.gserviceaccount.com" \\
-  --role="roles/secretmanager.secretAccessor"`;
-
-  const step3CloudRun = `gcloud run deploy notouch-syndicate \\
-  --source . \\
-  --region europe-west3 \\
-  --platform managed \\
-  --allow-unauthenticated \\
-  --session-affinity \\
-  --timeout 3600 \\
-  --min-instances 1 \\
-  --memory 1Gi \\
-  --set-env-vars "NODE_ENV=production,DERIV_APP_ID=YOUR_DERIV_APP_ID" \\
-  --set-secrets "GEMINI_API_KEY=GEMINI_API_KEY:latest"`;
-
-  const step4AppUrl = `# Copy the Service URL printed by Step 3 (e.g. https://notouch-syndicate-xxxxx-ey.a.run.app) and set APP_URL:
-gcloud run services update notouch-syndicate \\
-  --region europe-west3 \\
-  --update-env-vars "APP_URL=https://YOUR-CLOUD-RUN-SERVICE.a.run.app"`;
-
-  const step5Vercel = `# 1. Replace YOUR-CLOUD-RUN-SERVICE.a.run.app inside vercel.json with your Step 3 URL
-# 2. Deploy frontend to Vercel Edge:
-npm i -g vercel
-vercel login
-vercel --prod`;
+  const vercelJsonSnippet = `{
+  "framework": "vite",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "https://YOUR-FREE-BACKEND.onrender.com/api/$1" },
+    { "source": "/auth/callback", "destination": "https://YOUR-FREE-BACKEND.onrender.com/auth/callback" },
+    { "source": "/auth/callback/", "destination": "https://YOUR-FREE-BACKEND.onrender.com/auth/callback/" },
+    { "source": "/(.*)", "destination": "/index.html" }
+  ]
+}`;
 
   const devCallback = `${currentOrigin || 'https://ais-dev-w6cgvsowatm424nmlzizji-614199990874.europe-west3.run.app'}/auth/callback`;
   const prodCallback = 'https://ais-pre-w6cgvsowatm424nmlzizji-614199990874.europe-west3.run.app/auth/callback';
@@ -56,14 +34,39 @@ vercel --prod`;
     <div className="space-y-8">
       <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 md:p-8 space-y-3">
         <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-          Step-by-Step Production Deployment · Google Cloud Run + Secret Manager + Vercel
+          Zero-Cost Production Hosting · Render / Koyeb / Hugging Face Free Tier + Vercel
         </p>
         <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">
-          Google Cloud Run & Vercel Deployment Playbook
+          Free Container Backend + Vercel Edge Hosting Guide
         </h2>
         <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-3xl">
-          Follow these 5 steps in order to deploy the full-stack NOTOUCH Syndicate on Google Cloud Run (keeping persistent WebSockets, SQLite WAL, and 20-agent background loops alive 24/7 with min-instances=1) and optionally front it with Vercel Edge.
+          Because Deriv WebSockets and 5-minute background loops require a persistent server, pair a 100% free Docker host (Render Free Web Service via render.yaml, Koyeb Free Nano, or Hugging Face Spaces Docker) with Vercel for your frontend. No credit card required.
         </p>
+      </section>
+
+      {/* Free Backend Options */}
+      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-5 space-y-2">
+          <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Option 1 · Easiest on Phone</div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Render.com Free Web Service</h3>
+          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+            Includes render.yaml in this repo. Connect GitHub (mkb08/Llms), pick Free plan, add GEMINI_API_KEY + DERIV_APP_ID, and deploy in 2 taps.
+          </p>
+        </div>
+        <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-5 space-y-2">
+          <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Option 2 · Always-On Free</div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Koyeb Free Nano</h3>
+          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+            Connect GitHub repo mkb08/Llms using Dockerfile, port 8080, add GEMINI_API_KEY + DERIV_APP_ID. Supports WebSockets cleanly.
+          </p>
+        </div>
+        <div className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-5 space-y-2">
+          <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Option 3 · 16GB RAM Free</div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Hugging Face Spaces (Docker)</h3>
+          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+            Create a blank Docker Space, set PORT=7860 + secrets, and run 2 vCPU / 16 GB RAM completely free with WebSockets enabled.
+          </p>
+        </div>
       </section>
 
       {/* Deriv App Registration Callback URLs */}
@@ -74,7 +77,7 @@ vercel --prod`;
               Deriv Developer Portal OAuth Callback URLs
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Register your AI Studio URLs now, and add your Cloud Run / Vercel URL + /auth/callback after Step 3
+              Add your Vercel URL + /auth/callback once deployed at developers.deriv.com
             </p>
           </div>
           <a
@@ -90,7 +93,7 @@ vercel --prod`;
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Development Preview Callback</span>
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">AI Studio Dev Callback</span>
               <button
                 type="button"
                 onClick={() => void copyText('dev-cb', devCallback)}
@@ -105,7 +108,7 @@ vercel --prod`;
 
           <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Shared / Production Callback</span>
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">AI Studio Shared Callback</span>
               <button
                 type="button"
                 onClick={() => void copyText('prod-cb', prodCallback)}
@@ -120,63 +123,29 @@ vercel --prod`;
         </div>
       </section>
 
-      {/* Step-by-Step CLI Cards */}
-      <section className="space-y-4">
-        {[
-          {
-            id: 's1',
-            title: 'Step 1 · Authenticate Google Cloud CLI & Enable Required APIs',
-            desc: 'Select your billing-enabled Google Cloud project and activate Cloud Run, Cloud Build, and Secret Manager.',
-            cmd: step1Auth,
-          },
-          {
-            id: 's2',
-            title: 'Step 2 · Store Your Gemini API Key Safely in Secret Manager',
-            desc: 'Keeps GEMINI_API_KEY encrypted on Google Cloud and grants your Cloud Run service account read access.',
-            cmd: step2Secret,
-          },
-          {
-            id: 's3',
-            title: 'Step 3 · Build & Deploy to Google Cloud Run (Full-Stack + WebSockets)',
-            desc: 'Deploys the Dockerfile on port 8080 with session affinity, 3600s WebSocket timeout, and 1 always-warm instance.',
-            cmd: step3CloudRun,
-          },
-          {
-            id: 's4',
-            title: 'Step 4 · Bind APP_URL & Register Final Deriv Callback URL',
-            desc: 'Update APP_URL with your live Cloud Run URL and add https://YOUR-CLOUD-RUN-SERVICE.a.run.app/auth/callback at developers.deriv.com.',
-            cmd: step4AppUrl,
-          },
-          {
-            id: 's5',
-            title: 'Step 5 · Optional Vercel Edge Frontend Proxy',
-            desc: 'Point vercel.json rewrites to your Cloud Run URL so Vercel serves static UI assets globally while WebSocket/API calls route to Cloud Run.',
-            cmd: step5Vercel,
-          },
-        ].map((step) => (
-          <div
-            key={step.id}
-            className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">{step.title}</h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">{step.desc}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void copyText(step.id, step.cmd)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                {copiedId === step.id ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedId === step.id ? 'Copied' : 'Copy Command'}
-              </button>
-            </div>
-            <pre className="text-xs leading-relaxed bg-slate-950 text-slate-200 rounded-lg p-4 overflow-x-auto border border-slate-800">
-              {step.cmd}
-            </pre>
+      {/* Vercel Rewrite Config */}
+      <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Connecting Vercel Frontend to Your Free Backend (vercel.json + VITE_BACKEND_WS_URL)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              In Vercel Project Settings → Environment Variables, set VITE_BACKEND_WS_URL = wss://YOUR-FREE-BACKEND.onrender.com
+            </p>
           </div>
-        ))}
+          <button
+            type="button"
+            onClick={() => void copyText('vj', vercelJsonSnippet)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            {copiedId === 'vj' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+            {copiedId === 'vj' ? 'Copied' : 'Copy vercel.json'}
+          </button>
+        </div>
+        <pre className="text-xs leading-relaxed bg-slate-950 text-slate-200 rounded-lg p-4 overflow-x-auto border border-slate-800">
+          {vercelJsonSnippet}
+        </pre>
       </section>
     </div>
   );
