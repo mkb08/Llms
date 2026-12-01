@@ -88,43 +88,51 @@ export function WarRoomSection({
     const headers: Record<string, string> = {};
     if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
 
-    const requests: Promise<Response>[] = [
-      fetch('/api/war-room/state', { headers }),
-      fetch('/api/learning/state'),
-    ];
-    if (sessionId) {
-      requests.push(fetch('/api/deriv/snapshot', { headers }));
-    }
+    try {
+      const requests: Promise<Response>[] = [
+        fetch('/api/war-room/state', { headers }),
+        fetch('/api/learning/state'),
+      ];
+      if (sessionId) {
+        requests.push(fetch('/api/deriv/snapshot', { headers }));
+      }
 
-    const [wRes, lRes, dRes] = await Promise.all(requests);
-    if (seqAtStart !== configSeqRef.current) {
-      // Discard stale poll that started before a Start/Stop/Config mutation
-      return;
-    }
+      const results = await Promise.allSettled(requests);
+      if (seqAtStart !== configSeqRef.current) {
+        // Discard stale poll that started before a Start/Stop/Config mutation
+        return;
+      }
 
-    if (wRes?.ok) {
-      const wData = (await wRes.json()) as WarRoomStateSnapshot;
-      setState(wData);
-      if (!logsPaused && Array.isArray(wData.systemLogs)) {
-        setLogs(wData.systemLogs);
+      const wRes = results[0]?.status === 'fulfilled' ? results[0].value : null;
+      const lRes = results[1]?.status === 'fulfilled' ? results[1].value : null;
+      const dRes = results[2]?.status === 'fulfilled' ? results[2].value : null;
+
+      if (wRes?.ok) {
+        const wData = (await wRes.json()) as WarRoomStateSnapshot;
+        setState(wData);
+        if (!logsPaused && Array.isArray(wData.systemLogs)) {
+          setLogs(wData.systemLogs);
+        }
+        if (wData.settings.autoSelectMarket) {
+          setSymbol(wData.settings.symbol);
+        }
+        if (!inputsDirtyRef.current) {
+          setStake(wData.settings.stake.toFixed(2));
+          setMaxPositions(String(wData.settings.maxOpenPositions));
+        }
+        if (wData.sessionExpired && sessionId) {
+          setErrMsg('Backend session expired or restarted. Reconnect your Deriv account in Deriv Bridge to continue.');
+        }
       }
-      if (wData.settings.autoSelectMarket) {
-        setSymbol(wData.settings.symbol);
+      if (lRes?.ok) {
+        setLearning((await lRes.json()) as LearningStateSummary);
       }
-      if (!inputsDirtyRef.current) {
-        setStake(wData.settings.stake.toFixed(2));
-        setMaxPositions(String(wData.settings.maxOpenPositions));
+      if (dRes?.ok && onSnapshotUpdate) {
+        const dData = (await dRes.json()) as DerivSessionSnapshot;
+        onSnapshotUpdate(dData);
       }
-      if (wData.sessionExpired && sessionId) {
-        setErrMsg('Backend session expired or restarted. Reconnect your Deriv account in Deriv Bridge to continue.');
-      }
-    }
-    if (lRes?.ok) {
-      setLearning((await lRes.json()) as LearningStateSummary);
-    }
-    if (dRes?.ok && onSnapshotUpdate) {
-      const dData = (await dRes.json()) as DerivSessionSnapshot;
-      onSnapshotUpdate(dData);
+    } catch {
+      // Transient network hiccup / backend restart; next interval retries cleanly
     }
   };
 

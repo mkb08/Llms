@@ -34,24 +34,32 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const refreshChronoAndLearning = async () => {
-    const [cRes, lRes] = await Promise.all([
-      fetch(`/api/matrix/chronometer?symbol=${encodeURIComponent(symbol)}`),
-      fetch('/api/learning/state'),
-    ]);
-    if (cRes.ok) {
-      const cData = (await cRes.json()) as { chrono: ChronometerState; recon: ReconSummary };
-      setChrono(cData.chrono);
-      setRecon(cData.recon);
-    }
-    if (lRes.ok) {
-      setLearning((await lRes.json()) as LearningStateSummary);
+    try {
+      const results = await Promise.allSettled([
+        fetch(`/api/matrix/chronometer?symbol=${encodeURIComponent(symbol)}`),
+        fetch('/api/learning/state'),
+      ]);
+      const cRes = results[0]?.status === 'fulfilled' ? results[0].value : null;
+      const lRes = results[1]?.status === 'fulfilled' ? results[1].value : null;
+      if (cRes?.ok) {
+        const cData = (await cRes.json()) as { chrono: ChronometerState; recon: ReconSummary };
+        setChrono(cData.chrono);
+        setRecon(cData.recon);
+      }
+      if (lRes?.ok) {
+        setLearning((await lRes.json()) as LearningStateSummary);
+      }
+    } catch {
+      // Transient network hiccup; next interval retries cleanly
     }
   };
 
   useEffect(() => {
     void refreshChronoAndLearning();
     const timer = setInterval(() => {
-      void refreshChronoAndLearning();
+      if (!document.hidden) {
+        void refreshChronoAndLearning();
+      }
     }, 3000);
     return () => clearInterval(timer);
   }, [symbol]);

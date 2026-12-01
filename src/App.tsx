@@ -102,21 +102,29 @@ export default function App() {
       url.searchParams.delete('oauth_code');
       window.history.replaceState({}, '', url.pathname + url.search);
       void (async () => {
-        const res = await fetch('/api/auth/deriv/exchange', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: oauthCode }),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            sessionId: string;
-            snapshot: DerivSessionSnapshot;
-            memory?: AccountMemorySummary | null;
-          };
-          setOauthError(null);
-          setSessionId(data.sessionId);
-          setSnapshot(data.snapshot);
-          if (data.memory) setMemory(data.memory);
+        try {
+          const res = await fetch('/api/auth/deriv/exchange', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: oauthCode }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              sessionId: string;
+              snapshot: DerivSessionSnapshot;
+              memory?: AccountMemorySummary | null;
+            };
+            setOauthError(null);
+            setSessionId(data.sessionId);
+            setSnapshot(data.snapshot);
+            if (data.memory) setMemory(data.memory);
+            setActiveTab('deriv');
+          } else {
+            setOauthError('Failed to complete Deriv OAuth exchange.');
+            setActiveTab('deriv');
+          }
+        } catch {
+          setOauthError('Network error completing Deriv OAuth exchange.');
           setActiveTab('deriv');
         }
       })();
