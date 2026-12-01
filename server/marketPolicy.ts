@@ -1,4 +1,5 @@
 import { DATA_COLLECTOR } from './dataCollector.ts';
+import { sqliteScope } from './accountScope.ts';
 
 const KEY = 'market_policy';
 const DEFAULT = { autoTradeMarkets: [] as string[], learnAllMarkets: true };
@@ -72,14 +73,15 @@ export function shouldPreferLaterEntry<T extends { entrySec: number | null; scor
 
 export function getMarketRankings() {
   const { sql, params } = learningMarketFilter();
+  const scope = sqliteScope();
   const db = DATA_COLLECTOR.getDb();
   const read = (entry: boolean) => {
     const bucket = entry ? 'CAST(entry_elapsed / 10 AS INTEGER) * 10' : 'NULL';
     const rows = db.prepare(`SELECT symbol, ${bucket} AS entrySec, COUNT(*) AS trials,
       SUM(outcome = 'win') AS wins FROM trades WHERE status = 'closed'
-      AND outcome IN ('win', 'loss') ${sql}
+      AND outcome IN ('win', 'loss') ${sql}${scope.sql}
       ${entry ? 'AND entry_elapsed >= 0 AND entry_elapsed < 300' : ''}
-      GROUP BY symbol${entry ? ', entrySec' : ''}`).all(...params) as unknown as {
+      GROUP BY symbol${entry ? ', entrySec' : ''}`).all(...params, ...scope.params) as unknown as {
         symbol: string; entrySec: number | null; trials: number; wins: number;
       }[];
     return rows.map((row) => ({ ...row, score: winConfidence(row.wins, row.trials) }))

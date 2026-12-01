@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
+import { currentAccount, sqliteScope, writeAccount } from './accountScope.ts';
 
 export interface DbCounts {
   windows: number;
@@ -40,6 +41,7 @@ export class SyndicateDataCollector {
   private pendingWindows = new Map<string, PendingWindowSummary>();
   private flushTimer: NodeJS.Timeout | null = null;
   private retentionTimer: NodeJS.Timeout | null = null;
+  private lastRestoreResults: { table: string; rows: number }[] | null = null;
 
   constructor(dbPath = process.env.DATABASE_PATH || './data/notouch_syndicate.db') {
     const resolved = path.resolve(dbPath);
@@ -125,6 +127,7 @@ export class SyndicateDataCollector {
 
       CREATE TABLE IF NOT EXISTS post_mortems (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account TEXT NOT NULL DEFAULT '__system__',
         window_id INTEGER NOT NULL,
         symbol TEXT NOT NULL,
         traded_contract_id INTEGER,
@@ -135,27 +138,35 @@ export class SyndicateDataCollector {
         lesson_summary TEXT NOT NULL,
         created_at REAL NOT NULL
       );
+      -- idx_post_mortems_account is created by the learning-schema migration
+      -- (server/memoryStore.ts) once the account column is guaranteed to exist.
 
       CREATE TABLE IF NOT EXISTS beta_priors (
-        bucket_key TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
+        bucket_key TEXT NOT NULL,
         alpha REAL NOT NULL,
         beta REAL NOT NULL,
         samples INTEGER NOT NULL,
-        updated_at REAL NOT NULL
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (account, bucket_key)
       );
 
       CREATE TABLE IF NOT EXISTS agent_weights (
-        agent_id INTEGER PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
+        agent_id INTEGER NOT NULL,
         agent_name TEXT NOT NULL,
         weight REAL NOT NULL,
         evaluations INTEGER NOT NULL DEFAULT 0,
-        updated_at REAL NOT NULL
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (account, agent_id)
       );
 
       CREATE TABLE IF NOT EXISTS system_settings (
-        setting_key TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
+        setting_key TEXT NOT NULL,
         setting_json TEXT NOT NULL,
-        updated_at REAL NOT NULL
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (account, setting_key)
       );
     `);
   }
@@ -167,6 +178,13 @@ export class SyndicateDataCollector {
   }
 
   private async initPostgresAndHydrate(): Promise<void> {
+    // Local schema migration first (also runs when no cloud database is configured).
+    try {
+      const { migrateSqliteLearningSchema } = await import('./memoryStore.ts');
+      migrateSqliteLearningSchema();
+    } catch (err) {
+      console.error('[SyndicateDataCollector] Local learning-schema migration failed:', err instanceof Error ? err.message : err);
+    }
     if (!this.pgPool) return;
     try {
       await this.pgPool.query(`
@@ -218,6 +236,7 @@ export class SyndicateDataCollector {
 
         CREATE TABLE IF NOT EXISTS post_mortems (
           id BIGSERIAL PRIMARY KEY,
+          account TEXT NOT NULL DEFAULT '__system__',
           window_id BIGINT NOT NULL,
           symbol TEXT NOT NULL,
           traded_contract_id BIGINT,
@@ -228,125 +247,44 @@ export class SyndicateDataCollector {
           lesson_summary TEXT NOT NULL,
           created_at DOUBLE PRECISION NOT NULL
         );
+        -- idx_post_mortems_account is created by the learning-schema migration.
 
         CREATE TABLE IF NOT EXISTS beta_priors (
-          bucket_key TEXT PRIMARY KEY,
+          account TEXT NOT NULL DEFAULT '__system__',
+          bucket_key TEXT NOT NULL,
           alpha DOUBLE PRECISION NOT NULL,
           beta DOUBLE PRECISION NOT NULL,
           samples INTEGER NOT NULL,
-          updated_at DOUBLE PRECISION NOT NULL
+          updated_at DOUBLE PRECISION NOT NULL,
+          PRIMARY KEY (account, bucket_key)
         );
 
         CREATE TABLE IF NOT EXISTS agent_weights (
-          agent_id INTEGER PRIMARY KEY,
+          account TEXT NOT NULL DEFAULT '__system__',
+          agent_id INTEGER NOT NULL,
           agent_name TEXT NOT NULL,
           weight DOUBLE PRECISION NOT NULL,
           evaluations INTEGER NOT NULL DEFAULT 0,
-          updated_at DOUBLE PRECISION NOT NULL
+          updated_at DOUBLE PRECISION NOT NULL,
+          PRIMARY KEY (account, agent_id)
         );
 
         CREATE TABLE IF NOT EXISTS system_settings (
-          setting_key TEXT PRIMARY KEY,
+          account TEXT NOT NULL DEFAULT '__system__',
+          setting_key TEXT NOT NULL,
           setting_json TEXT NOT NULL,
-          updated_at DOUBLE PRECISION NOT NULL
+          updated_at DOUBLE PRECISION NOT NULL,
+          PRIMARY KEY (account, setting_key)
         );
       `);
 
-      // Hydrate beta priors from Neon into local SQLite
-      const priors = await this.pgPool.query<{
-        bucket_key: string;
-        alpha: number;
-        beta: number;
-        samples: number;
-        updated_at: number;
-      }>('SELECT bucket_key, alpha, beta, samples, updated_at FROM beta_priors');
-      const upsertPrior = this.db.prepare(`
-        INSERT INTO beta_priors (bucket_key, alpha, beta, samples, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(bucket_key) DO UPDATE SET
-          alpha = excluded.alpha,
-          beta = excluded.beta,
-          samples = excluded.samples,
-          updated_at = excluded.updated_at
-      `);
-      for (const r of priors.rows) {
-        upsertPrior.run(r.bucket_key, Number(r.alpha), Number(r.beta), Number(r.samples), Number(r.updated_at));
-      }
-
-      // Hydrate agent weights
-      const weights = await this.pgPool.query<{
-        agent_id: number;
-        agent_name: string;
-        weight: number;
-        evaluations: number;
-        updated_at: number;
-      }>('SELECT agent_id, agent_name, weight, evaluations, updated_at FROM agent_weights');
-      const upsertWeight = this.db.prepare(`
-        INSERT INTO agent_weights (agent_id, agent_name, weight, evaluations, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(agent_id) DO UPDATE SET
-          agent_name = excluded.agent_name,
-          weight = excluded.weight,
-          evaluations = excluded.evaluations,
-          updated_at = excluded.updated_at
-      `);
-      for (const w of weights.rows) {
-        upsertWeight.run(Number(w.agent_id), w.agent_name, Number(w.weight), Number(w.evaluations), Number(w.updated_at));
-      }
-
-      // Hydrate saved strict settings (stake / max open positions) — newest write wins
-      const settings = await this.pgPool.query<{
-        setting_key: string;
-        setting_json: string;
-        updated_at: number;
-      }>('SELECT setting_key, setting_json, updated_at FROM system_settings');
-      const upsertSetting = this.db.prepare(`
-        INSERT INTO system_settings (setting_key, setting_json, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(setting_key) DO UPDATE SET
-          setting_json = excluded.setting_json,
-          updated_at = excluded.updated_at
-        WHERE excluded.updated_at > system_settings.updated_at
-      `);
-      for (const s of settings.rows) {
-        upsertSetting.run(s.setting_key, s.setting_json, Number(s.updated_at));
-      }
-
-      // Hydrate recent post-mortems if SQLite is empty
-      const localPmCount = (this.db.prepare('SELECT COUNT(*) AS c FROM post_mortems').get() as { c: number }).c;
-      if (localPmCount === 0) {
-        const pms = await this.pgPool.query<{
-          window_id: string | number;
-          symbol: string;
-          traded_contract_id: string | number | null;
-          best_counterfactual_cell: string | null;
-          best_counterfactual_ev: number | null;
-          counterfactual_evaluated: number;
-          counterfactual_wins: number;
-          lesson_summary: string;
-          created_at: number;
-        }>('SELECT window_id, symbol, traded_contract_id, best_counterfactual_cell, best_counterfactual_ev, counterfactual_evaluated, counterfactual_wins, lesson_summary, created_at FROM post_mortems ORDER BY id DESC LIMIT 25');
-        const insertPm = this.db.prepare(`
-          INSERT INTO post_mortems (
-            window_id, symbol, traded_contract_id, best_counterfactual_cell,
-            best_counterfactual_ev, counterfactual_evaluated, counterfactual_wins,
-            lesson_summary, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const pm of [...pms.rows].reverse()) {
-          insertPm.run(
-            Number(pm.window_id),
-            pm.symbol,
-            pm.traded_contract_id !== null ? Number(pm.traded_contract_id) : null,
-            pm.best_counterfactual_cell,
-            pm.best_counterfactual_ev,
-            Number(pm.counterfactual_evaluated),
-            Number(pm.counterfactual_wins),
-            pm.lesson_summary,
-            Number(pm.created_at)
-          );
-        }
-      }
+      // Per-account migration (legacy rows → shared __system__ scope, composite
+      // primary keys) followed by a full restore of the cloud memory into the
+      // local cache. Both are idempotent; see server/memoryStore.ts.
+      const { migratePostgresLearningSchema, restoreAllFromPostgres } = await import('./memoryStore.ts');
+      const migrated = await migratePostgresLearningSchema(this.pgPool);
+      const restored = await restoreAllFromPostgres(this.pgPool);
+      this.lastRestoreResults = restored;
 
       // Refresh total Neon row counts
       const [wRes, tRes, mRes, pRes] = await Promise.all([
@@ -363,7 +301,10 @@ export class SyndicateDataCollector {
       };
 
       this.pgReady = true;
-      console.log('[SyndicateDataCollector] Connected to Neon PostgreSQL & hydrated brain priors.');
+      const restoredRows = restored.reduce((sum, r) => sum + r.rows, 0);
+      console.log(
+        `[SyndicateDataCollector] Connected to Neon PostgreSQL · migrated ${migrated.length} table(s) · restored ${restoredRows} learned row(s) into the local cache.`
+      );
     } catch (err) {
       this.pgReady = false;
       console.error('[SyndicateDataCollector] Neon PostgreSQL initialization failed, falling back to local SQLite:', err instanceof Error ? err.message : err);
@@ -374,6 +315,11 @@ export class SyndicateDataCollector {
     return this.pgReady && this.pgPool !== null;
   }
 
+  /** What the last boot-time cloud restore pulled into the local cache. */
+  public getLastRestoreResults(): { table: string; rows: number }[] | null {
+    return this.lastRestoreResults;
+  }
+
   /** Shared SQLite handle for the learning-stack tables (ledger, lab, lessons, patterns). */
   public getDb(): DatabaseSync {
     return this.db;
@@ -382,6 +328,12 @@ export class SyndicateDataCollector {
   /** Postgres pool when the cloud database is configured and healthy. */
   public getPgPoolIfReady(): Pool | null {
     return this.isPostgresActive() ? this.pgPool : null;
+  }
+
+  /** Test hook: attach an in-memory Postgres so the cloud mirror/restore paths can be exercised. */
+  public attachPostgresPoolForTests(pool: Pool | null): void {
+    this.pgPool = pool;
+    this.pgReady = pool !== null;
   }
 
   /** Mirror a hand-written statement to Postgres (same contract as internal mirror writes). */
@@ -713,31 +665,37 @@ export class SyndicateDataCollector {
 
   public saveBetaPrior(bucketKey: string, alpha: number, beta: number, samples: number): void {
     const now = Date.now() / 1000;
+    const account = writeAccount();
     const stmt = this.db.prepare(`
-      INSERT INTO beta_priors (bucket_key, alpha, beta, samples, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(bucket_key) DO UPDATE SET
+      INSERT INTO beta_priors (account, bucket_key, alpha, beta, samples, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(account, bucket_key) DO UPDATE SET
         alpha = excluded.alpha,
         beta = excluded.beta,
         samples = excluded.samples,
         updated_at = excluded.updated_at
     `);
-    stmt.run(bucketKey, alpha, beta, samples, now);
+    stmt.run(account, bucketKey, alpha, beta, samples, now);
 
     this.mirrorQuery(
-      `INSERT INTO beta_priors (bucket_key, alpha, beta, samples, updated_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (bucket_key) DO UPDATE SET
+      `INSERT INTO beta_priors (account, bucket_key, alpha, beta, samples, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (account, bucket_key) DO UPDATE SET
          alpha = EXCLUDED.alpha,
          beta = EXCLUDED.beta,
          samples = EXCLUDED.samples,
          updated_at = EXCLUDED.updated_at`,
-      [bucketKey, alpha, beta, samples, now]
+      [account, bucketKey, alpha, beta, samples, now]
     );
   }
 
-  public loadAllBetaPriors(): { bucket_key: string; alpha: number; beta: number; samples: number }[] {
-    return this.db.prepare('SELECT bucket_key, alpha, beta, samples FROM beta_priors').all() as {
+  /** Beta priors readable by the current scope (own rows + inherited system rows). */
+  public loadAllBetaPriors(): { account: string; bucket_key: string; alpha: number; beta: number; samples: number }[] {
+    const scope = sqliteScope();
+    return this.db
+      .prepare(`SELECT account, bucket_key, alpha, beta, samples FROM beta_priors WHERE 1 = 1${scope.sql}`)
+      .all(...scope.params) as {
+      account: string;
       bucket_key: string;
       alpha: number;
       beta: number;
@@ -745,65 +703,101 @@ export class SyndicateDataCollector {
     }[];
   }
 
+  /** Every account's posteriors (the learning engine caches them keyed by account). */
+  public loadEveryBetaPrior(): { account: string; bucket_key: string; alpha: number; beta: number; samples: number }[] {
+    return this.db
+      .prepare(`SELECT account, bucket_key, alpha, beta, samples FROM beta_priors`)
+      .all() as { account: string; bucket_key: string; alpha: number; beta: number; samples: number }[];
+  }
+
+  /** Every account's agent weights (the learning engine caches them keyed by account). */
+  public loadEveryAgentWeight(): { account: string; agent_id: number; agent_name: string; weight: number }[] {
+    return this.db
+      .prepare(`SELECT account, agent_id, agent_name, weight FROM agent_weights ORDER BY agent_id ASC`)
+      .all() as { account: string; agent_id: number; agent_name: string; weight: number }[];
+  }
+
+  /** The newest post-mortems of every account (per-account rolling lessons). */
+  public getRecentPostMortemsForEveryAccount(limit = 10): Record<string, unknown>[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT p.*, ROW_NUMBER() OVER (PARTITION BY account ORDER BY id DESC) AS rn FROM post_mortems p
+         ) WHERE rn <= ? ORDER BY id DESC`
+      )
+      .all(limit) as Record<string, unknown>[];
+  }
+
   public saveAgentWeight(agentId: number, agentName: string, weight: number, evaluations = 1): void {
     const now = Date.now() / 1000;
+    const account = writeAccount();
     this.db
       .prepare(
-        `INSERT INTO agent_weights (agent_id, agent_name, weight, evaluations, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(agent_id) DO UPDATE SET
+        `INSERT INTO agent_weights (account, agent_id, agent_name, weight, evaluations, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account, agent_id) DO UPDATE SET
            agent_name = excluded.agent_name,
            weight = excluded.weight,
            evaluations = agent_weights.evaluations + excluded.evaluations,
            updated_at = excluded.updated_at`
       )
-      .run(agentId, agentName, weight, evaluations, now);
+      .run(account, agentId, agentName, weight, evaluations, now);
 
     this.mirrorQuery(
-      `INSERT INTO agent_weights (agent_id, agent_name, weight, evaluations, updated_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (agent_id) DO UPDATE SET
+      `INSERT INTO agent_weights (account, agent_id, agent_name, weight, evaluations, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (account, agent_id) DO UPDATE SET
          agent_name = EXCLUDED.agent_name,
          weight = EXCLUDED.weight,
          evaluations = agent_weights.evaluations + EXCLUDED.evaluations,
          updated_at = EXCLUDED.updated_at`,
-      [agentId, agentName, weight, evaluations, now]
+      [account, agentId, agentName, weight, evaluations, now]
     );
   }
 
-  public loadAllAgentWeights(): { agent_id: number; agent_name: string; weight: number }[] {
+  public loadAllAgentWeights(): { account: string; agent_id: number; agent_name: string; weight: number }[] {
+    const scope = sqliteScope();
     return this.db
-      .prepare('SELECT agent_id, agent_name, weight FROM agent_weights ORDER BY agent_id ASC')
-      .all() as { agent_id: number; agent_name: string; weight: number }[];
+      .prepare(`SELECT account, agent_id, agent_name, weight FROM agent_weights WHERE 1 = 1${scope.sql} ORDER BY (account = ?) ASC, agent_id ASC`)
+      .all(...scope.params, currentAccount()) as { account: string; agent_id: number; agent_name: string; weight: number }[];
   }
 
   public saveSystemSetting(key: string, value: unknown): void {
     const json = JSON.stringify(value);
     const now = Date.now() / 1000;
+    const account = writeAccount();
     this.db
       .prepare(
-        `INSERT INTO system_settings (setting_key, setting_json, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(setting_key) DO UPDATE SET
+        `INSERT INTO system_settings (account, setting_key, setting_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(account, setting_key) DO UPDATE SET
            setting_json = excluded.setting_json,
            updated_at = excluded.updated_at`
       )
-      .run(key, json, now);
+      .run(account, key, json, now);
 
     this.mirrorQuery(
-      `INSERT INTO system_settings (setting_key, setting_json, updated_at)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (setting_key) DO UPDATE SET
+      `INSERT INTO system_settings (account, setting_key, setting_json, updated_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (account, setting_key) DO UPDATE SET
          setting_json = EXCLUDED.setting_json,
          updated_at = EXCLUDED.updated_at`,
-      [key, json, now]
+      [account, key, json, now]
     );
   }
 
+  /**
+   * Setting for the current scope: the account's own value wins, otherwise the
+   * shared system value is inherited (so a fresh login never starts from default).
+   */
   public loadSystemSetting<T>(key: string): T | null {
-    const row = this.db.prepare('SELECT setting_json FROM system_settings WHERE setting_key = ?').get(key) as
-      | { setting_json: string }
-      | undefined;
+    const scope = sqliteScope();
+    const row = this.db
+      .prepare(
+        `SELECT setting_json FROM system_settings WHERE setting_key = ?${scope.sql}
+         ORDER BY (account = ?) DESC LIMIT 1`
+      )
+      .get(key, ...scope.params, currentAccount()) as { setting_json: string } | undefined;
     if (!row) return null;
     try {
       return JSON.parse(row.setting_json) as T;
@@ -823,14 +817,16 @@ export class SyndicateDataCollector {
     lessonSummary: string;
   }): void {
     const now = Date.now() / 1000;
+    const account = writeAccount();
     const stmt = this.db.prepare(`
       INSERT INTO post_mortems (
-        window_id, symbol, traded_contract_id, best_counterfactual_cell,
+        account, window_id, symbol, traded_contract_id, best_counterfactual_cell,
         best_counterfactual_ev, counterfactual_evaluated, counterfactual_wins,
         lesson_summary, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
+      account,
       pm.windowId,
       pm.symbol,
       pm.tradedContractId ?? null,
@@ -846,11 +842,12 @@ export class SyndicateDataCollector {
       if (this.remoteCounts) this.remoteCounts.postMortems += 1;
       this.mirrorQuery(
         `INSERT INTO post_mortems (
-          window_id, symbol, traded_contract_id, best_counterfactual_cell,
+          account, window_id, symbol, traded_contract_id, best_counterfactual_cell,
           best_counterfactual_ev, counterfactual_evaluated, counterfactual_wins,
           lesson_summary, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
+          account,
           pm.windowId,
           pm.symbol,
           pm.tradedContractId ?? null,
@@ -866,9 +863,69 @@ export class SyndicateDataCollector {
   }
 
   public getRecentPostMortems(limit = 15): Record<string, unknown>[] {
+    const scope = sqliteScope();
     return this.db
-      .prepare('SELECT * FROM post_mortems ORDER BY id DESC LIMIT ?')
-      .all(limit) as Record<string, unknown>[];
+      .prepare(`SELECT * FROM post_mortems WHERE 1 = 1${scope.sql} ORDER BY id DESC LIMIT ?`)
+      .all(...scope.params, limit) as Record<string, unknown>[];
+  }
+
+  /** Archived ticks for a wall-clock range (used to settle recovered paper contracts). */
+  public getTicksInRange(symbol: string, fromEpoch: number, toEpoch: number): { epoch: number; quote: number }[] {
+    const firstWindow = Math.floor(fromEpoch / 300) * 300;
+    const lastWindow = Math.floor(toEpoch / 300) * 300;
+    const windows: number[] = [];
+    for (let w = firstWindow; w <= lastWindow; w += 300) windows.push(w);
+    if (windows.length === 0) return [];
+    return this.db
+      .prepare(
+        `SELECT epoch, quote FROM ticks
+         WHERE symbol = ? AND window_id IN (${windows.map(() => '?').join(', ')}) AND epoch >= ? AND epoch <= ?
+         ORDER BY epoch ASC`
+      )
+      .all(symbol, ...windows, fromEpoch, toEpoch) as { epoch: number; quote: number }[];
+  }
+
+  /** Pull a bounded tick range from the cloud archive when the local cache lost it (restart). */
+  public async hydrateTicksInRangeFromPostgres(symbol: string, fromEpoch: number, toEpoch: number): Promise<number> {
+    if (!this.pgPool || !this.pgReady) return 0;
+    const firstWindow = Math.floor(fromEpoch / 300) * 300;
+    const lastWindow = Math.floor(toEpoch / 300) * 300;
+    const windows: number[] = [];
+    for (let w = firstWindow; w <= lastWindow; w += 300) windows.push(w);
+    if (windows.length === 0) return 0;
+    try {
+      const res = await this.pgPool.query<{ window_id: string | number; epoch: number; quote: number; elapsed_sec: number }>(
+        `SELECT window_id, epoch, quote, elapsed_sec FROM ticks
+         WHERE symbol = $1 AND window_id = ANY($2::bigint[]) AND epoch >= $3 AND epoch <= $4 ORDER BY epoch ASC`,
+        [symbol, windows, fromEpoch, toEpoch]
+      );
+      if (res.rows.length === 0) return 0;
+      const exists = this.db.prepare(
+        'SELECT 1 AS one FROM ticks WHERE window_id = ? AND symbol = ? AND epoch = ? LIMIT 1'
+      );
+      const insert = this.db.prepare(
+        'INSERT INTO ticks (window_id, symbol, epoch, quote, elapsed_sec) VALUES (?, ?, ?, ?, ?)'
+      );
+      this.db.exec('BEGIN');
+      let inserted = 0;
+      for (const t of res.rows) {
+        const windowId = Number(t.window_id);
+        const epoch = Number(t.epoch);
+        if (exists.get(windowId, symbol, epoch)) continue;
+        insert.run(windowId, symbol, epoch, Number(t.quote), Number(t.elapsed_sec));
+        inserted += 1;
+      }
+      this.db.exec('COMMIT');
+      return inserted;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      console.error('[DataCollector] Tick range hydration failed:', err instanceof Error ? err.message : err);
+      return 0;
+    }
   }
 
   public getCounts(): DbCounts {

@@ -1,5 +1,6 @@
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
+import { currentAccount } from './accountScope.ts';
 
 /**
  * Way 6 — Universal Learning Agent (meta-learner) with a hard guard.
@@ -10,8 +11,13 @@ import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
  *   - Hedge experts (council survival, FPT, matrix bandit, RL) weighted by Brier loss
  *
  * Hard safety rules (balance, latency, session, strict max-open-positions, vol
- * shock, gate) are evaluated OUTSIDE the agent and can never be overridden — that
- * is the guard. The agent can only add a veto or an approval on top of them.
+ * shock, gate) are evaluated OUTSIDE the agent and can never be overridden —
+ * that is the guard. The agent can only add a veto or an approval on top of them.
+ *
+ * The model, its configuration and its last decision are stored per Deriv
+ * account (own value first, inherited system value as fallback), so each
+ * signed-in account resumes with exactly the brain it had — no retraining after
+ * a refresh, a relogin or a redeploy.
  */
 
 export type AgentAuthority = 'OFF' | 'FINAL_ARBITER';
@@ -70,7 +76,7 @@ export interface AgentDecision {
   rationale: string;
 }
 
-interface AgentModelState {
+export interface AgentModelState {
   weights: number[];
   samples: number;
   wins: number;
@@ -80,9 +86,12 @@ interface AgentModelState {
   version: number;
 }
 
+type LastDecision = AgentDecision & { symbol: string; at: number };
+
 const FEATURE_DIM = 16;
 const MODEL_KEY = 'learning_agent_model';
 const CONFIG_KEY = 'learning_agent_config';
+const LAST_DECISION_KEY = 'learning_agent_last_decision';
 const MAX_SAMPLES_FOR_SHRINK = 400;
 const SHRINK_PRIOR_WEIGHT = 30;
 
@@ -117,74 +126,109 @@ function defaultModel(): AgentModelState {
   };
 }
 
+function defaultConfig(): LearningAgentConfig {
+  return { enabled: false, authority: 'FINAL_ARBITER', minMargin: 0.02, minConfidence: 0.02, updatedAt: 0 };
+}
+
 export class UniversalLearningAgent {
-  private config: LearningAgentConfig = {
-    enabled: false,
-    authority: 'FINAL_ARBITER',
-    minMargin: 0.02,
-    minConfidence: 0.02,
-    updatedAt: 0,
-  };
-  private model: AgentModelState = defaultModel();
-  private lastDecision: (AgentDecision & { symbol: string; at: number }) | null = null;
-  private loaded = false;
+  /** In-memory cache per scope, populated lazily from the scoped settings store. */
+  private configs = new Map<string, LearningAgentConfig>();
+  private models = new Map<string, AgentModelState>();
+  private lastDecisions = new Map<string, LastDecision | null>();
 
   public init(): void {
-    if (this.loaded) return;
-    const savedConfig = DATA_COLLECTOR.loadSystemSetting<Partial<LearningAgentConfig>>(CONFIG_KEY);
-    if (savedConfig) {
-      this.config = {
-        enabled: Boolean(savedConfig.enabled),
-        authority: savedConfig.authority === 'FINAL_ARBITER' ? 'FINAL_ARBITER' : 'OFF',
-        minMargin:
-          typeof savedConfig.minMargin === 'number' && savedConfig.minMargin >= 0 && savedConfig.minMargin <= 0.3
-            ? savedConfig.minMargin
-            : 0.02,
-        minConfidence:
-          typeof savedConfig.minConfidence === 'number' &&
-          savedConfig.minConfidence >= 0 &&
-          savedConfig.minConfidence <= 0.9
-            ? savedConfig.minConfidence
-            : 0.02,
-        updatedAt: Number(savedConfig.updatedAt ?? 0),
-      };
+    // Kept for API compatibility: state is loaded lazily per account scope.
+    try {
+      this.state();
+    } catch {
+      // Pre-migration database: reload() after the migration fills the cache.
+      this.configs.clear();
+      this.models.clear();
     }
-    const savedModel = DATA_COLLECTOR.loadSystemSetting<Partial<AgentModelState>>(MODEL_KEY);
-    if (savedModel && Array.isArray(savedModel.weights) && savedModel.weights.length === FEATURE_DIM) {
-      this.model = {
-        ...defaultModel(),
-        ...savedModel,
-        weights: savedModel.weights.map((v) => (Number.isFinite(v) ? Number(v) : 0)),
-        expertBrier: savedModel.expertBrier ?? {},
-      };
+  }
+
+  /** Drop cached scopes (after a restore/hydration changed the underlying rows). */
+  public reload(): void {
+    this.configs.clear();
+    this.models.clear();
+    this.lastDecisions.clear();
+  }
+
+  private state(): { config: LearningAgentConfig; model: AgentModelState } {
+    const account = currentAccount();
+    let config = this.configs.get(account);
+    if (!config) {
+      const savedConfig = DATA_COLLECTOR.loadSystemSetting<Partial<LearningAgentConfig>>(CONFIG_KEY);
+      config = savedConfig
+        ? {
+            enabled: Boolean(savedConfig.enabled),
+            authority: savedConfig.authority === 'FINAL_ARBITER' ? 'FINAL_ARBITER' : 'OFF',
+            minMargin:
+              typeof savedConfig.minMargin === 'number' && savedConfig.minMargin >= 0 && savedConfig.minMargin <= 0.3
+                ? savedConfig.minMargin
+                : 0.02,
+            minConfidence:
+              typeof savedConfig.minConfidence === 'number' && savedConfig.minConfidence >= 0 && savedConfig.minConfidence <= 0.9
+                ? savedConfig.minConfidence
+                : 0.02,
+            updatedAt: Number(savedConfig.updatedAt ?? 0),
+          }
+        : defaultConfig();
+      this.configs.set(account, config);
     }
-    this.loaded = true;
+    let model = this.models.get(account);
+    if (!model) {
+      const savedModel = DATA_COLLECTOR.loadSystemSetting<Partial<AgentModelState>>(MODEL_KEY);
+      model =
+        savedModel && Array.isArray(savedModel.weights) && savedModel.weights.length === FEATURE_DIM
+          ? {
+              ...defaultModel(),
+              ...savedModel,
+              weights: savedModel.weights.map((v) => (Number.isFinite(v) ? Number(v) : 0)),
+              expertBrier: savedModel.expertBrier ?? {},
+            }
+          : defaultModel();
+      this.models.set(account, model);
+    }
+    return { config, model };
+  }
+
+  private lastDecisionFor(account: string): LastDecision | null {
+    if (!this.lastDecisions.has(account)) {
+      const saved = DATA_COLLECTOR.loadSystemSetting<LastDecision | null>(LAST_DECISION_KEY);
+      this.lastDecisions.set(
+        account,
+        saved && typeof saved === 'object' && typeof saved.verdict === 'string' ? saved : null
+      );
+    }
+    return this.lastDecisions.get(account) ?? null;
   }
 
   public setEnabled(enabled: boolean): LearningAgentConfig {
-    this.init();
-    this.config = {
-      ...this.config,
+    const { config } = this.state();
+    const account = currentAccount();
+    const next: LearningAgentConfig = {
+      ...config,
       enabled: Boolean(enabled),
       authority: 'FINAL_ARBITER',
       updatedAt: Date.now(),
     };
-    DATA_COLLECTOR.saveSystemSetting(CONFIG_KEY, this.config);
-    return { ...this.config };
+    this.configs.set(account, next);
+    DATA_COLLECTOR.saveSystemSetting(CONFIG_KEY, next);
+    return { ...next };
   }
 
   public getConfig(): LearningAgentConfig {
-    this.init();
-    return { ...this.config };
+    return { ...this.state().config };
   }
 
   public isEnabled(): boolean {
-    this.init();
-    return this.config.enabled && this.config.authority === 'FINAL_ARBITER';
+    const { config } = this.state();
+    return config.enabled && config.authority === 'FINAL_ARBITER';
   }
 
   public getLastDecision() {
-    return this.lastDecision;
+    return this.lastDecisionFor(currentAccount());
   }
 
   /** The full context vector the model and its explanations are built on. */
@@ -225,10 +269,10 @@ export class UniversalLearningAgent {
     };
   }
 
-  private hedgeWeights(): Record<string, number> {
+  private hedgeWeights(model: AgentModelState): Record<string, number> {
     const names = ['council', 'fpt', 'bandit', 'linucb', 'pattern'];
     const raw = names.map((name) => {
-      const stat = this.model.expertBrier[name];
+      const stat = model.expertBrier[name];
       const brier = stat && stat.n > 0 ? stat.sum / stat.n : 0.25;
       return { name, w: Math.exp(-3.2 * brier) };
     });
@@ -239,21 +283,22 @@ export class UniversalLearningAgent {
   }
 
   public decide(candidate: LearningCandidate): AgentDecision {
-    this.init();
+    const account = currentAccount();
+    const { config, model } = this.state();
     const x = this.featurize(candidate);
     const experts = this.expertProbabilities(candidate);
-    const hedge = this.hedgeWeights();
+    const hedge = this.hedgeWeights(model);
     const expertConsensus = Object.entries(experts).reduce((sum, [name, p]) => sum + p * (hedge[name] ?? 0), 0);
 
-    const z = x.reduce((sum, xi, i) => sum + xi * this.model.weights[i], 0);
+    const z = x.reduce((sum, xi, i) => sum + xi * model.weights[i], 0);
     const pModel = sigmoid(z);
-    const n = this.model.samples;
+    const n = model.samples;
     const shrink = Math.min(n, MAX_SAMPLES_FOR_SHRINK);
     const prior = expertConsensus;
     const pBlended = (shrink * pModel + SHRINK_PRIOR_WEIGHT * prior) / (shrink + SHRINK_PRIOR_WEIGHT);
     const pWin = clamp(pBlended, 0.001, 0.999);
 
-    const threshold = clamp(candidate.breakEven + this.config.minMargin, 0.01, 0.995);
+    const threshold = clamp(candidate.breakEven + config.minMargin, 0.01, 0.995);
     const margin = pWin - candidate.breakEven;
     const confidence = clamp(margin / Math.max(0.03, 1 - candidate.breakEven), 0, 1);
 
@@ -267,7 +312,7 @@ export class UniversalLearningAgent {
     let verdict: 'APPROVE' | 'HOLD' | 'VETO' = 'HOLD';
     if (!guardPass) {
       verdict = candidate.hardVetoes > 0 || candidate.ev <= 0 ? 'VETO' : 'HOLD';
-    } else if (pWin >= threshold && confidence >= this.config.minConfidence) {
+    } else if (pWin >= threshold && confidence >= config.minConfidence) {
       approve = true;
       verdict = 'APPROVE';
     } else {
@@ -290,7 +335,7 @@ export class UniversalLearningAgent {
       confidence: Number(confidence.toFixed(4)),
       threshold: Number(threshold.toFixed(4)),
       samples: n,
-      modelVersion: `logit-ens-v${this.model.version}-n${n}`,
+      modelVersion: `logit-ens-v${model.version}-n${n}`,
       experts: {
         ...experts,
         hedge_council: hedge.council,
@@ -301,18 +346,20 @@ export class UniversalLearningAgent {
       },
       rationale,
     };
-    this.lastDecision = { ...decision, symbol: candidate.symbol, at: Date.now() };
+    const last: LastDecision = { ...decision, symbol: candidate.symbol, at: Date.now() };
+    this.lastDecisions.set(account, last);
+    DATA_COLLECTOR.saveSystemSetting(LAST_DECISION_KEY, last);
     return decision;
   }
 
   /**
    * Learn strictly after a closed trade: online logistic SGD + Hedge/Brier update
-   * for every expert that contributed to the decision.
+   * for every expert that contributed to the decision. Runs in the trade's scope.
    */
   public learnFromClosedTrade(trade: TradeRow): { updated: boolean; samples: number; brier: number } {
-    this.init();
     const label = trade.outcome === 'win' ? 1 : trade.outcome === 'loss' ? 0 : null;
-    if (label === null) return { updated: false, samples: this.model.samples, brier: 0 };
+    const { model } = this.state();
+    if (label === null) return { updated: false, samples: model.samples, brier: 0 };
 
     let ctx: Record<string, unknown> = {};
     try {
@@ -327,31 +374,31 @@ export class UniversalLearningAgent {
     for (const name of ['council', 'fpt', 'bandit', 'linucb', 'pattern']) {
       const p = Number(storedExperts[name]);
       if (!Number.isFinite(p)) continue;
-      const stat = this.model.expertBrier[name] ?? { sum: 0, n: 0 };
+      const stat = model.expertBrier[name] ?? { sum: 0, n: 0 };
       stat.sum += (p - label) ** 2;
       stat.n += 1;
-      this.model.expertBrier[name] = stat;
+      model.expertBrier[name] = stat;
     }
 
     // 2) Logistic model: rebuild the same feature vector from the stored context
     const features = this.reconstructFeatures(trade, ctx);
-    const pModel = sigmoid(features.reduce((s, xi, i) => s + xi * this.model.weights[i], 0));
-    const lr = 0.08 / (1 + this.model.samples / 250);
+    const pModel = sigmoid(features.reduce((s, xi, i) => s + xi * model.weights[i], 0));
+    const lr = 0.08 / (1 + model.samples / 250);
     const l2 = 4e-4;
     const grad = label - pModel;
     for (let i = 0; i < FEATURE_DIM; i++) {
-      this.model.weights[i] += lr * (grad * features[i] - l2 * this.model.weights[i]);
+      model.weights[i] += lr * (grad * features[i] - l2 * model.weights[i]);
     }
-    this.model.samples += 1;
-    if (label === 1) this.model.wins += 1;
-    else this.model.losses += 1;
-    this.model.logLoss += -(label * Math.log(Math.max(1e-9, pModel)) + (1 - label) * Math.log(Math.max(1e-9, 1 - pModel)));
+    model.samples += 1;
+    if (label === 1) model.wins += 1;
+    else model.losses += 1;
+    model.logLoss += -(label * Math.log(Math.max(1e-9, pModel)) + (1 - label) * Math.log(Math.max(1e-9, 1 - pModel)));
 
-    DATA_COLLECTOR.saveSystemSetting(MODEL_KEY, this.model);
+    DATA_COLLECTOR.saveSystemSetting(MODEL_KEY, model);
     return {
       updated: true,
-      samples: this.model.samples,
-      brier: Number((this.model.logLoss / Math.max(1, this.model.samples)).toFixed(4)),
+      samples: model.samples,
+      brier: Number((model.logLoss / Math.max(1, model.samples)).toFixed(4)),
     };
   }
 
@@ -401,6 +448,7 @@ export class UniversalLearningAgent {
   }
 
   public getDiagnostics(): {
+    account: string;
     config: LearningAgentConfig;
     samples: number;
     wins: number;
@@ -411,27 +459,29 @@ export class UniversalLearningAgent {
     expertBrier: Record<string, number>;
     weights: number[];
     version: number;
-    lastDecision: (AgentDecision & { symbol: string; at: number }) | null;
+    lastDecision: LastDecision | null;
   } {
-    this.init();
-    const hedge = this.hedgeWeights();
+    const account = currentAccount();
+    const { config, model } = this.state();
+    const hedge = this.hedgeWeights(model);
     const expertBrier: Record<string, number> = {};
-    for (const [name, stat] of Object.entries(this.model.expertBrier)) {
+    for (const [name, stat] of Object.entries(model.expertBrier)) {
       expertBrier[name] = stat.n > 0 ? Number((stat.sum / stat.n).toFixed(4)) : 0.25;
     }
-    const settled = this.model.wins + this.model.losses;
+    const settled = model.wins + model.losses;
     return {
-      config: { ...this.config },
-      samples: this.model.samples,
-      wins: this.model.wins,
-      losses: this.model.losses,
-      logLoss: Number((this.model.logLoss / Math.max(1, this.model.samples)).toFixed(4)),
-      accuracy: settled > 0 ? Number((this.model.wins / settled).toFixed(4)) : 0,
+      account,
+      config: { ...config },
+      samples: model.samples,
+      wins: model.wins,
+      losses: model.losses,
+      logLoss: Number((model.logLoss / Math.max(1, model.samples)).toFixed(4)),
+      accuracy: settled > 0 ? Number((model.wins / settled).toFixed(4)) : 0,
       hedge,
       expertBrier,
-      weights: this.model.weights.map((w) => Number(w.toFixed(4))),
-      version: this.model.version,
-      lastDecision: this.lastDecision,
+      weights: model.weights.map((w) => Number(w.toFixed(4))),
+      version: model.version,
+      lastDecision: this.lastDecisionFor(account),
     };
   }
 }

@@ -1,5 +1,17 @@
 import { canLearnMarket } from './marketPolicy.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
+import { SYSTEM_SCOPE, currentAccount, writeAccount } from './accountScope.ts';
+
+/**
+ * Hierarchical Bayes + LinUCB + Hedge credibility brain, scoped per account.
+ *
+ * All three learners are keyed by scope (`account:bucket`): an account reads
+ * its own parameter first and falls back to the shared system parameter it
+ * inherited, and every update is written to the account's own scope and
+ * mirrored to the durable store. LinUCB arms (dense 8×8 matrices) used to live
+ * only in memory — they are now persisted too, flushed on a short debounce so
+ * the replay loop stays fast.
+ */
 
 export interface BetaPosterior {
   bucketKey: string;
@@ -19,10 +31,16 @@ export interface SymbolicVetoRule {
   supportCount: number;
 }
 
+const DEFAULT_POSTERIOR = { alpha: 9.0, beta: 1.5, samples: 0 };
+
 export class SelfLearningEngine {
   private betaPriors = new Map<string, { alpha: number; beta: number; samples: number }>();
-  private agentWeights = new Map<number, number>();
+  private agentWeights = new Map<string, number>();
   private linucbArms = new Map<string, { A: number[][]; b: number[] }>();
+  private linucbLoaded = new Set<string>();
+  private dirtyArms = new Map<string, { account: string; armId: string }>();
+  private linucbSchemaReady = false;
+  private flushTimer: NodeJS.Timeout | null = null;
   private vetoRules: SymbolicVetoRule[] = [
     {
       ruleId: 'VETO_EXPANSION_SHOCK_EARLY',
@@ -33,13 +51,13 @@ export class SelfLearningEngine {
       supportCount: 12,
     },
   ];
-  private recentLessons: string[] = [];
+  private recentLessonsByAccount = new Map<string, string[]>();
   private readonly decay = 0.995;
   private readonly dim = 8;
 
   constructor() {
     for (let i = 1; i <= 20; i++) {
-      this.agentWeights.set(i, 1 / 20);
+      this.agentWeights.set(`${SYSTEM_SCOPE}:${i}`, 1 / 20);
     }
     this.loadHydratedState();
   }
@@ -49,30 +67,56 @@ export class SelfLearningEngine {
     this.loadHydratedState();
   }
 
+  /** (Re)load every parameter readable by the current scope from the local cache. */
+  public reload(): void {
+    // Forget every cached parameter, then re-read the (possibly restored) store —
+    // the same state a fresh process would come up with.
+    this.flushLinucb();
+    this.linucbArms.clear();
+    this.linucbLoaded.clear();
+    this.betaPriors.clear();
+    this.agentWeights.clear();
+    for (let i = 1; i <= 20; i++) {
+      this.agentWeights.set(`${SYSTEM_SCOPE}:${i}`, 1 / 20);
+    }
+    this.recentLessonsByAccount.clear();
+    this.loadHydratedState();
+  }
+
+  /**
+   * (Re)load the parameters of EVERY account into the cache — entries are keyed
+   * by account, so one in-memory engine serves all signed-in accounts at once
+   * and switching accounts never needs another hydrate.
+   */
   private loadHydratedState(): void {
     try {
-      for (const row of DATA_COLLECTOR.loadAllBetaPriors()) {
-        this.betaPriors.set(row.bucket_key, {
-          alpha: row.alpha,
-          beta: row.beta,
-          samples: row.samples,
+      for (const row of DATA_COLLECTOR.loadEveryBetaPrior()) {
+        this.betaPriors.set(`${row.account}:${row.bucket_key}`, {
+          alpha: Number(row.alpha),
+          beta: Number(row.beta),
+          samples: Number(row.samples),
         });
       }
-      for (const w of DATA_COLLECTOR.loadAllAgentWeights()) {
-        this.agentWeights.set(w.agent_id, w.weight);
+      for (const w of DATA_COLLECTOR.loadEveryAgentWeight()) {
+        this.agentWeights.set(`${w.account}:${w.agent_id}`, Number(w.weight));
       }
-      const loadedLessons: string[] = [];
-      for (const pm of DATA_COLLECTOR.getRecentPostMortems(10)) {
-        if (typeof pm.lesson_summary === 'string') {
-          loadedLessons.push(pm.lesson_summary);
-        }
-      }
-      if (loadedLessons.length > 0) {
-        this.recentLessons = loadedLessons;
+      for (const pm of DATA_COLLECTOR.getRecentPostMortemsForEveryAccount(10)) {
+        const account = typeof pm.account === 'string' && pm.account ? pm.account : SYSTEM_SCOPE;
+        if (typeof pm.lesson_summary !== 'string') continue;
+        const list = this.recentLessonsByAccount.get(account) ?? [];
+        list.push(pm.lesson_summary);
+        this.recentLessonsByAccount.set(account, list.slice(0, 20));
       }
     } catch {
       // Fresh database
     }
+  }
+
+  /** Rolling lessons of the current scope: the account's own, then the shared ones. */
+  private lessonsFor(account: string): string[] {
+    const own = this.recentLessonsByAccount.get(account) ?? [];
+    const inherited = account === SYSTEM_SCOPE ? [] : this.recentLessonsByAccount.get(SYSTEM_SCOPE) ?? [];
+    return [...own, ...inherited].slice(0, 20);
   }
 
   public buildBucketKey(symbol: string, elapsedSec: number, direction: string, volRatio: number): string {
@@ -81,8 +125,17 @@ export class SelfLearningEngine {
     return `${symbol}:${subWin}:${direction}:${regime}`;
   }
 
+  /** Own posterior first, then the inherited system posterior, then the analytic prior. */
+  private priorFor(bucketKey: string): { alpha: number; beta: number; samples: number } {
+    const own = currentAccount();
+    return (
+      this.betaPriors.get(`${own}:${bucketKey}`) ??
+      this.betaPriors.get(`${SYSTEM_SCOPE}:${bucketKey}`) ?? { ...DEFAULT_POSTERIOR }
+    );
+  }
+
   public getPosterior(bucketKey: string): BetaPosterior {
-    const cur = this.betaPriors.get(bucketKey) || { alpha: 9.0, beta: 1.5, samples: 0 };
+    const cur = this.priorFor(bucketKey);
     const mean = cur.alpha / Math.max(1e-9, cur.alpha + cur.beta);
     const n = cur.alpha + cur.beta;
     const se = Math.sqrt((mean * (1 - mean)) / Math.max(1, n + 1));
@@ -102,7 +155,7 @@ export class SelfLearningEngine {
     const alpha = cur.alpha * this.decay + (survived ? weight : 0);
     const beta = cur.beta * this.decay + (survived ? 0 : weight);
     const samples = cur.samples + 1;
-    this.betaPriors.set(bucketKey, { alpha, beta, samples });
+    this.betaPriors.set(`${writeAccount()}:${bucketKey}`, { alpha, beta, samples });
     DATA_COLLECTOR.saveBetaPrior(bucketKey, alpha, beta, samples);
     return this.getPosterior(bucketKey);
   }
@@ -120,17 +173,118 @@ export class SelfLearningEngine {
     ];
   }
 
+  private ensureLinucbSchema(): void {
+    if (this.linucbSchemaReady) return;
+    DATA_COLLECTOR.getDb().exec(`
+      CREATE TABLE IF NOT EXISTS linucb_arms (
+        account TEXT NOT NULL DEFAULT '__system__',
+        arm_key TEXT NOT NULL,
+        a_json TEXT NOT NULL,
+        b_json TEXT NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (account, arm_key)
+      );
+    `);
+    this.linucbSchemaReady = true;
+    if (!this.flushTimer) {
+      this.flushTimer = setInterval(() => this.flushLinucb(), 5000);
+      this.flushTimer.unref();
+    }
+  }
+
+  public async initPostgres(): Promise<void> {
+    const pool = DATA_COLLECTOR.getPgPoolIfReady();
+    if (!pool) return;
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS linucb_arms (
+        account TEXT NOT NULL DEFAULT '__system__',
+        arm_key TEXT NOT NULL,
+        a_json TEXT NOT NULL,
+        b_json TEXT NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (account, arm_key)
+      );
+    `);
+  }
+
+  /** Lazy-load an arm: the account's own matrices, else inherited from the system scope. */
   private ensureArm(armId: string): { A: number[][]; b: number[] } {
-    let arm = this.linucbArms.get(armId);
+    const account = currentAccount();
+    const key = `${account}:${armId}`;
+    let arm = this.linucbArms.get(key);
+    if (arm) return arm;
+    arm = this.linucbLoaded.has(key)
+      ? undefined
+      : this.loadArmFromDb(account, armId) ?? this.loadArmFromDb(SYSTEM_SCOPE, armId) ?? undefined;
+    this.linucbLoaded.add(key);
     if (!arm) {
       const A = Array.from({ length: this.dim }, (_, r) =>
         Array.from({ length: this.dim }, (__, c) => (r === c ? 1.0 : 0.0))
       );
       const b = Array.from({ length: this.dim }, () => 0.0);
       arm = { A, b };
-      this.linucbArms.set(armId, arm);
     }
+    this.linucbArms.set(key, arm);
     return arm;
+  }
+
+  private loadArmFromDb(account: string, armId: string): { A: number[][]; b: number[] } | null {
+    try {
+      this.ensureLinucbSchema();
+      const row = DATA_COLLECTOR.getDb()
+        .prepare('SELECT a_json, b_json FROM linucb_arms WHERE account = ? AND arm_key = ?')
+        .get(account, armId) as { a_json: string; b_json: string } | undefined;
+      if (!row) return null;
+      const A = JSON.parse(String(row.a_json)) as number[][];
+      const b = JSON.parse(String(row.b_json)) as number[];
+      if (!Array.isArray(A) || A.length !== this.dim || !Array.isArray(b) || b.length !== this.dim) return null;
+      return { A, b };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Write every arm touched since the last flush into its own scope (debounced). */
+  public flushLinucb(): number {
+    if (this.dirtyArms.size === 0) return 0;
+    this.ensureLinucbSchema();
+    const now = Date.now() / 1000;
+    const stmt = DATA_COLLECTOR.getDb().prepare(
+      `INSERT INTO linucb_arms (account, arm_key, a_json, b_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(account, arm_key) DO UPDATE SET
+         a_json = excluded.a_json, b_json = excluded.b_json, updated_at = excluded.updated_at`
+    );
+    const pending = Array.from(this.dirtyArms.values());
+    this.dirtyArms.clear();
+    let written = 0;
+    DATA_COLLECTOR.getDb().exec('BEGIN');
+    try {
+      for (const { account, armId } of pending) {
+        const arm = this.linucbArms.get(`${account}:${armId}`);
+        if (!arm) continue;
+        const aJson = JSON.stringify(arm.A);
+        const bJson = JSON.stringify(arm.b);
+        stmt.run(account, armId, aJson, bJson, now);
+        DATA_COLLECTOR.mirrorWrite(
+          `INSERT INTO linucb_arms (account, arm_key, a_json, b_json, updated_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (account, arm_key) DO UPDATE SET
+             a_json = EXCLUDED.a_json, b_json = EXCLUDED.b_json, updated_at = EXCLUDED.updated_at`,
+          [account, armId, aJson, bJson, now]
+        );
+        written += 1;
+      }
+      DATA_COLLECTOR.getDb().exec('COMMIT');
+    } catch (err) {
+      try {
+        DATA_COLLECTOR.getDb().exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      console.error('[LearningEngine] LinUCB flush failed:', err instanceof Error ? err.message : err);
+    }
+    return written;
   }
 
   private invertMatrix(mat: number[][]): number[][] {
@@ -170,6 +324,7 @@ export class SelfLearningEngine {
   }
 
   public updateLinUCB(armId: string, ctx: Record<string, number>, reward: number): void {
+    const account = currentAccount();
     const arm = this.ensureArm(armId);
     const x = this.featurize(ctx);
     for (let i = 0; i < this.dim; i++) {
@@ -178,17 +333,19 @@ export class SelfLearningEngine {
         arm.A[i][j] += x[i] * x[j];
       }
     }
+    this.dirtyArms.set(`${account}:${armId}`, { account, armId });
   }
 
   public updateHedgeWeights(agentProbs: Record<number, number>, survived: boolean): void {
     const target = survived ? 1 : 0;
     const eta = 0.18;
     const minW = 0.015;
+    const account = writeAccount();
     const raw: number[] = [];
     for (let i = 1; i <= 20; i++) {
       const p = Math.max(0.01, Math.min(0.99, agentProbs[i] ?? 0.5));
       const brier = (p - target) ** 2;
-      const prev = this.agentWeights.get(i) ?? 0.05;
+      const prev = this.agentWeights.get(`${account}:${i}`) ?? this.agentWeights.get(`${SYSTEM_SCOPE}:${i}`) ?? 0.05;
       raw.push(Math.max(minW * 0.1, prev * Math.exp(-eta * brier)));
     }
     const sum = raw.reduce((a, b) => a + b, 0) || 1;
@@ -197,14 +354,18 @@ export class SelfLearningEngine {
     floored.forEach((v, idx) => {
       const agentId = idx + 1;
       const weight = Number((v / normSum).toFixed(5));
-      this.agentWeights.set(agentId, weight);
+      this.agentWeights.set(`${account}:${agentId}`, weight);
       DATA_COLLECTOR.saveAgentWeight(agentId, `Agent ${agentId}`, weight, 1);
     });
   }
 
+  /** Credibility weights for the current scope: own value, else inherited system value. */
   public getAgentWeights(): Record<number, number> {
+    const own = currentAccount();
     const out: Record<number, number> = {};
-    for (const [k, v] of this.agentWeights.entries()) out[k] = v;
+    for (let i = 1; i <= 20; i++) {
+      out[i] = this.agentWeights.get(`${own}:${i}`) ?? this.agentWeights.get(`${SYSTEM_SCOPE}:${i}`) ?? 1 / 20;
+    }
     return out;
   }
 
@@ -302,8 +463,8 @@ export class SelfLearningEngine {
       evaluated > 0 ? `${(bestEv * 100).toFixed(2)}%` : '0.00%'
     }).`;
 
-    this.recentLessons.unshift(lesson);
-    this.recentLessons = this.recentLessons.slice(0, 20);
+    const lessonAccount = currentAccount();
+    this.recentLessonsByAccount.set(lessonAccount, [lesson, ...(this.recentLessonsByAccount.get(lessonAccount) ?? [])].slice(0, 20));
 
     DATA_COLLECTOR.recordPostMortem({
       windowId,
@@ -320,13 +481,21 @@ export class SelfLearningEngine {
 
   public getStateSummary() {
     const counts = DATA_COLLECTOR.getCounts();
+    const own = currentAccount();
+    const buckets = new Set<string>();
+    for (const key of this.betaPriors.keys()) {
+      const idx = key.indexOf(':');
+      const account = key.slice(0, idx);
+      if (account === own || account === SYSTEM_SCOPE) buckets.add(key.slice(idx + 1));
+    }
     return {
+      account: own,
       storageMode: DATA_COLLECTOR.getStorageMode(),
       counts,
-      betaPriors: Array.from(this.betaPriors.keys()).map((k) => this.getPosterior(k)),
+      betaPriors: Array.from(buckets).map((k) => this.getPosterior(k)),
       agentWeights: this.getAgentWeights(),
       vetoRules: this.vetoRules,
-      recentLessons: this.recentLessons,
+      recentLessons: this.lessonsFor(own),
     };
   }
 }

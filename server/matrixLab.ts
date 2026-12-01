@@ -5,9 +5,10 @@ import { PAPER_BROKER, PAYOUT_MODEL, ShadowContract } from './shadowBroker.ts';
 import { RECON_TRACKER, getChronometerState } from './windowMatrix.ts';
 import { STRICT_SETTINGS_KEY, parseMaxOpenPositions } from './positionLimits.ts';
 import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
+import { runWithAccount, sqliteScope, writeAccount } from './accountScope.ts';
 
 /**
- * Way 2 — Global matrix bandit lab.
+ * Way 2 — Global matrix bandit lab, scoped per Deriv account.
  *
  * Every strategy configuration is an explicit arm:
  *   symbol × entry-second bucket × barrier band × duration × direction
@@ -20,6 +21,10 @@ import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
  * paper broker (Way 3) so "learning" and "trading behind the scenes" are the
  * same loop. Brains flag survives via counterfactual beta (0.35 weight) and
  * paper outcomes (1.0 weight).
+ *
+ * Arm counters are additive, so an account's view is the sum of its own
+ * counters and the shared system counters it inherited — the lab never has to
+ * be re-trained after a login, a refresh or a redeploy.
  */
 
 export interface ArmStats {
@@ -47,6 +52,22 @@ interface ArmConfig {
   direction: 'UPPER' | 'LOWER';
 }
 
+/** Raw arm row as stored (one per account scope). */
+export interface ScopedArmRow {
+  account: string;
+  arm_key: string;
+  symbol: string;
+  config_json: string;
+  cf_trials: number;
+  cf_wins: number;
+  pt_trials: number;
+  pt_wins: number;
+  pnl: number;
+  beta_alpha: number;
+  beta_beta: number;
+  updated_at: number;
+}
+
 const DEEP_SYMBOLS = ['R_100', '1HZ100V', 'R_75', '1HZ75V', 'R_50', '1HZ50V'];
 const ENTRY_BUCKETS_DEEP = [120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240, 250, 260, 270, 280, 290];
 const ENTRY_BUCKETS_LIGHT = [120, 150, 180, 210, 240, 270];
@@ -63,19 +84,61 @@ export function armKeyOf(cfg: ArmConfig): string {
   return `${cfg.symbol}|${cfg.entryBucket}|${cfg.barrierPct}|${cfg.durationSec}|${cfg.direction}`;
 }
 
+function num(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Arm rows visible to the current scope (own + inherited system), merged per
+ * arm key. Counters are summed because every trial is a real observation; the
+ * Beta pseudo-counts are summed the same way.
+ */
+export function loadMergedArmRows(symbol?: string): ScopedArmRow[] {
+  const scope = sqliteScope();
+  const db = DATA_COLLECTOR.getDb();
+  const rows = (
+    symbol
+      ? db.prepare(`SELECT * FROM shadow_arms WHERE symbol = ?${scope.sql}`).all(symbol, ...scope.params)
+      : db.prepare(`SELECT * FROM shadow_arms WHERE 1 = 1${scope.sql}`).all(...scope.params)
+  ) as unknown as ScopedArmRow[];
+  const merged = new Map<string, ScopedArmRow>();
+  for (const r of rows) {
+    const key = String(r.arm_key);
+    const acc = merged.get(key);
+    if (!acc) {
+      merged.set(key, { ...r, arm_key: key });
+      continue;
+    }
+    // Keep the most descriptive config (a paper-only row may carry an empty one).
+    if (String(r.config_json ?? '').length > String(acc.config_json ?? '').length) acc.config_json = r.config_json;
+    acc.cf_trials += num(r.cf_trials);
+    acc.cf_wins += num(r.cf_wins);
+    acc.pt_trials += num(r.pt_trials);
+    acc.pt_wins += num(r.pt_wins);
+    acc.pnl += num(r.pnl);
+    acc.beta_alpha += num(r.beta_alpha) - 1;
+    acc.beta_beta += num(r.beta_beta) - 1;
+    acc.updated_at = Math.max(num(acc.updated_at), num(r.updated_at));
+  }
+  return Array.from(merged.values());
+}
+
 export class MatrixLab {
   private initialized = false;
   private closeHandler: ((trade: TradeRow) => void) | null = null;
   private lastCycleAt = 0;
   private lastReplay: { windowId: number; symbol: string; arms: number; survived: number; at: number } | null = null;
   private replayQueue: { windowId: number; symbol: string }[] = [];
+  private openTradeIds = new Map<string, string>();
 
   public init(): void {
     if (this.initialized) return;
     const db = DATA_COLLECTOR.getDb();
     db.exec(`
       CREATE TABLE IF NOT EXISTS shadow_arms (
-        arm_key TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
+        arm_key TEXT NOT NULL,
         symbol TEXT NOT NULL,
         config_json TEXT NOT NULL,
         cf_trials INTEGER NOT NULL DEFAULT 0,
@@ -85,9 +148,11 @@ export class MatrixLab {
         pnl REAL NOT NULL DEFAULT 0,
         beta_alpha REAL NOT NULL DEFAULT 1,
         beta_beta REAL NOT NULL DEFAULT 1,
-        updated_at REAL NOT NULL
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (account, arm_key)
       );
-      CREATE INDEX IF NOT EXISTS idx_shadow_arms_symbol ON shadow_arms (symbol, updated_at);
+      -- idx_shadow_arms_symbol is created by the learning-schema migration
+      -- (server/memoryStore.ts) once the account column is guaranteed to exist.
     `);
     this.initialized = true;
   }
@@ -97,7 +162,8 @@ export class MatrixLab {
     if (!pool) return;
     await pool.query(`
       CREATE TABLE IF NOT EXISTS shadow_arms (
-        arm_key TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
+        arm_key TEXT NOT NULL,
         symbol TEXT NOT NULL,
         config_json TEXT NOT NULL,
         cf_trials INTEGER NOT NULL DEFAULT 0,
@@ -107,10 +173,12 @@ export class MatrixLab {
         pnl DOUBLE PRECISION NOT NULL DEFAULT 0,
         beta_alpha DOUBLE PRECISION NOT NULL DEFAULT 1,
         beta_beta DOUBLE PRECISION NOT NULL DEFAULT 1,
-        updated_at DOUBLE PRECISION NOT NULL
+        updated_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (account, arm_key)
       );
-      CREATE INDEX IF NOT EXISTS idx_shadow_arms_symbol ON shadow_arms (symbol, updated_at);
+      -- idx_shadow_arms_symbol is created by the learning-schema migration.
     `);
+    await PAPER_BROKER.initPostgres();
   }
 
   public setCloseHandler(fn: (trade: TradeRow) => void): void {
@@ -253,13 +321,15 @@ export class MatrixLab {
     updates: Map<string, { cfg: ArmConfig; trials: number; wins: number; pnl: number }>
   ): void {
     if (updates.size === 0) return;
+    this.init();
     const db = DATA_COLLECTOR.getDb();
+    const account = writeAccount();
     const stmt = db.prepare(`
       INSERT INTO shadow_arms (
-        arm_key, symbol, config_json, cf_trials, cf_wins, pt_trials, pt_wins, pnl,
+        account, arm_key, symbol, config_json, cf_trials, cf_wins, pt_trials, pt_wins, pnl,
         beta_alpha, beta_beta, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
-      ON CONFLICT(arm_key) DO UPDATE SET
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
+      ON CONFLICT(account, arm_key) DO UPDATE SET
         cf_trials = shadow_arms.cf_trials + excluded.cf_trials,
         cf_wins = shadow_arms.cf_wins + excluded.cf_wins,
         pnl = shadow_arms.pnl + excluded.pnl,
@@ -275,6 +345,7 @@ export class MatrixLab {
         const alphaInc = u.wins * CF_WEIGHT;
         const betaInc = (u.trials - u.wins) * CF_WEIGHT;
         stmt.run(
+          account,
           key,
           u.cfg.symbol,
           JSON.stringify(u.cfg),
@@ -288,6 +359,7 @@ export class MatrixLab {
           betaInc
         );
         pgRows.push([
+          account,
           key,
           u.cfg.symbol,
           JSON.stringify(u.cfg),
@@ -318,18 +390,18 @@ export class MatrixLab {
           const values: unknown[] = [];
           const placeholders: string[] = [];
           batch.forEach((row, rowIdx) => {
-            const base = rowIdx * 9;
+            const base = rowIdx * 10;
             placeholders.push(
-              `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9})`
+              `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10})`
             );
             values.push(...row);
           });
           await pool
             .query(
               `INSERT INTO shadow_arms (
-                 arm_key, symbol, config_json, cf_trials, cf_wins, pnl, beta_alpha, beta_beta, updated_at
+                 account, arm_key, symbol, config_json, cf_trials, cf_wins, pnl, beta_alpha, beta_beta, updated_at
                ) VALUES ${placeholders.join(', ')}
-               ON CONFLICT (arm_key) DO UPDATE SET
+               ON CONFLICT (account, arm_key) DO UPDATE SET
                  cf_trials = shadow_arms.cf_trials + EXCLUDED.cf_trials,
                  cf_wins = shadow_arms.cf_wins + EXCLUDED.cf_wins,
                  pnl = shadow_arms.pnl + EXCLUDED.pnl,
@@ -344,22 +416,12 @@ export class MatrixLab {
     }
   }
 
-  public getArmStats(symbol: string, limit = 20): ArmStats[] {
-    this.init();
-    const rows = DATA_COLLECTOR.getDb()
-      .prepare(
-        `SELECT * FROM shadow_arms WHERE symbol = ? ORDER BY (cf_trials + pt_trials) DESC LIMIT ?`
-      )
-      .all(symbol, limit) as Record<string, unknown>[];
-    return rows.map((r) => this.toStats(r));
-  }
-
-  private toStats(row: Record<string, unknown>): ArmStats {
+  private toStats(row: ScopedArmRow): ArmStats {
     const cfg = JSON.parse(String(row.config_json)) as ArmConfig;
-    const wins = Number(row.cf_wins) + Number(row.pt_wins);
-    const trials = Number(row.cf_trials) + Number(row.pt_trials);
-    const mean = (Number(row.beta_alpha) / Math.max(1e-9, Number(row.beta_alpha) + Number(row.beta_beta)));
-    const n = Number(row.beta_alpha) + Number(row.beta_beta);
+    const wins = num(row.cf_wins) + num(row.pt_wins);
+    const trials = num(row.cf_trials) + num(row.pt_trials);
+    const mean = num(row.beta_alpha) / Math.max(1e-9, num(row.beta_alpha) + num(row.beta_beta));
+    const n = num(row.beta_alpha) + num(row.beta_beta);
     const se = Math.sqrt(Math.max(1e-9, (mean * (1 - mean)) / Math.max(1, n + 1)));
     return {
       armKey: String(row.arm_key),
@@ -368,35 +430,40 @@ export class MatrixLab {
       barrierPct: cfg.barrierPct,
       durationSec: cfg.durationSec,
       direction: cfg.direction,
-      cfTrials: Number(row.cf_trials),
-      cfWins: Number(row.cf_wins),
-      ptTrials: Number(row.pt_trials),
-      ptWins: Number(row.pt_wins),
-      pnl: Number(row.pnl),
+      cfTrials: num(row.cf_trials),
+      cfWins: num(row.cf_wins),
+      ptTrials: num(row.pt_trials),
+      ptWins: num(row.pt_wins),
+      pnl: num(row.pnl),
       meanWinRate: Number(mean.toFixed(4)),
       lcb: Number(Math.max(0.01, mean - 1.645 * se).toFixed(4)),
       ucb: Number(Math.min(0.999, mean + 1.645 * se).toFixed(4)),
     };
   }
 
+  public getArmStats(symbol: string, limit = 20): ArmStats[] {
+    this.init();
+    return loadMergedArmRows(symbol)
+      .map((r) => this.toStats(r))
+      .sort((a, b) => b.cfTrials + b.ptTrials - (a.cfTrials + a.ptTrials))
+      .slice(0, limit);
+  }
+
   /** Bandit selection: highest UCB among arms whose entry bucket is current. */
   public selectArms(symbol: string, entryBucket: number, limit: number): ArmStats[] {
     this.init();
-    const rows = DATA_COLLECTOR.getDb()
-      .prepare('SELECT * FROM shadow_arms WHERE symbol = ? AND config_json LIKE ?')
-      .all(symbol, `%"entryBucket":${entryBucket}%`) as Record<string, unknown>[];
-    const scored = rows
+    return loadMergedArmRows(symbol)
       .map((r) => this.toStats(r))
-      .filter((a) => a.ptTrials + a.cfTrials > 0)
+      .filter((a) => a.entryBucket === entryBucket && a.ptTrials + a.cfTrials > 0)
       .map((a) => ({ ...a, score: a.ucb + Math.min(0.1, a.pnl / Math.max(1, a.ptTrials + a.cfTrials)) }))
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
-    return scored;
   }
 
   /**
    * Live paper swarm: opens best-arm shadow contracts while the execution gate
    * is open, at the user's saved stake only (every other dimension is free).
+   * Contracts and their ledger rows are tagged with the active account scope.
    */
   public runShadowCycle(): { opened: number; settled: number } {
     this.init();
@@ -410,22 +477,26 @@ export class MatrixLab {
     const stake = Math.max(0.35, Number(settings?.stake ?? 10));
     const savedMax = parseMaxOpenPositions(settings?.maxOpenPositions) ?? 1;
     const perSymbolCap = Math.max(1, Math.min(MAX_SHADOW_PER_SYMBOL, savedMax + 2));
+    const account = writeAccount();
 
     const bucket = Math.floor(chrono.elapsedSec / 10) * 10;
     let opened = 0;
     const policy = getMarketPolicy();
     for (const symbol of policy.learnAllMarkets ? [...new Set([...DEEP_SYMBOLS, ...policy.autoTradeMarkets])] : policy.autoTradeMarkets) {
-      if (PAPER_BROKER.getOpenContracts().length >= MAX_SHADOW_OPEN) break;
+      const openForAccount = PAPER_BROKER.getOpenContracts().filter((c) => c.account === account).length;
+      if (openForAccount >= MAX_SHADOW_OPEN) break;
       const recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
       if (recon.tickCount < 6 || recon.currentPrice <= 0) continue;
-      const openForSymbol = PAPER_BROKER.getOpenContracts().filter((c) => c.symbol === symbol).length;
+      const openForSymbol = PAPER_BROKER.getOpenContracts().filter(
+        (c) => c.symbol === symbol && c.account === account
+      ).length;
       if (openForSymbol >= perSymbolCap) continue;
 
       const candidates = this.selectArms(symbol, bucket, perSymbolCap - openForSymbol);
       for (const arm of candidates) {
-        if (PAPER_BROKER.getOpenContracts().length >= MAX_SHADOW_OPEN) break;
+        if (PAPER_BROKER.getOpenContracts().filter((c) => c.account === account).length >= MAX_SHADOW_OPEN) break;
         const alreadyOpen = PAPER_BROKER.getOpenContracts().some(
-          (c) => c.armKey === arm.armKey && c.windowId === chrono.windowId
+          (c) => c.armKey === arm.armKey && c.windowId === chrono.windowId && c.account === account
         );
         if (alreadyOpen) continue;
         const spot = recon.currentPrice;
@@ -450,9 +521,11 @@ export class MatrixLab {
           entryElapsedSec: chrono.elapsedSec,
           armKey: arm.armKey,
           nowSec: chrono.nowTs,
+          account,
         });
         const tradeId = TRADE_LEDGER.recordDecision({
           mode: 'shadow',
+          account,
           contractId: contract.id,
           symbol,
           direction: arm.direction,
@@ -490,19 +563,31 @@ export class MatrixLab {
     return { opened, settled };
   }
 
-  private openTradeIds = new Map<string, string>();
-
+  /**
+   * Settle every open paper contract against the live tick stream, falling back
+   * to the archived tick range when the in-memory window buffers no longer have
+   * it (e.g. contracts recovered after a restart).
+   */
   private settleShadowContracts(): number {
     let settled = 0;
     const chrono = getChronometerState();
     const now = chrono.nowTs;
     for (const contract of PAPER_BROKER.getOpenContracts()) {
-      const ticks = [
+      let ticks: { epoch: number; quote: number }[] = [
         ...RECON_TRACKER.getTicks(contract.windowId - 300, contract.symbol),
         ...RECON_TRACKER.getTicks(contract.windowId, contract.symbol),
         ...RECON_TRACKER.getTicks(contract.windowId + 300, contract.symbol),
       ];
-      const result = PAPER_BROKER.settle(contract, ticks, now);
+      let requireTicks = false;
+      if (ticks.length === 0) {
+        ticks = DATA_COLLECTOR.getTicksInRange(
+          contract.symbol,
+          contract.openedAt,
+          Math.min(now, contract.expiresAt)
+        );
+        requireTicks = true;
+      }
+      const result = PAPER_BROKER.settle(contract, ticks, now, { requireTicks });
       if (!result.changed) continue;
       settled += 1;
       this.recordShadowClose(result.contract);
@@ -512,60 +597,146 @@ export class MatrixLab {
 
   private recordShadowClose(contract: ShadowContract): void {
     const profit = Number(contract.profit ?? 0);
-    const closed = TRADE_LEDGER.close({
-      mode: 'shadow',
-      contractId: contract.id,
-      buyPrice: contract.stake,
-      sellPrice: Number((contract.stake + profit).toFixed(2)),
-      profit,
-      source: `shadow-${contract.status}`,
-      closedAt: contract.closedAt ?? Date.now() / 1000,
-    });
+    // The contract belongs to the account it was opened for, even if the active
+    // account changed in the meantime.
+    const closed = runWithAccount(contract.account, () =>
+      TRADE_LEDGER.close({
+        mode: 'shadow',
+        contractId: contract.id,
+        account: contract.account,
+        buyPrice: contract.stake,
+        sellPrice: Number((contract.stake + profit).toFixed(2)),
+        profit,
+        source: `shadow-${contract.status}`,
+        closedAt: contract.closedAt ?? Date.now() / 1000,
+      })
+    );
     if (closed) {
       this.openTradeIds.delete(contract.id);
-      this.updateArmOutcome(contract);
+      runWithAccount(contract.account, () => this.updateArmOutcome(contract));
       this.closeHandler?.(closed);
     }
   }
 
   private updateArmOutcome(contract: ShadowContract): void {
     if (!contract.armKey || !canLearnMarket(contract.symbol)) return;
+    this.init();
     const won = contract.status === 'won';
     const profit = Number(contract.profit ?? 0);
-    const db = DATA_COLLECTOR.getDb();
-    db.prepare(
+    const account = writeAccount();
+    DATA_COLLECTOR.getDb()
+      .prepare(
+        `INSERT INTO shadow_arms (
+           account, arm_key, symbol, config_json, cf_trials, cf_wins, pt_trials, pt_wins, pnl,
+           beta_alpha, beta_beta, updated_at
+         ) VALUES (?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?)
+         ON CONFLICT(account, arm_key) DO UPDATE SET
+           pt_trials = shadow_arms.pt_trials + 1,
+           pt_wins = shadow_arms.pt_wins + excluded.pt_wins,
+           pnl = shadow_arms.pnl + excluded.pnl,
+           beta_alpha = shadow_arms.beta_alpha * 0.995 + ?,
+           beta_beta = shadow_arms.beta_beta * 0.995 + ?,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        account,
+        contract.armKey,
+        contract.symbol,
+        JSON.stringify({
+          symbol: contract.symbol,
+          entryBucket: Math.floor(contract.entryElapsedSec / 10) * 10,
+          barrierPct: contract.barrierPct,
+          durationSec: contract.durationSec,
+          direction: contract.direction,
+        }),
+        won ? 1 : 0,
+        profit,
+        1 + (won ? PT_WEIGHT : 0),
+        1 + (won ? 0 : PT_WEIGHT),
+        Date.now() / 1000,
+        won ? PT_WEIGHT : 0,
+        won ? 0 : PT_WEIGHT
+      );
+    DATA_COLLECTOR.mirrorWrite(
       `INSERT INTO shadow_arms (
-         arm_key, symbol, config_json, cf_trials, cf_wins, pt_trials, pt_wins, pnl,
+         account, arm_key, symbol, config_json, cf_trials, cf_wins, pt_trials, pt_wins, pnl,
          beta_alpha, beta_beta, updated_at
-       ) VALUES (?, ?, ?, 0, 0, 1, ?, ?, ?, ?, ?)
-       ON CONFLICT(arm_key) DO UPDATE SET
+       ) VALUES ($1, $2, $3, $4, 0, 0, 1, $5, $6, $7, $8, $9)
+       ON CONFLICT (account, arm_key) DO UPDATE SET
          pt_trials = shadow_arms.pt_trials + 1,
-         pt_wins = shadow_arms.pt_wins + excluded.pt_wins,
-         pnl = shadow_arms.pnl + excluded.pnl,
-         beta_alpha = shadow_arms.beta_alpha * 0.995 + ?,
-         beta_beta = shadow_arms.beta_beta * 0.995 + ?,
-         updated_at = excluded.updated_at`
-    ).run(
-      contract.armKey,
-      contract.symbol,
-      JSON.stringify({
-        symbol: contract.symbol,
-        entryBucket: Math.floor(contract.entryElapsedSec / 10) * 10,
-        barrierPct: contract.barrierPct,
-        durationSec: contract.durationSec,
-        direction: contract.direction,
-      }),
-      won ? 1 : 0,
-      profit,
-      1 + (won ? PT_WEIGHT : 0),
-      1 + (won ? 0 : PT_WEIGHT),
-      nowForDb(),
-      won ? PT_WEIGHT : 0,
-      won ? 0 : PT_WEIGHT
+         pt_wins = shadow_arms.pt_wins + EXCLUDED.pt_wins,
+         pnl = shadow_arms.pnl + EXCLUDED.pnl,
+         beta_alpha = shadow_arms.beta_alpha * 0.995 + (EXCLUDED.beta_alpha - 1),
+         beta_beta = shadow_arms.beta_beta * 0.995 + (EXCLUDED.beta_beta - 1),
+         updated_at = EXCLUDED.updated_at`,
+      [
+        account,
+        contract.armKey,
+        contract.symbol,
+        JSON.stringify({
+          symbol: contract.symbol,
+          entryBucket: Math.floor(contract.entryElapsedSec / 10) * 10,
+          barrierPct: contract.barrierPct,
+          durationSec: contract.durationSec,
+          direction: contract.direction,
+        }),
+        won ? 1 : 0,
+        profit,
+        1 + (won ? PT_WEIGHT : 0),
+        1 + (won ? 0 : PT_WEIGHT),
+        Date.now() / 1000,
+      ]
     );
   }
 
+  /**
+   * After a restart: reload the persisted open paper contracts, pull their tick
+   * ranges back from the cloud archive, settle the expired ones truthfully and
+   * void only what can no longer be verified. Returns how many were recovered.
+   */
+  public async recoverAfterRestart(): Promise<{ recovered: number; settled: number; voided: number }> {
+    this.init();
+    const restored = PAPER_BROKER.restorePersisted();
+    let settled = 0;
+    let voided = 0;
+    const now = Date.now() / 1000;
+    for (const contract of restored) {
+      const expired = now >= contract.expiresAt;
+      const liveTicks: { epoch: number; quote: number }[] = [
+        ...RECON_TRACKER.getTicks(contract.windowId - 300, contract.symbol),
+        ...RECON_TRACKER.getTicks(contract.windowId, contract.symbol),
+      ];
+      if (liveTicks.length === 0) {
+        await DATA_COLLECTOR.hydrateTicksInRangeFromPostgres(
+          contract.symbol,
+          contract.openedAt,
+          Math.min(now, contract.expiresAt)
+        );
+      }
+      const ticks =
+        liveTicks.length > 0
+          ? liveTicks
+          : DATA_COLLECTOR.getTicksInRange(contract.symbol, contract.openedAt, Math.min(now, contract.expiresAt));
+      if (expired && ticks.length === 0) {
+        // No evidence left (local archive gone, cloud archive pruned): never guess.
+        runWithAccount(contract.account, () =>
+          TRADE_LEDGER.voidOpen('shadow', contract.id, contract.account, 'server-restart-unverifiable')
+        );
+        PAPER_BROKER.discard(contract);
+        voided += 1;
+        continue;
+      }
+      const result = PAPER_BROKER.settle(contract, ticks, now, { requireTicks: true });
+      if (result.changed) {
+        this.recordShadowClose(result.contract);
+        settled += 1;
+      }
+    }
+    return { recovered: restored.length, settled, voided };
+  }
+
   public getSummary(): {
+    account: string;
     arms: number;
     deepSymbols: string[];
     lastReplay: { windowId: number; symbol: string; arms: number; survived: number; at: number } | null;
@@ -576,32 +747,29 @@ export class MatrixLab {
     topArms: ArmStats[];
   } {
     this.init();
-    const arms = (
-      DATA_COLLECTOR.getDb().prepare('SELECT COUNT(*) AS c FROM shadow_arms').get() as { c: number }
-    ).c;
-    const topRows = DATA_COLLECTOR.getDb()
-      .prepare(
-        `SELECT * FROM shadow_arms
-         WHERE (cf_trials + pt_trials) > 0
-         ORDER BY (beta_alpha / (beta_alpha + beta_beta)) DESC, (cf_trials + pt_trials) DESC
-         LIMIT 12`
+    const merged = loadMergedArmRows();
+    const account = writeAccount();
+    const topRows = merged
+      .filter((r) => num(r.cf_trials) + num(r.pt_trials) > 0)
+      .sort(
+        (a, b) =>
+          num(b.beta_alpha) / Math.max(1e-9, num(b.beta_alpha) + num(b.beta_beta)) -
+            num(a.beta_alpha) / Math.max(1e-9, num(a.beta_alpha) + num(a.beta_beta)) ||
+          num(b.cf_trials) + num(b.pt_trials) - (num(a.cf_trials) + num(a.pt_trials))
       )
-      .all() as Record<string, unknown>[];
+      .slice(0, 12);
     return {
-      arms: Number(arms),
+      account,
+      arms: merged.length,
       deepSymbols: [...DEEP_SYMBOLS],
       lastReplay: this.lastReplay,
       queueDepth: this.replayQueue.length,
-      shadowOpen: PAPER_BROKER.getOpenContracts().length,
+      shadowOpen: PAPER_BROKER.getOpenContracts().filter((c) => c.account === account).length,
       virtualBalance: PAPER_BROKER.getVirtualBalance(),
       payoutModel: PAYOUT_MODEL.getCalibration(),
       topArms: topRows.map((r) => this.toStats(r)),
     };
   }
-}
-
-function nowForDb(): number {
-  return Date.now() / 1000;
 }
 
 export const MATRIX_LAB = new MatrixLab();

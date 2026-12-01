@@ -8,6 +8,8 @@ import { RL_POLICY } from './rlPolicy.ts';
 import { STRATEGY_DISCOVERY } from './strategyDiscovery.ts';
 import { LESSON_STORE } from './lessonStore.ts';
 import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
+import { SYSTEM_SCOPE, isValidLoginid, runWithAccount, runWithStickyAccount, writeAccount } from './accountScope.ts';
+import { ACCOUNT_MEMORY } from './accountMemory.ts';
 
 /**
  * Way 9 — Continuous, bounded learning worker.
@@ -57,17 +59,24 @@ class LearningOrchestrator {
       await RL_POLICY.initPostgres();
       await STRATEGY_DISCOVERY.initPostgres();
       await LESSON_STORE.initPostgres();
+      await LEARNING_ENGINE.initPostgres();
     } catch (err) {
       console.error('[LearningOrchestrator] Postgres schema mirror failed:', err instanceof Error ? err.message : err);
     }
 
     MATRIX_LAB.setCloseHandler((trade) => this.onTradeClosed(trade));
 
-    // Paper contracts do not survive a restart: close them as void instead of guessing outcomes.
+    // Paper contracts ARE persisted per account: recover them after a restart,
+    // settle the expired ones against the archived tick stream, and void only
+    // the ones whose evidence is gone (never guess an outcome).
     try {
+      const recovered = await MATRIX_LAB.recoverAfterRestart();
       const abandoned = TRADE_LEDGER.abandonStaleShadowTrades();
-      if (abandoned > 0) {
-        console.log(`[LearningOrchestrator] Closed ${abandoned} stale paper contract(s) as void after restart.`);
+      if (recovered.recovered > 0 || abandoned > 0) {
+        console.log(
+          `[LearningOrchestrator] Restart recovery: ${recovered.recovered} paper contract(s) restored · ` +
+            `${recovered.settled} settled from the archive · ${recovered.voided} unverifiable · ${abandoned} orphaned row(s) voided.`
+        );
       }
     } catch (err) {
       this.stats.lastError = err instanceof Error ? err.message : String(err);
@@ -118,7 +127,9 @@ class LearningOrchestrator {
     const timer = setInterval(() => {
       this.stats.cycles += 1;
       try {
-        fn();
+        // Background learning runs in the sticky scope (the account that was
+        // last signed in), or the shared system scope when unattended.
+        runWithStickyAccount(fn);
       } catch (err) {
         this.stats.lastError = err instanceof Error ? err.message : String(err);
         console.error('[LearningWorker] cycle error:', this.stats.lastError);
@@ -140,23 +151,41 @@ class LearningOrchestrator {
    */
   public onTradeClosed(trade: TradeRow): void {
     try {
-      this.learnStrictly(trade);
+      // Learn into the scope the trade belongs to, whatever scope the caller is in.
+      this.learnStrictlyFor(trade);
     } catch (err) {
       this.stats.lastError = err instanceof Error ? err.message : String(err);
       console.error('[LearningOrchestrator] trade-close learning failed:', this.stats.lastError);
     }
   }
 
+  /**
+   * Drain unlearned closed trades for every scope that is live right now: the
+   * sticky account and the shared system scope. Each scope learns from its own
+   * trades into its own memory, so nothing is double counted and nothing is left
+   * unlearned just because the account was signed out when the trade settled.
+   */
   private processClosedTrades(): void {
-    const pending = TRADE_LEDGER.getUnlearnedClosed(60);
-    for (const trade of pending) {
-      this.learnStrictly(trade);
+    const scopes = new Set<string>([writeAccount(), SYSTEM_SCOPE]);
+    for (const scope of scopes) {
+      runWithAccount(scope, () => {
+        for (const trade of TRADE_LEDGER.getUnlearnedClosed(60)) {
+          this.learnStrictly(trade);
+        }
+      });
     }
+  }
+
+  private learnStrictlyFor(trade: TradeRow): void {
+    const scope = isValidLoginid(trade.account) ? trade.account : SYSTEM_SCOPE;
+    runWithAccount(scope, () => this.learnStrictly(trade));
   }
 
   private learnStrictly(trade: TradeRow): void {
     if (!trade || !canLearnMarket(trade.symbol) || trade.status !== 'closed') return;
     if (trade.outcome !== 'win' && trade.outcome !== 'loss') return;
+    // Idempotent: a trade is learned exactly once, whichever path reports it.
+    if (trade.learned_at !== null && trade.learned_at !== undefined) return;
 
     const won = trade.outcome === 'win';
     let ctx: Record<string, unknown> = {};
@@ -252,6 +281,7 @@ class LearningOrchestrator {
       lessons: LESSON_STORE.getCounts(),
       researchAllowlist: LESSON_STORE.getAllowlist(),
       engine: LEARNING_ENGINE.getStateSummary(),
+      memory: ACCOUNT_MEMORY.getDiagnostics(),
     };
   }
 }

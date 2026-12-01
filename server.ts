@@ -28,6 +28,8 @@ import { PATTERN_LAB } from './server/patternLab.ts';
 import { RL_POLICY } from './server/rlPolicy.ts';
 import { STRATEGY_DISCOVERY } from './server/strategyDiscovery.ts';
 import { LESSON_STORE } from './server/lessonStore.ts';
+import { ACCOUNT_MEMORY } from './server/accountMemory.ts';
+import { SYSTEM_SCOPE, isValidLoginid, runWithAccount } from './server/accountScope.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -40,8 +42,9 @@ process.on('uncaughtException', (err) => {
   console.error('[Process Guard] Uncaught Exception:', err instanceof Error ? err.stack || err.message : err);
 });
 
-function extractBearerSession(req: Request): string | null {
-  const auth = req.headers.authorization || '';
+function extractBearerSession(req: { headers: Record<string, unknown> }): string | null {
+  const raw = req.headers.authorization;
+  const auth = typeof raw === 'string' ? raw : Array.isArray(raw) ? String(raw[0] ?? '') : '';
   if (auth.startsWith('Bearer ')) {
     return auth.slice(7).trim();
   }
@@ -66,7 +69,49 @@ function resolveAppBaseUrl(req: Request): string {
   return `${forwardedProto}://${forwardedHost}`;
 }
 
+/**
+ * Resolve the Deriv account a request is about: the session's active loginid when
+ * the browser sent it (Authorization header or ?sessionId=), otherwise the
+ * sticky account (the one most recently signed in on this process), otherwise
+ * the shared system scope. Every learning read/write below then runs in that
+ * account's memory automatically.
+ */
+/** Minimal request shape shared by Express handlers and the raw /ws upgrade request. */
+interface ScopedRequest {
+  headers: Record<string, unknown>;
+  query?: Record<string, unknown>;
+}
+
+function resolveRequestAccount(req: ScopedRequest): string {
+  const q = req.query ?? {};
+  const sid = extractBearerSession(req) || (typeof q.sessionId === 'string' ? q.sessionId.trim() : '');
+  const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+  const loginid = bridge?.getActiveLoginid();
+  if (isValidLoginid(loginid)) return loginid as string;
+  return ACCOUNT_MEMORY.getStickyAccount() || SYSTEM_SCOPE;
+}
+
+const accountScoped = (req: Request, _res: Response, next: NextFunction) => {
+  runWithAccount(resolveRequestAccount(req), () => next());
+};
+
+/** Restore the account's full memory on every successful sign-in / account switch. */
+async function activateAccountMemory(bridge: ReturnType<typeof SESSION_MANAGER.createSession>) {
+  const loginid = bridge.getActiveLoginid();
+  if (!isValidLoginid(loginid)) return null;
+  const summary = await ACCOUNT_MEMORY.activate(loginid, bridge);
+  const sid = bridge.sessionId;
+  const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
+  runWithAccount(loginid, () => ctrl.reloadStrictSettings());
+  return summary;
+}
+
 async function startServer() {
+  // 1) Per-account memory: local schema migration, cloud migration, full restore
+  //    of every learned row (trades, arms, priors, lessons, patterns, RL,
+  //    strategies, agent model) from Neon into the local cache, reload learners.
+  await ACCOUNT_MEMORY.init();
+  await ACCOUNT_MEMORY.initPostgres();
   await LEARNING_ENGINE.init();
   // Saved stake / max-open-positions may have been hydrated from the cloud DB during init.
   WAR_ROOM_MANAGER.reloadPersistedStrictSettings();
@@ -83,6 +128,7 @@ async function startServer() {
       phase: 4,
       runtime: 'express-ws-vite',
       database: DATA_COLLECTOR.getStorageMode(),
+      accountMemory: { durable: DATA_COLLECTOR.isPostgresActive(), stickyAccount: ACCOUNT_MEMORY.getStickyAccount(), systemScope: SYSTEM_SCOPE },
       defaultAppId: process.env.DERIV_APP_ID && process.env.DERIV_APP_ID !== '1089' ? process.env.DERIV_APP_ID : '',
       timestamp: new Date().toISOString(),
     });
@@ -136,12 +182,14 @@ async function startServer() {
         snapshot = await bridge.authorizeBearerToken(parsed.token, qAppId);
       }
 
+      const memory = await activateAccountMemory(bridge);
       const oneTimeCode = SESSION_MANAGER.issueOneTimeCode(bridge.sessionId);
       const targetOrigin = JSON.stringify(resolveAppBaseUrl(req));
       const postPayload = JSON.stringify({
         type: 'DERIV_OAUTH_SUCCESS',
         sessionId: bridge.sessionId,
         snapshot,
+        memory,
       });
 
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -188,7 +236,7 @@ async function startServer() {
     void handleOAuthCallback(req, res);
   });
 
-  app.post('/api/auth/deriv/exchange', (req: Request, res: Response) => {
+  app.post('/api/auth/deriv/exchange', async (req: Request, res: Response) => {
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
     if (!code) {
       res.status(400).json({ error: 'Missing OAuth exchange code.' });
@@ -204,7 +252,8 @@ async function startServer() {
       res.status(404).json({ error: 'Session not found.' });
       return;
     }
-    res.json({ sessionId, snapshot: bridge.getSnapshot() });
+    const memory = await activateAccountMemory(bridge);
+    res.json({ sessionId, snapshot: bridge.getSnapshot(), memory });
   });
 
   app.post('/api/auth/deriv/fallback', async (req: Request, res: Response) => {
@@ -235,7 +284,8 @@ async function startServer() {
         if (appId) await bridge.connect(appId);
         snapshot = await bridge.registerOAuthAccounts(parsed.accounts);
       }
-      res.json({ sessionId: bridge.sessionId, snapshot });
+      const memory = await activateAccountMemory(bridge);
+      res.json({ sessionId: bridge.sessionId, snapshot, memory });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Fallback authentication failed.' });
     }
@@ -271,7 +321,8 @@ async function startServer() {
         return;
       }
       const snapshot = await bridge.switchAccount(loginid);
-      res.json({ snapshot });
+      const memory = await activateAccountMemory(bridge);
+      res.json({ snapshot, memory });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Account switch failed.' });
     }
@@ -367,6 +418,28 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Tick subscription failed.' });
     }
+  });
+
+  app.use(
+    /^\/api\/(learning|matrix|agents|war-room|brain)\//,
+    accountScoped
+  );
+
+  app.get('/api/learning/memory', (req: Request, res: Response) => {
+    const requested = typeof req.query.account === 'string' ? req.query.account.trim() : '';
+    res.json(ACCOUNT_MEMORY.getSummary(isValidLoginid(requested) ? requested : null));
+  });
+
+  app.post('/api/learning/memory/backfill', async (req: Request, res: Response) => {
+    const sid = extractBearerSession(req);
+    const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+    const loginid = bridge?.getActiveLoginid();
+    if (!bridge || !isValidLoginid(loginid)) {
+      res.status(401).json({ error: 'Connect a Deriv account first.' });
+      return;
+    }
+    const result = await ACCOUNT_MEMORY.backfillDerivHistory(bridge, loginid, { force: true });
+    res.json({ ...result, memory: ACCOUNT_MEMORY.getSummary(loginid) });
   });
 
   app.get('/api/matrix/chronometer', (req: Request, res: Response) => {
@@ -701,6 +774,7 @@ async function startServer() {
   });
 
   wss.on('connection', (clientWs: WebSocket, req) => {
+    let warRoomControllerScoped: ReturnType<typeof WAR_ROOM_MANAGER.getController> | null = null;
     const wsWithAlive = clientWs as WebSocket & { isAlive?: boolean };
     wsWithAlive.isAlive = true;
     clientWs.on('pong', () => {
@@ -717,7 +791,12 @@ async function startServer() {
       return;
     }
 
-    const warRoomCtrl = WAR_ROOM_MANAGER.getController(sessionId, bridge);
+    // Everything this socket triggers runs in the connected Deriv account's scope.
+    const loginid = bridge.getActiveLoginid();
+    runWithAccount(isValidLoginid(loginid) ? loginid : resolveRequestAccount({ headers: req.headers, query: Object.fromEntries(reqUrl.searchParams) }), () => {
+      warRoomControllerScoped = WAR_ROOM_MANAGER.getController(sessionId, bridge);
+    });
+    const warRoomCtrl = warRoomControllerScoped!;
     clientWs.send(JSON.stringify({ type: 'snapshot', data: bridge.getSnapshot() }));
     clientWs.send(JSON.stringify({ type: 'war_room_state', data: warRoomCtrl.getSnapshot() }));
 
