@@ -3,6 +3,7 @@ import { Activity, Play, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Square }
 import {
   DerivSessionSnapshot,
   LearningStateSummary,
+  TickFrame,
   WarRoomMode,
   WarRoomStateSnapshot,
 } from '../types/syndicate';
@@ -11,6 +12,8 @@ interface WarRoomSectionProps {
   sessionId: string | null;
   derivSnapshot: DerivSessionSnapshot | null;
   liveWarRoomState: WarRoomStateSnapshot | null;
+  liveTicks?: Record<string, TickFrame>;
+  wsConnected?: boolean;
   onSnapshotUpdate?: (snapshot: DerivSessionSnapshot) => void;
   onNavigateToDeriv?: () => void;
 }
@@ -19,6 +22,8 @@ export function WarRoomSection({
   sessionId,
   derivSnapshot,
   liveWarRoomState,
+  liveTicks = {},
+  wsConnected = false,
   onSnapshotUpdate,
   onNavigateToDeriv,
 }: WarRoomSectionProps) {
@@ -84,11 +89,14 @@ export function WarRoomSection({
 
   useEffect(() => {
     void fetchAll();
+    const intervalMs = wsConnected ? 20000 : 8000;
     const timer = setInterval(() => {
-      void fetchAll();
-    }, 3000);
+      if (!document.hidden) {
+        void fetchAll();
+      }
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [sessionId]);
+  }, [sessionId, wsConnected]);
 
   const pushConfig = async (
     mode: WarRoomMode,
@@ -102,6 +110,16 @@ export function WarRoomSection({
     }
     if (mode === 'AUTONOMOUS' && (!sessionId || !derivSnapshot?.connected || !derivSnapshot.activeAccount)) {
       setErrMsg('Connect your Deriv Demo or Real account in Deriv Bridge before starting Live Auto-Trading.');
+      return;
+    }
+    if (
+      mode === 'AUTONOMOUS' &&
+      derivSnapshot?.activeAccount &&
+      !derivSnapshot.activeAccount.isVirtual &&
+      !window.confirm(
+        `Start LIVE REAL-MONEY Auto-Trading on ${derivSnapshot.activeAccount.loginid} with fixed stake ${parsedStake.toFixed(2)} ${derivSnapshot.activeAccount.currency}?`
+      )
+    ) {
       return;
     }
 
@@ -477,6 +495,11 @@ export function WarRoomSection({
                     </span>
                   </div>
                   <div className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-400">
+                    {liveTicks[m.symbol] ? (
+                      <span className="text-slate-900 dark:text-slate-100 font-semibold">
+                        {liveTicks[m.symbol].quote}{' '}
+                      </span>
+                    ) : null}
                     {m.councilVerdict === 'RECON'
                       ? `Ticks ${m.tickCount} · Vol ${m.volRatio.toFixed(2)}x`
                       : `EV ${m.bestEvPct >= 0 ? '+' : ''}${m.bestEvPct.toFixed(1)}% · ${m.bestBarrier}`}

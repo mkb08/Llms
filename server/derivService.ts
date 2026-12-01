@@ -52,6 +52,7 @@ export interface ProposalQuote {
   spot: number;
   longcode: string;
   error?: string;
+  quotedAt?: number;
 }
 
 export interface DerivSessionSnapshot {
@@ -66,6 +67,7 @@ export interface DerivSessionSnapshot {
   transactions: Record<string, unknown>[];
   email?: string;
   fullname?: string;
+  serverTs?: number;
 }
 
 export type ParsedDerivFallback =
@@ -257,6 +259,7 @@ export class DerivSessionBridge {
       transactions: this.transactions.slice(0, 50),
       email: this.email,
       fullname: this.fullname,
+      serverTs: Date.now(),
     };
   }
 
@@ -1004,6 +1007,7 @@ export class DerivSessionBridge {
               breakEvenWinProb: payout > 0 ? Number((ask / payout).toFixed(4)) : 1,
               spot: Number(p.spot || 0),
               longcode: String(p.longcode || ''),
+              quotedAt: Date.now(),
             };
           } catch (err) {
             return {
@@ -1103,27 +1107,75 @@ interface PendingOAuthState {
   createdAt: number;
 }
 
+const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
+const MAX_SESSIONS = 100;
+
 class DerivSessionManager {
-  private sessions = new Map<string, DerivSessionBridge>();
+  private sessions = new Map<string, { bridge: DerivSessionBridge; lastAccessedAt: number }>();
   private oneTimeCodes = new Map<string, string>();
   private oauthStates = new Map<string, PendingOAuthState>();
 
+  constructor() {
+    const gcTimer = setInterval(() => {
+      this.evictExpiredSessions();
+    }, 5 * 60 * 1000);
+    gcTimer.unref();
+  }
+
+  private evictExpiredSessions(): void {
+    const now = Date.now();
+    for (const [sid, entry] of this.sessions.entries()) {
+      if (now - entry.lastAccessedAt > SESSION_TTL_MS) {
+        this.sessions.delete(sid);
+        void entry.bridge.close();
+      }
+    }
+  }
+
   public createSession(appId?: string): DerivSessionBridge {
+    if (this.sessions.size >= MAX_SESSIONS) {
+      this.evictExpiredSessions();
+      if (this.sessions.size >= MAX_SESSIONS) {
+        let oldestKey: string | null = null;
+        let oldestTime = Infinity;
+        for (const [sid, entry] of this.sessions.entries()) {
+          if (entry.lastAccessedAt < oldestTime) {
+            oldestTime = entry.lastAccessedAt;
+            oldestKey = sid;
+          }
+        }
+        if (oldestKey) {
+          const evicted = this.sessions.get(oldestKey);
+          this.sessions.delete(oldestKey);
+          if (evicted) void evicted.bridge.close();
+        }
+      }
+    }
     const sessionId = crypto.randomBytes(24).toString('hex');
     const bridge = new DerivSessionBridge(sessionId, appId);
-    this.sessions.set(sessionId, bridge);
+    this.sessions.set(sessionId, { bridge, lastAccessedAt: Date.now() });
     return bridge;
   }
 
   public getSession(sessionId: string): DerivSessionBridge | undefined {
-    return this.sessions.get(sessionId);
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return undefined;
+    if (Date.now() - entry.lastAccessedAt > SESSION_TTL_MS) {
+      this.sessions.delete(sessionId);
+      void entry.bridge.close();
+      return undefined;
+    }
+    entry.lastAccessedAt = Date.now();
+    return entry.bridge;
   }
 
   public getOrCreateSession(sessionId?: string | null, appId?: string): DerivSessionBridge {
-    if (sessionId && this.sessions.has(sessionId)) {
-      const existing = this.sessions.get(sessionId)!;
-      if (appId) existing.setAppId(appId);
-      return existing;
+    if (sessionId) {
+      const existing = this.getSession(sessionId);
+      if (existing) {
+        if (appId) existing.setAppId(appId);
+        return existing;
+      }
     }
     return this.createSession(appId);
   }
