@@ -223,6 +223,7 @@ export interface MarketCandidateRank {
 
 export interface WarRoomStateSnapshot {
   running: boolean;
+  autoTradeMarkets: string[];
   settings: {
     symbol: string;
     autoSelectMarket: boolean;

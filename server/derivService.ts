@@ -1076,9 +1076,8 @@ export class DerivSessionBridge {
       )
     ).slice(0, limit);
 
-    if (cleanSymbols.length === 0) return;
-
-    // Unsubscribe any streams not in the target set
+    // Unsubscribe any streams not in the target set. An empty target is
+    // intentional: clearing the market allowlist must forget every old stream.
     for (const [subSym, subId] of Array.from(this.tickSubscriptions.entries())) {
       if (!cleanSymbols.includes(subSym)) {
         try {

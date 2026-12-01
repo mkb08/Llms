@@ -527,7 +527,10 @@ async function startServer() {
     }
     const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
     try {
-      if (req.body?.autoTradeMarkets !== undefined) saveMarketPolicy({ autoTradeMarkets: req.body.autoTradeMarkets });
+      if (req.body?.autoTradeMarkets !== undefined) {
+        saveMarketPolicy({ autoTradeMarkets: req.body.autoTradeMarkets });
+        ctrl.reloadMarketPolicy();
+      }
       const next = ctrl.updateSettings(req.body ?? {});
       res.json(next);
     } catch (err) {
