@@ -1,8 +1,10 @@
 import MarketPolicyControls from './MarketPolicyControls';
 import { OpenPositionTimer } from './OpenPositionTimer';
+import { WindowTogglesBar, extractWindowToggles } from './WindowTogglesBar';
 import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, Pause, Play, RefreshCw, ScrollText, Search, ShieldAlert, ShieldCheck, Sparkles, Square, Trash2 } from 'lucide-react';
 import {
+  DEFAULT_WINDOW_TOGGLES,
   DerivSessionSnapshot,
   LearningStateSummary,
   SystemLogEntry,
@@ -10,6 +12,7 @@ import {
   TickFrame,
   WarRoomMode,
   WarRoomStateSnapshot,
+  WindowToggleConfig,
 } from '../types/syndicate';
 
 interface WarRoomSectionProps {
@@ -19,7 +22,19 @@ interface WarRoomSectionProps {
   liveTicks?: Record<string, TickFrame>;
   wsConnected?: boolean;
   onSnapshotUpdate?: (snapshot: DerivSessionSnapshot) => void;
+  onWarRoomStateUpdate?: (state: WarRoomStateSnapshot) => void;
   onNavigateToDeriv?: () => void;
+}
+
+function summarizeWindows(toggles: WindowToggleConfig): string {
+  const active: string[] = [];
+  if (toggles.allowLast3mWindow) active.push('Last-3m');
+  if (toggles.allowFull5mWindow) active.push('Full-5m');
+  if (toggles.allow15mWindow) active.push('15m');
+  if (toggles.allow30mWindow) active.push('30m');
+  if (toggles.allow1hWindow) active.push('1h');
+  if (toggles.allow4hWindow) active.push('4h+');
+  return active.length > 0 ? active.join(' · ') : 'All Windows OFF';
 }
 
 export function WarRoomSection({
@@ -29,12 +44,18 @@ export function WarRoomSection({
   liveTicks = {},
   wsConnected = false,
   onSnapshotUpdate,
+  onWarRoomStateUpdate,
   onNavigateToDeriv,
 }: WarRoomSectionProps) {
   const [state, setState] = useState<WarRoomStateSnapshot | null>(liveWarRoomState);
   const [learning, setLearning] = useState<LearningStateSummary | null>(null);
   const [symbol, setSymbol] = useState('R_100');
   const [autoSelectMarket, setAutoSelectMarket] = useState(true);
+  const [windowToggles, setWindowToggles] = useState<WindowToggleConfig>(() =>
+    liveWarRoomState?.settings
+      ? extractWindowToggles(liveWarRoomState.settings, Boolean(liveWarRoomState.settings.allowFull5mWindow))
+      : DEFAULT_WINDOW_TOGGLES
+  );
   const [stake, setStake] = useState('10');
   const [maxPositions, setMaxPositions] = useState('1');
   const [tpPct, setTpPct] = useState('14');
@@ -73,6 +94,12 @@ export function WarRoomSection({
       if (!inputsDirtyRef.current) {
         setStake(liveWarRoomState.settings.stake.toFixed(2));
         setMaxPositions(String(liveWarRoomState.settings.maxOpenPositions));
+        setWindowToggles(
+          extractWindowToggles(
+            liveWarRoomState.settings,
+            Boolean(liveWarRoomState.settings.allowFull5mWindow)
+          )
+        );
       }
     }
   }, [liveWarRoomState, logsPaused]);
@@ -110,6 +137,7 @@ export function WarRoomSection({
       if (wRes?.ok) {
         const wData = (await wRes.json()) as WarRoomStateSnapshot;
         setState(wData);
+        onWarRoomStateUpdate?.(wData);
         if (!logsPaused && Array.isArray(wData.systemLogs)) {
           setLogs(wData.systemLogs);
         }
@@ -119,6 +147,9 @@ export function WarRoomSection({
         if (!inputsDirtyRef.current) {
           setStake(wData.settings.stake.toFixed(2));
           setMaxPositions(String(wData.settings.maxOpenPositions));
+          setWindowToggles(
+            extractWindowToggles(wData.settings, Boolean(wData.settings.allowFull5mWindow))
+          );
         }
         if (wData.sessionExpired && sessionId) {
           setErrMsg('Backend session expired or restarted. Reconnect your Deriv account in Deriv Bridge to continue.');
@@ -210,11 +241,16 @@ export function WarRoomSection({
           mode,
           takeProfitRatio: (Number(tpPct) || 14) / 100,
           rescueDistanceRatio: (Number(rescuePct) || 20) / 100,
+          ...windowToggles,
         }),
       });
       const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Failed to update War Room.');
       setState(data);
+      onWarRoomStateUpdate?.(data);
+      setWindowToggles(
+        extractWindowToggles(data.settings, Boolean(data.settings.allowFull5mWindow))
+      );
       inputsDirtyRef.current = false;
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Mode update failed.');
@@ -247,21 +283,61 @@ export function WarRoomSection({
         body: JSON.stringify({
           stake: Number(parsedStake.toFixed(2)),
           maxOpenPositions: parsedMaxPositions,
+          ...windowToggles,
         }),
       });
       const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Failed to save stake & max open positions.');
       setState(data);
+      onWarRoomStateUpdate?.(data);
       inputsDirtyRef.current = false;
       setStake(data.settings.stake.toFixed(2));
       setMaxPositions(String(data.settings.maxOpenPositions));
+      const updatedToggles = extractWindowToggles(
+        data.settings,
+        Boolean(data.settings.allowFull5mWindow)
+      );
+      setWindowToggles(updatedToggles);
       setSavedNotice(
         `Saved: stake ${data.settings.stake.toFixed(2)} ${currency} · max ${data.settings.maxOpenPositions} open position${
           data.settings.maxOpenPositions === 1 ? '' : 's'
-        }`
+        } · Windows: ${summarizeWindows(updatedToggles)}`
       );
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Save failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateWindowToggles = async (patch: Partial<WindowToggleConfig>) => {
+    const prevToggles = windowToggles;
+    const nextToggles = { ...prevToggles, ...patch };
+    setWindowToggles(nextToggles);
+    configSeqRef.current += 1;
+    setBusy(true);
+    setErrMsg(null);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+      const res = await fetch('/api/war-room/config', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(nextToggles),
+      });
+      const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to update Execution Windows.');
+      setState(data);
+      onWarRoomStateUpdate?.(data);
+      const savedToggles = extractWindowToggles(
+        data.settings,
+        Boolean(data.settings.allowFull5mWindow)
+      );
+      setWindowToggles(savedToggles);
+      setSavedNotice(`Active Execution Windows: ${summarizeWindows(savedToggles)}`);
+    } catch (err) {
+      setWindowToggles(prevToggles);
+      setErrMsg(err instanceof Error ? err.message : 'Window toggle update failed.');
     } finally {
       setBusy(false);
     }
@@ -435,7 +511,8 @@ export function WarRoomSection({
                     : 'No Account'}{' '}
                   · Stake {state?.settings.stake.toFixed(2)} {currency} ·{' '}
                   Positions {state?.openPositions ?? openContracts.length}/{state?.settings.maxOpenPositions ?? '—'} ·{' '}
-                  {state?.settings.autoSelectMarket ? `Auto Market (${state.settings.symbol})` : `Symbol ${state?.settings.symbol}`}
+                  {state?.settings.autoSelectMarket ? `Auto Market (${state.settings.symbol})` : `Symbol ${state?.settings.symbol}`} ·{' '}
+                  Windows: {summarizeWindows(windowToggles)}
                 </span>
               ) : (
                 <span className="text-slate-500 dark:text-slate-400">
@@ -523,6 +600,13 @@ export function WarRoomSection({
             </button>
           </div>
         </div>
+
+        {/* Dedicated All-Window & Multi-Horizon Toggles Bar (Last-3m, Full-5m, 15m, 30m, 1h, 4h+) */}
+        <WindowTogglesBar
+          toggles={windowToggles}
+          busy={busy}
+          onChange={handleUpdateWindowToggles}
+        />
 
         {pendingRealConfirm && activeAcc && !activeAcc.isVirtual && (
           <div className="rounded-lg border border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -703,14 +787,37 @@ export function WarRoomSection({
             </div>
           </div>
 
-          <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-2">
-            <div className="text-slate-500 dark:text-slate-400">5-Min Window Gate</div>
+          <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-800 dark:text-slate-200">Active Window Gate</span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold ${
+                  chrono?.executionGateOpen
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {Object.values(windowToggles).filter(Boolean).length}/6 ON
+              </span>
+            </div>
             <div
               className={`font-mono font-semibold tabular-nums ${
                 chrono?.executionGateOpen ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
               }`}
             >
-              {chrono?.executionGateOpen ? 'LAST-3M OPEN' : 'RECON LOCKED'} ({chrono?.elapsedSec ?? 0}s)
+              {chrono?.executionGateOpen
+                ? chrono?.phase === 'MULTI_WINDOW_OPEN'
+                  ? 'MULTI-WINDOW OPEN'
+                  : chrono?.phase?.startsWith('FULL_5M')
+                    ? 'FULL-5M OPEN'
+                    : 'LAST-3M OPEN'
+                : (chrono?.elapsedSec ?? 0) >= 295
+                  ? 'SETTLEMENT LOCK'
+                  : 'RECON LOCKED'}{' '}
+              ({chrono?.elapsedSec ?? 0}s)
+            </div>
+            <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+              {summarizeWindows(windowToggles)}
             </div>
           </div>
         </div>

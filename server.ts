@@ -12,10 +12,13 @@ import {
 } from './server/derivService.ts';
 import { BRAIN_ROUTER, type Last3MinEvaluationInput } from './server/brainRouter.ts';
 import {
+  durationToSeconds,
   evaluateMatrixCell,
   getChronometerState,
   type MatrixCellEvaluation,
+  normalizeWindowToggles,
   RECON_TRACKER,
+  type WindowToggleConfig,
 } from './server/windowMatrix.ts';
 import { DATA_COLLECTOR } from './server/dataCollector.ts';
 import { LEARNING_ENGINE } from './server/selfLearningEngine.ts';
@@ -168,6 +171,36 @@ function resolveRequestAccount(req: ScopedRequest): string {
 const accountScoped = (req: Request, _res: Response, next: NextFunction) => {
   runWithAccount(resolveRequestAccount(req), () => next());
 };
+
+function parseBoolParam(v: unknown): boolean | undefined {
+  if (typeof v === 'boolean') return v;
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  return undefined;
+}
+
+function resolveWindowToggles(
+  base: Partial<WindowToggleConfig>,
+  input?: Record<string, unknown> | null
+): WindowToggleConfig {
+  const nested =
+    input?.windowToggles && typeof input.windowToggles === 'object'
+      ? (input.windowToggles as Record<string, unknown>)
+      : {};
+  const pick = (k: keyof WindowToggleConfig) =>
+    parseBoolParam(input?.[k]) ?? parseBoolParam(nested[k]) ?? base[k];
+  return normalizeWindowToggles(
+    {
+      allowLast3mWindow: pick('allowLast3mWindow'),
+      allowFull5mWindow: pick('allowFull5mWindow'),
+      allow15mWindow: pick('allow15mWindow'),
+      allow30mWindow: pick('allow30mWindow'),
+      allow1hWindow: pick('allow1hWindow'),
+      allow4hWindow: pick('allow4hWindow'),
+    },
+    Boolean(base.allowFull5mWindow)
+  );
+}
 
 /** Restore the account's full memory on every successful sign-in / account switch. */
 async function activateAccountMemory(bridge: ReturnType<typeof SESSION_MANAGER.createSession>) {
@@ -558,8 +591,13 @@ async function startServer() {
         ? (req.body.barriers as unknown[]).map((b) => String(b).trim()).filter(Boolean).slice(0, 8)
         : [];
       const durations = Array.isArray(req.body?.durations)
-        ? (req.body.durations as { duration: number; durationUnit: string }[]).slice(0, 4)
+        ? (req.body.durations as { duration: number; durationUnit: string }[]).slice(0, 6)
         : [{ duration: 2, durationUnit: 'm' }];
+      const pairs = Array.isArray(req.body?.pairs)
+        ? (req.body.pairs as { barrier: string; duration: number; durationUnit: string }[])
+            .filter((p) => p && typeof p.barrier === 'string' && Number(p.duration) > 0)
+            .slice(0, 12)
+        : undefined;
 
       if (!symbol || !/^[A-Za-z0-9_.-]{2,32}$/.test(symbol)) {
         res.status(400).json({ error: 'Invalid Deriv symbol.' });
@@ -569,12 +607,12 @@ async function startServer() {
         res.status(400).json({ error: 'Stake must be between 0.35 and 50000.' });
         return;
       }
-      if (barriers.length === 0) {
+      if (barriers.length === 0 && (!pairs || pairs.length === 0)) {
         res.status(400).json({ error: 'Provide at least one barrier offset.' });
         return;
       }
 
-      const quotes = await bridge.priceProposalMatrix({ symbol, stake, barriers, durations });
+      const quotes = await bridge.priceProposalMatrix({ symbol, stake, barriers, durations, pairs });
       res.json({ quotes });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Proposal matrix failed.' });
@@ -652,14 +690,22 @@ async function startServer() {
 
   app.get('/api/matrix/chronometer', (req: Request, res: Response) => {
     const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim() : 'R_100';
-    const chrono = getChronometerState();
-    const recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
-    res.json({ chrono, recon });
+    const sid = extractBearerSession(req);
+    const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+    const ctrlSnap = WAR_ROOM_MANAGER.getController(sid, bridge).getSnapshot();
+    const windowToggles = resolveWindowToggles(ctrlSnap.settings, req.query as Record<string, unknown>);
+    const chrono = getChronometerState(undefined, windowToggles);
+    const recon = RECON_TRACKER.summarizeWithCarryover(symbol, chrono.windowId, windowToggles.allowFull5mWindow);
+    res.json({ chrono, recon, allowFull5mWindow: windowToggles.allowFull5mWindow, windowToggles });
   });
 
   app.post('/api/matrix/evaluate', (req: Request, res: Response) => {
     try {
       const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : 'R_100';
+      const sid = extractBearerSession(req);
+      const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+      const ctrlSnap = WAR_ROOM_MANAGER.getController(sid, bridge).getSnapshot();
+      const windowToggles = resolveWindowToggles(ctrlSnap.settings, req.body as Record<string, unknown>);
       const quotes = Array.isArray(req.body?.quotes)
         ? (req.body.quotes as {
             barrier: string;
@@ -670,23 +716,28 @@ async function startServer() {
             payout: number;
           }[])
         : [];
-      const chrono = getChronometerState();
-      const recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
+      const chrono = getChronometerState(undefined, windowToggles);
+      const recon = RECON_TRACKER.summarizeWithCarryover(symbol, chrono.windowId, windowToggles.allowFull5mWindow);
 
       const cells: MatrixCellEvaluation[] = quotes
         .filter((q) => q && q.askPrice > 0 && q.payout > 0)
         .map((q) => {
           const direction = String(q.barrier).startsWith('+') ? 'UPPER' : 'LOWER';
-          const bucket = LEARNING_ENGINE.buildBucketKey(symbol, chrono.elapsedSec, direction, recon.volRatio);
+          const durSec = durationToSeconds(Number(q.duration), String(q.durationUnit));
+          const horizonRecon =
+            durSec > 300
+              ? RECON_TRACKER.summarizeForHorizon(symbol, chrono.windowId, durSec, windowToggles.allowFull5mWindow)
+              : recon;
+          const bucket = LEARNING_ENGINE.buildBucketKey(symbol, chrono.elapsedSec, direction, horizonRecon.volRatio, durSec);
           const posterior = LEARNING_ENGINE.getPosterior(bucket);
           const cell = evaluateMatrixCell({
             chrono,
-            recon,
+            recon: horizonRecon,
             symbol,
             barrier: String(q.barrier),
             durationVal: Number(q.duration),
             durationUnit: String(q.durationUnit),
-            spot: Number(q.spot || recon.currentPrice || 100),
+            spot: Number(q.spot || horizonRecon.currentPrice || 100),
             askPrice: Number(q.askPrice),
             payout: Number(q.payout),
             posteriorProb: posterior.mean,
@@ -708,8 +759,8 @@ async function startServer() {
             evPct: cell.expectedValuePerDollar,
             context: {
               elapsedSec: cell.elapsedSec,
-              volRatio: recon.volRatio,
-              hurst: recon.hurstExponent,
+              volRatio: horizonRecon.volRatio,
+              hurst: horizonRecon.hurstExponent,
               fptProb: cell.fptSurvivalProb,
               yieldNorm: cell.yieldPct / 100,
             },
@@ -718,7 +769,7 @@ async function startServer() {
         })
         .sort((a, b) => b.score - a.score);
 
-      res.json({ chrono, recon, cells });
+      res.json({ chrono, recon, cells, windowToggles });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Matrix evaluation error.' });
     }
@@ -766,9 +817,18 @@ async function startServer() {
       const sid = extractBearerSession(req);
       const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
       const snap = bridge?.getSnapshot();
+      const ctrlSnap = WAR_ROOM_MANAGER.getController(sid, bridge).getSnapshot();
+      const windowToggles = resolveWindowToggles(ctrlSnap.settings, req.body as Record<string, unknown>);
 
-      const chrono = getChronometerState();
-      const recon = RECON_TRACKER.summarize(cell.symbol, chrono.windowId);
+      const chrono = getChronometerState(undefined, windowToggles);
+      const durSec =
+        cell.durationSecEquiv || durationToSeconds(Number(cell.durationVal || 2), String(cell.durationUnit || 'm'));
+      const recon = RECON_TRACKER.summarizeForHorizon(
+        cell.symbol,
+        chrono.windowId,
+        durSec,
+        windowToggles.allowFull5mWindow
+      );
       const evaluation = evaluateAll20Agents({
         chrono,
         recon,
@@ -777,9 +837,16 @@ async function startServer() {
         oauthValid: Boolean(snap?.connected && snap?.activeLoginid),
         accountBalance: snap?.activeAccount?.balance ?? 0,
         stake,
+        windowToggles,
       });
 
-      res.json({ chrono, recon, ...evaluation });
+      res.json({
+        chrono,
+        recon,
+        allowFull5mWindow: windowToggles.allowFull5mWindow,
+        windowToggles,
+        ...evaluation,
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : '20-Agent evaluation error.' });
     }

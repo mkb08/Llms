@@ -124,6 +124,24 @@ export interface BrainEvaluationResponse {
   };
 }
 
+export interface WindowToggleConfig {
+  allowLast3mWindow: boolean;
+  allowFull5mWindow: boolean;
+  allow15mWindow: boolean;
+  allow30mWindow: boolean;
+  allow1hWindow: boolean;
+  allow4hWindow: boolean;
+}
+
+export const DEFAULT_WINDOW_TOGGLES: WindowToggleConfig = {
+  allowLast3mWindow: true,
+  allowFull5mWindow: false,
+  allow15mWindow: false,
+  allow30mWindow: false,
+  allow1hWindow: false,
+  allow4hWindow: false,
+};
+
 export interface ChronometerState {
   windowId: number;
   nowTs: number;
@@ -132,6 +150,9 @@ export interface ChronometerState {
   phase: string;
   executionGateOpen: boolean;
   subWindowLabel: string;
+  full5mEnabled?: boolean;
+  windowToggles?: WindowToggleConfig;
+  activeWindowLabels?: string[];
 }
 
 export interface ReconSummary {
@@ -297,10 +318,22 @@ export interface WarRoomStateSnapshot {
     maxTradesPerWindow: number;
     takeProfitRatio: number;
     rescueDistanceRatio: number;
+    allowLast3mWindow?: boolean;
+    allowFull5mWindow?: boolean;
+    allow15mWindow?: boolean;
+    allow30mWindow?: boolean;
+    allow1hWindow?: boolean;
+    allow4hWindow?: boolean;
   };
   strictSettings?: {
     stake: number;
     maxOpenPositions: number;
+    allowLast3mWindow?: boolean;
+    allowFull5mWindow?: boolean;
+    allow15mWindow?: boolean;
+    allow30mWindow?: boolean;
+    allow1hWindow?: boolean;
+    allow4hWindow?: boolean;
     savedAt: number | null;
   };
   chrono: ChronometerState;

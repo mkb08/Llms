@@ -248,7 +248,16 @@ export class LessonStore {
       direction: trade.direction ?? 'UNKNOWN',
       barrierBand: trade.barrier ?? 'UNKNOWN',
       regime: volRatio < 0.85 ? 'COMPRESSED' : volRatio <= 1.25 ? 'NORMAL' : 'EXPANDING',
-      phase: entryElapsed < 180 ? 'EARLY' : entryElapsed < 240 ? 'MID' : 'ULTRA',
+      phase:
+        entryElapsed < 60
+          ? 'OPEN_5M'
+          : entryElapsed < 120
+            ? 'BUILD_5M'
+            : entryElapsed < 180
+              ? 'EARLY'
+              : entryElapsed < 240
+                ? 'MID'
+                : 'ULTRA',
     };
     const action = `${trade.outcome === 'win' ? 'REPEAT' : 'AVOID'} entry ${trade.barrier ?? ''} ${num(trade.duration_sec, 120)}s`;
     const lesson: LessonArtifact = {
@@ -312,7 +321,16 @@ export class LessonStore {
       const volRatio = Number(ctx.volRatio ?? 1);
       const entryElapsed = Number(ctx.entryElapsedSec ?? 180);
       const regime = volRatio < 0.85 ? 'COMPRESSED' : volRatio <= 1.25 ? 'NORMAL' : 'EXPANDING';
-      const phase = entryElapsed < 180 ? 'EARLY' : entryElapsed < 240 ? 'MID' : 'ULTRA';
+      const phase =
+        entryElapsed < 60
+          ? 'OPEN_5M'
+          : entryElapsed < 120
+            ? 'BUILD_5M'
+            : entryElapsed < 180
+              ? 'EARLY'
+              : entryElapsed < 240
+                ? 'MID'
+                : 'ULTRA';
       const direction = String(row.direction ?? 'UNKNOWN');
       const key = `${row.symbol}|${regime}|${phase}|${direction}`;
       const agg = groups.get(key) ?? { symbol: row.symbol, regime, phase, direction, n: 0, wins: 0, beSum: 0, pnl: 0 };

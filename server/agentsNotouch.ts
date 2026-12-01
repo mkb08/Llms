@@ -1,5 +1,12 @@
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
-import type { ChronometerState, MatrixCellEvaluation, ReconSummary } from './windowMatrix.ts';
+import {
+  type ChronometerState,
+  isDurationAllowedByToggles,
+  type MatrixCellEvaluation,
+  normalizeWindowToggles,
+  type ReconSummary,
+  type WindowToggleConfig,
+} from './windowMatrix.ts';
 
 export interface AgentVote {
   agentId: number;
@@ -21,6 +28,8 @@ export function evaluateAll20Agents(params: {
   accountBalance: number;
   stake: number;
   crossAssetShock?: boolean;
+  allowFull5mWindow?: boolean;
+  windowToggles?: Partial<WindowToggleConfig>;
 }): {
   votes: AgentVote[];
   consensusVerdict: 'EXECUTE' | 'HOLD' | 'VETO';
@@ -28,11 +37,30 @@ export function evaluateAll20Agents(params: {
   hardVetoes: number;
   weightedSurvivalProb: number;
 } {
-  const { chrono, recon, cell, wsPingMs, oauthValid, accountBalance, stake, crossAssetShock = false } = params;
+  const {
+    chrono,
+    recon,
+    cell,
+    wsPingMs,
+    oauthValid,
+    accountBalance,
+    stake,
+    crossAssetShock = false,
+    allowFull5mWindow = Boolean(chrono.full5mEnabled),
+    windowToggles,
+  } = params;
   const w = LEARNING_ENGINE.getAgentWeights();
   const lessons = LEARNING_ENGINE.getStateSummary().recentLessons;
 
-  const gateOk = chrono.executionGateOpen && chrono.elapsedSec >= 120;
+  const toggles = normalizeWindowToggles(
+    windowToggles ?? chrono.windowToggles,
+    Boolean(allowFull5mWindow || chrono.full5mEnabled)
+  );
+  const full5mActive = toggles.allowFull5mWindow;
+  const early5mPhase = full5mActive && chrono.elapsedSec < 120;
+  const multiWindowPhase = cell.durationSecEquiv > 300;
+  const durCheck = isDurationAllowedByToggles(cell.durationSecEquiv, chrono, toggles);
+  const gateOk = durCheck.allowed;
   const reconValid = recon.tickCount >= 4 && recon.reconRange >= 0;
   const behindExtreme =
     recon.reconRange === 0 ||
@@ -51,10 +79,17 @@ export function evaluateAll20Agents(params: {
   const thetaFavorable =
     chrono.phase === 'SNIPER_MID_180_240' ||
     chrono.phase === 'SNIPER_ULTRA_240_295' ||
-    cell.durationSecEquiv <= 120;
+    cell.durationSecEquiv <= 120 ||
+    ((full5mActive || multiWindowPhase) && fptEdge >= 0.025 && recon.volRatio <= 1.22);
   const volOk = recon.volRatio <= 1.35;
 
-  const bucket = LEARNING_ENGINE.buildBucketKey(cell.symbol, chrono.elapsedSec, cell.direction, recon.volRatio);
+  const bucket = LEARNING_ENGINE.buildBucketKey(
+    cell.symbol,
+    chrono.elapsedSec,
+    cell.direction,
+    recon.volRatio,
+    cell.durationSecEquiv
+  );
   const post = LEARNING_ENGINE.getPosterior(bucket);
   const vetoesTriggered = LEARNING_ENGINE.evaluateVetoes(chrono.elapsedSec, recon.volRatio);
   const redTeamProb = Math.max(0.05, cell.fptSurvivalProb - (recon.volRatio > 1.1 ? 0.08 : 0.03));
@@ -69,18 +104,24 @@ export function evaluateAll20Agents(params: {
   });
   const infraOk = oauthValid && wsPingMs <= 1500 && accountBalance >= stake;
 
+  const agent8Verdict: AgentVote['verdict'] = sweptShield
+    ? 'APPROVE'
+    : (early5mPhase || multiWindowPhase) && (fptEdge >= 0.02 || driftFavorable)
+      ? 'HOLD'
+      : 'VETO';
+
   const votes: AgentVote[] = [
     {
       agentId: 1,
       name: 'Window Chronometrist & Phase Controller',
-      specialty: '5-Minute Cycle Gatekeeper',
+      specialty: 'Multi-Window & Cycle Gatekeeper',
       verdict: gateOk ? 'APPROVE' : 'VETO',
       survivalProb: gateOk ? cell.fptSurvivalProb : 0.5,
       confidence: 0.98,
       credibilityWeight: w[1] ?? 0.05,
       argument: gateOk
-        ? `Gate OPEN inside ${chrono.phase} (t=${chrono.elapsedSec}s, T=${chrono.remainingSec}s remaining).`
-        : `Gate LOCKED in ${chrono.phase} (t=${chrono.elapsedSec}s). Reconnaissance / settlement buffer enforced.`,
+        ? `Gate OPEN inside ${chrono.phase} [${durCheck.windowTag}] (${durCheck.reason}, t=${chrono.elapsedSec}s).`
+        : `Gate LOCKED for ${cell.durationVal}${cell.durationUnit} in ${chrono.phase}: ${durCheck.reason}.`,
     },
     {
       agentId: 2,
@@ -91,8 +132,8 @@ export function evaluateAll20Agents(params: {
       confidence: 0.86,
       credibilityWeight: w[2] ?? 0.05,
       argument: behindExtreme
-        ? `Barrier sits outside Min 0–2 range [${recon.reconLow.toFixed(2)}, ${recon.reconHigh.toFixed(2)}].`
-        : `Barrier lies inside Min 0–2 trap bounds.`,
+        ? `Barrier sits outside ${multiWindowPhase ? 'horizon' : early5mPhase ? 'carryover/forming' : 'Min 0–2'} range [${recon.reconLow.toFixed(2)}, ${recon.reconHigh.toFixed(2)}].`
+        : `Barrier lies inside ${multiWindowPhase ? 'rolling' : early5mPhase ? 'forming' : 'Min 0–2'} trap bounds.`,
     },
     {
       agentId: 3,
@@ -152,13 +193,15 @@ export function evaluateAll20Agents(params: {
       agentId: 8,
       name: 'Liquidity Magnet & Repulsion Cartographer',
       specialty: 'Unswept Pool Avoidance',
-      verdict: sweptShield ? 'APPROVE' : 'VETO',
-      survivalProb: sweptShield ? cell.blendedSurvivalProb : Math.max(0.4, cell.blendedSurvivalProb - 0.12),
+      verdict: agent8Verdict,
+      survivalProb: sweptShield ? cell.blendedSurvivalProb : Math.max(0.4, cell.blendedSurvivalProb - (early5mPhase ? 0.05 : 0.12)),
       confidence: 0.88,
       credibilityWeight: w[8] ?? 0.05,
       argument: sweptShield
         ? 'Barrier anchored behind repulsion shield.'
-        : 'VETO: Barrier risks sitting inside an unswept Min 0–2 liquidity pool.',
+        : agent8Verdict === 'HOLD'
+          ? 'HOLD: Full-5m early entry inside forming trap bounds (supported by FPT/drift edge).'
+          : 'VETO: Barrier risks sitting inside an unswept liquidity pool.',
     },
     {
       agentId: 9,
@@ -168,7 +211,7 @@ export function evaluateAll20Agents(params: {
       survivalProb: cell.fptSurvivalProb,
       confidence: 0.87,
       credibilityWeight: w[9] ?? 0.05,
-      argument: `Theta curve checked at t=${chrono.elapsedSec}s for ${cell.durationVal}${cell.durationUnit}.`,
+      argument: `Theta curve checked at t=${chrono.elapsedSec}s for ${cell.durationVal}${cell.durationUnit}${full5mActive ? ' [Full-5m]' : ''}.`,
     },
     {
       agentId: 10,
@@ -217,12 +260,12 @@ export function evaluateAll20Agents(params: {
     {
       agentId: 14,
       name: 'Real-Time Empirical Sandbox Back-Verifier',
-      specialty: 'Historical Last-3m Replay',
+      specialty: full5mActive ? 'Historical 5m Matrix Replay' : 'Historical Last-3m Replay',
       verdict: cell.posteriorSurvivalProb >= cell.breakEvenWinProb ? 'APPROVE' : 'HOLD',
       survivalProb: cell.posteriorSurvivalProb,
       confidence: 0.85,
       credibilityWeight: w[14] ?? 0.05,
-      argument: `Empirical Last-3m replay survival = ${(cell.posteriorSurvivalProb * 100).toFixed(2)}%.`,
+      argument: `Empirical ${full5mActive ? '5-min window' : 'Last-3m'} replay survival = ${(cell.posteriorSurvivalProb * 100).toFixed(2)}%.`,
     },
     {
       agentId: 15,

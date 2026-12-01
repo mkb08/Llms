@@ -3,18 +3,28 @@ import { Activity, Cpu, Play, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide
 import {
   AgentVote,
   ChronometerState,
+  DEFAULT_WINDOW_TOGGLES,
   LearningStateSummary,
   MatrixCellEvaluation,
   ReconSummary,
+  WindowToggleConfig,
 } from '../types/syndicate';
+import { WindowTogglesBar, extractWindowToggles } from './WindowTogglesBar';
 
 interface SyndicateMatrixSectionProps {
   sessionId: string | null;
+  windowToggles?: WindowToggleConfig;
+  onUpdateWindowToggles?: (patch: Partial<WindowToggleConfig>) => Promise<void> | void;
 }
 
-export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProps) {
+export function SyndicateMatrixSection({
+  sessionId,
+  windowToggles = DEFAULT_WINDOW_TOGGLES,
+  onUpdateWindowToggles,
+}: SyndicateMatrixSectionProps) {
   const [symbol, setSymbol] = useState('R_100');
   const [stake, setStake] = useState('10');
+  const [toggleBusy, setToggleBusy] = useState(false);
   const [chrono, setChrono] = useState<ChronometerState | null>(null);
   const [recon, setRecon] = useState<ReconSummary | null>(null);
   const [cells, setCells] = useState<MatrixCellEvaluation[]>([]);
@@ -35,8 +45,10 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
 
   const refreshChronoAndLearning = async () => {
     try {
+      const headers: Record<string, string> = {};
+      if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
       const results = await Promise.allSettled([
-        fetch(`/api/matrix/chronometer?symbol=${encodeURIComponent(symbol)}`),
+        fetch(`/api/matrix/chronometer?symbol=${encodeURIComponent(symbol)}`, { headers }),
         fetch('/api/learning/state'),
       ]);
       const cRes = results[0]?.status === 'fulfilled' ? results[0].value : null;
@@ -54,6 +66,8 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
     }
   };
 
+  const toggleSig = JSON.stringify(windowToggles);
+
   useEffect(() => {
     void refreshChronoAndLearning();
     const timer = setInterval(() => {
@@ -62,7 +76,7 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
       }
     }, 3000);
     return () => clearInterval(timer);
-  }, [symbol]);
+  }, [symbol, sessionId, toggleSig]);
 
   const handleSubscribeTicks = async () => {
     if (!sessionId) {
@@ -105,7 +119,38 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
         payout: number;
       }[] = [];
 
+      const activeToggles = extractWindowToggles(
+        chrono?.windowToggles ?? windowToggles,
+        Boolean(chrono?.full5mEnabled ?? windowToggles.allowFull5mWindow)
+      );
+
       if (sessionId) {
+        const spotAnchor = spot > 0 ? spot : 1500;
+        const pctPair = (pct: number) => [
+          `+${(spotAnchor * pct).toFixed(2)}`,
+          `-${(spotAnchor * pct).toFixed(2)}`,
+        ];
+        const pairs: { barrier: string; duration: number; durationUnit: string }[] = [];
+        if (activeToggles.allowLast3mWindow || activeToggles.allowFull5mWindow) {
+          for (const b of pctPair(0.0018)) pairs.push({ barrier: b, duration: 2, durationUnit: 'm' });
+          for (const b of pctPair(0.0024)) pairs.push({ barrier: b, duration: 3, durationUnit: 'm' });
+        }
+        if (activeToggles.allowFull5mWindow) {
+          for (const b of pctPair(0.0031)) pairs.push({ barrier: b, duration: 5, durationUnit: 'm' });
+        }
+        if (activeToggles.allow15mWindow) {
+          for (const b of pctPair(0.0052)) pairs.push({ barrier: b, duration: 15, durationUnit: 'm' });
+        }
+        if (activeToggles.allow30mWindow) {
+          for (const b of pctPair(0.0074)) pairs.push({ barrier: b, duration: 30, durationUnit: 'm' });
+        }
+        if (activeToggles.allow1hWindow) {
+          for (const b of pctPair(0.0105)) pairs.push({ barrier: b, duration: 60, durationUnit: 'm' });
+        }
+        if (activeToggles.allow4hWindow) {
+          for (const b of pctPair(0.021)) pairs.push({ barrier: b, duration: 240, durationUnit: 'm' });
+        }
+
         const pRes = await fetch('/api/deriv/proposals', {
           method: 'POST',
           headers: {
@@ -115,11 +160,7 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
           body: JSON.stringify({
             symbol,
             stake: stakeNum,
-            barriers: ['+2.2', '-2.2', '+3.0', '-3.0', '+3.8', '-3.8'],
-            durations: [
-              { duration: 2, durationUnit: 'm' },
-              { duration: 3, durationUnit: 'm' },
-            ],
+            pairs: pairs.slice(0, 12),
           }),
         });
         if (pRes.ok) {
@@ -138,22 +179,56 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
         }
       }
 
-      // If no live Deriv session yet, evaluate a calibrated structural preview grid against current recon state
+      // If no live Deriv session yet, evaluate a calibrated structural preview grid against enabled windows
       if (quotesPayload.length === 0) {
-        quotesPayload = [
-          { barrier: '+2.2', duration: 2, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.24 },
-          { barrier: '-2.2', duration: 2, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.23 },
-          { barrier: '+3.0', duration: 2, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.15 },
-          { barrier: '-3.0', duration: 2, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.15 },
-          { barrier: '+3.8', duration: 3, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.19 },
-          { barrier: '-3.8', duration: 3, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.18 },
-        ];
+        if (activeToggles.allowLast3mWindow || activeToggles.allowFull5mWindow) {
+          quotesPayload.push(
+            { barrier: '+2.2', duration: 2, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.24 },
+            { barrier: '-2.2', duration: 2, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.23 },
+            { barrier: '+3.0', duration: 2, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.15 },
+            { barrier: '-3.0', duration: 2, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.15 },
+            { barrier: '+3.8', duration: 3, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.19 },
+            { barrier: '-3.8', duration: 3, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.18 }
+          );
+        }
+        if (activeToggles.allowFull5mWindow) {
+          quotesPayload.push(
+            { barrier: '+4.5', duration: 5, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.27 },
+            { barrier: '-4.5', duration: 5, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.26 }
+          );
+        }
+        if (activeToggles.allow15mWindow) {
+          quotesPayload.push(
+            { barrier: '+7.8', duration: 15, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.26 },
+            { barrier: '-7.8', duration: 15, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.25 }
+          );
+        }
+        if (activeToggles.allow30mWindow) {
+          quotesPayload.push(
+            { barrier: '+11.0', duration: 30, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.24 },
+            { barrier: '-11.0', duration: 30, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.23 }
+          );
+        }
+        if (activeToggles.allow1hWindow) {
+          quotesPayload.push(
+            { barrier: '+15.6', duration: 60, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.22 },
+            { barrier: '-15.6', duration: 60, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.21 }
+          );
+        }
+        if (activeToggles.allow4hWindow) {
+          quotesPayload.push(
+            { barrier: '+31.0', duration: 240, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.20 },
+            { barrier: '-31.0', duration: 240, durationUnit: 'm', spot, askPrice: stakeNum, payout: stakeNum * 1.19 }
+          );
+        }
       }
 
+      const evalHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (sessionId) evalHeaders.Authorization = `Bearer ${sessionId}`;
       const res = await fetch('/api/matrix/evaluate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbol, quotes: quotesPayload }),
+        headers: evalHeaders,
+        body: JSON.stringify({ symbol, quotes: quotesPayload, windowToggles: activeToggles }),
       });
       const data = (await res.json()) as {
         chrono: ChronometerState;
@@ -184,10 +259,14 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+      const activeToggles = extractWindowToggles(
+        chrono?.windowToggles ?? windowToggles,
+        Boolean(chrono?.full5mEnabled ?? windowToggles.allowFull5mWindow)
+      );
       const res = await fetch('/api/agents/evaluate', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ cell: targetCell, stake: Number(stake) || 10 }),
+        body: JSON.stringify({ cell: targetCell, stake: Number(stake) || 10, windowToggles: activeToggles }),
       });
       const data = (await res.json()) as {
         votes: AgentVote[];
@@ -241,7 +320,13 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
               Phases 2 & 3 Live Engine · Config Matrix Tensor · SQLite Counterfactual Replay · 20 Agents
             </p>
             <h2 className="text-xl font-semibold text-slate-900 dark:text-slate-50">
-              Last-3-Minutes Matrix & 20-Agent Evaluation Bench
+              {windowToggles.allowFull5mWindow ||
+              windowToggles.allow15mWindow ||
+              windowToggles.allow30mWindow ||
+              windowToggles.allow1hWindow ||
+              windowToggles.allow4hWindow
+                ? 'Multi-Window & All-Horizon Matrix & 20-Agent Bench'
+                : 'Last-3-Minutes Matrix & 20-Agent Evaluation Bench'}
             </h2>
           </div>
 
@@ -280,6 +365,25 @@ export function SyndicateMatrixSection({ sessionId }: SyndicateMatrixSectionProp
             </button>
           </div>
         </div>
+
+        {onUpdateWindowToggles && (
+          <WindowTogglesBar
+            compact
+            toggles={windowToggles}
+            busy={toggleBusy || busyMatrix}
+            onChange={async (patch) => {
+              setToggleBusy(true);
+              try {
+                await onUpdateWindowToggles(patch);
+                void refreshChronoAndLearning();
+              } catch (err) {
+                setStatusMsg(err instanceof Error ? err.message : 'Failed to update windows.');
+              } finally {
+                setToggleBusy(false);
+              }
+            }}
+          />
+        )}
 
         {statusMsg && (
           <div className="border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 rounded-lg px-4 py-2.5 text-xs text-slate-700 dark:text-slate-200">

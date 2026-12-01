@@ -2,7 +2,14 @@ import { canLearnMarket, getMarketPolicy } from './marketPolicy.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
 import { PAPER_BROKER, PAYOUT_MODEL, type ShadowContract } from './shadowBroker.ts';
-import { firstPassageSurvivalProb, RECON_TRACKER, getChronometerState } from './windowMatrix.ts';
+import {
+  anyWindowEnabled,
+  firstPassageSurvivalProb,
+  getChronometerState,
+  normalizeWindowToggles,
+  RECON_TRACKER,
+  type WindowToggleConfig,
+} from './windowMatrix.ts';
 import { STRICT_SETTINGS_KEY } from './positionLimits.ts';
 import { TRADE_LEDGER, type TradeRow } from './tradeLedger.ts';
 import { PATTERN_LAB } from './patternLab.ts';
@@ -74,12 +81,12 @@ const ENTRY_BUCKETS_DEEP = [
   0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240, 250,
   260, 270, 280, 290,
 ];
-const ENTRY_BUCKETS_LIGHT = [120, 150, 180, 210, 240, 270];
+const ENTRY_BUCKETS_LIGHT = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270];
 const BARRIER_PCTS_DEEP = [0.0005, 0.0008, 0.0012, 0.0015, 0.0022, 0.003, 0.004, 0.006, 0.009];
 const BARRIER_PCTS_FALLBACK = [0.012, 0.018, 0.025];
 const BARRIER_PCTS_LIGHT = [0.0015, 0.0025, 0.004];
-const DURATIONS_DEEP = [30, 60, 90, 120, 180, 240];
-const DURATIONS_LIGHT = [120, 240];
+const DURATIONS_DEEP = [30, 60, 90, 120, 180, 240, 300];
+const DURATIONS_LIGHT = [120, 180, 240, 300];
 const CF_WEIGHT = 0.35;
 const PT_WEIGHT = 1.0;
 const MAX_SHADOW_OPEN = 96;
@@ -94,6 +101,8 @@ export interface ActiveShadowTarget {
   maxOpenPositions: number;
   selectedMarkets: string[];
   running: boolean;
+  allowFull5mWindow?: boolean;
+  windowToggles?: WindowToggleConfig;
 }
 
 export interface RunShadowCycleOptions {
@@ -102,6 +111,8 @@ export interface RunShadowCycleOptions {
   stake?: number;
   maxOpenPositions?: number;
   selectedMarkets?: string[];
+  allowFull5mWindow?: boolean;
+  windowToggles?: Partial<WindowToggleConfig>;
 }
 
 export function armKeyOf(cfg: ArmConfig): string {
@@ -507,10 +518,41 @@ export class MatrixLab {
 
     let targets: ActiveShadowTarget[] = [];
     if (options.force) {
-      const settings = DATA_COLLECTOR.loadSystemSetting<{ stake?: unknown; maxOpenPositions?: unknown; savedAt?: unknown }>(
-        STRICT_SETTINGS_KEY
-      );
+      const settings = DATA_COLLECTOR.loadSystemSetting<{
+        stake?: unknown;
+        maxOpenPositions?: unknown;
+        allowLast3mWindow?: unknown;
+        allowFull5mWindow?: unknown;
+        allow15mWindow?: unknown;
+        allow30mWindow?: unknown;
+        allow1hWindow?: unknown;
+        allow4hWindow?: unknown;
+        savedAt?: unknown;
+      }>(STRICT_SETTINGS_KEY);
       const savedStake = Math.max(0.35, Number(options.stake ?? settings?.stake ?? 10));
+      const toggles = normalizeWindowToggles(
+        {
+          allowLast3mWindow:
+            typeof options.windowToggles?.allowLast3mWindow === 'boolean'
+              ? options.windowToggles.allowLast3mWindow
+              : typeof settings?.allowLast3mWindow === 'boolean'
+                ? settings.allowLast3mWindow
+                : true,
+          allowFull5mWindow:
+            options.allowFull5mWindow ??
+            options.windowToggles?.allowFull5mWindow ??
+            (typeof settings?.allowFull5mWindow === 'boolean' ? settings.allowFull5mWindow : false),
+          allow15mWindow:
+            options.windowToggles?.allow15mWindow ?? Boolean(settings?.allow15mWindow),
+          allow30mWindow:
+            options.windowToggles?.allow30mWindow ?? Boolean(settings?.allow30mWindow),
+          allow1hWindow:
+            options.windowToggles?.allow1hWindow ?? Boolean(settings?.allow1hWindow),
+          allow4hWindow:
+            options.windowToggles?.allow4hWindow ?? Boolean(settings?.allow4hWindow),
+        },
+        Boolean(options.allowFull5mWindow ?? settings?.allowFull5mWindow)
+      );
       targets = [
         {
           account: options.account ?? writeAccount(),
@@ -521,6 +563,8 @@ export class MatrixLab {
             new Set((options.selectedMarkets ?? getMarketPolicy().autoTradeMarkets).map((s) => s.trim()).filter(Boolean))
           ),
           running: true,
+          allowFull5mWindow: toggles.allowFull5mWindow,
+          windowToggles: toggles,
         },
       ];
     } else if (this.activeTargetsProvider) {
@@ -549,7 +593,9 @@ export class MatrixLab {
     }
     this.lastAccountCycleAt.set(account, nowMs);
 
-    const chrono = getChronometerState();
+    const toggles = normalizeWindowToggles(target.windowToggles, Boolean(target.allowFull5mWindow));
+    if (!anyWindowEnabled(toggles)) return 0;
+    const chrono = getChronometerState(undefined, toggles);
     const selectedMarkets = Array.from(
       new Set(target.selectedMarkets.map((s) => s.trim()).filter(Boolean))
     );
@@ -575,7 +621,28 @@ export class MatrixLab {
     if (openForAccount >= maxShadowOpen) return 0;
 
     const alignedWindowDur = Math.max(30, Math.min(300, Math.round(Math.max(30, chrono.remainingSec) / 10) * 10));
-    const durations = Array.from(new Set([...DURATIONS_DEEP, alignedWindowDur]));
+    const durSet = new Set<number>();
+    if (toggles.allowLast3mWindow || toggles.allowFull5mWindow) {
+      for (const d of DURATIONS_DEEP) durSet.add(d);
+      durSet.add(alignedWindowDur);
+    }
+    if (toggles.allow15mWindow) {
+      durSet.add(600);
+      durSet.add(900);
+    }
+    if (toggles.allow30mWindow) {
+      durSet.add(1200);
+      durSet.add(1800);
+    }
+    if (toggles.allow1hWindow) {
+      durSet.add(2700);
+      durSet.add(3600);
+    }
+    if (toggles.allow4hWindow) {
+      durSet.add(7200);
+      durSet.add(14400);
+    }
+    const durations = Array.from(durSet);
     let opened = 0;
 
     const symOffset = (this.symbolCursor.get(account) ?? 0) % selectedMarkets.length;
@@ -588,7 +655,7 @@ export class MatrixLab {
     for (const symbol of orderedMarkets) {
       if (openForAccount >= maxShadowOpen) break;
 
-      let recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
+      let recon = RECON_TRACKER.summarizeWithCarryover(symbol, chrono.windowId, toggles.allowFull5mWindow);
       let spot = recon.currentPrice;
       let sigma = Math.max(recon.last3mSigmaPerSqrtS, recon.reconSigmaPerSqrtS * 0.75, 0);
 
@@ -646,9 +713,11 @@ export class MatrixLab {
 
       const candidates: MatrixShadowCandidate[] = [];
       const evaluateBarriers = (pcts: number[]) => {
-        for (const barrierPct of pcts) {
-          const distance = spot * barrierPct;
+        for (const baseBarrierPct of pcts) {
           for (const durationSec of durations) {
+            const horizonScale = durationSec > 300 ? Math.sqrt(durationSec / 150) : 1;
+            const barrierPct = Number((baseBarrierPct * horizonScale).toFixed(5));
+            const distance = spot * barrierPct;
             const yieldPct = PAYOUT_MODEL.predictYield({
               distance,
               sigmaPerSqrtSec: sigma,
@@ -676,7 +745,13 @@ export class MatrixLab {
 
               const driftAway = direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec;
               const fptProb = firstPassageSurvivalProb(distance, driftAway, sigma, durationSec);
-              const bucket = LEARNING_ENGINE.buildBucketKey(symbol, chrono.elapsedSec, direction, recon.volRatio);
+              const bucket = LEARNING_ENGINE.buildBucketKey(
+                symbol,
+                chrono.elapsedSec,
+                direction,
+                recon.volRatio,
+                durationSec
+              );
               const posteriorProb = LEARNING_ENGINE.getPosterior(bucket).mean;
               const stats = existingStatsByKey.get(key);
               const ptTrials = stats?.ptTrials ?? 0;

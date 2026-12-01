@@ -35,6 +35,8 @@ function volBucket(volRatio: number): string {
 }
 
 function phaseBucket(elapsed: number): string {
+  if (elapsed < 60) return 'OPEN_5M';
+  if (elapsed < 120) return 'BUILD_5M';
   if (elapsed < 180) return 'EARLY';
   if (elapsed < 240) return 'MID';
   return 'ULTRA';
@@ -180,7 +182,7 @@ export class RlPolicy {
     const sigma = Math.max(0.01, Number(summary?.last3m_sigma ?? 0) || 0.05);
 
     let updates = 0;
-    for (let entry = 120; entry <= 270; entry += 30) {
+    for (let entry = 0; entry <= 270; entry += 30) {
       const spot = bySecond[entry];
       if (!Number.isFinite(spot) || spot <= 0) continue;
       const stateKey = rlStateKey(volRatio, entry, hurst);

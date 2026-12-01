@@ -5,7 +5,11 @@ import {
   DerivSessionSnapshot,
   TickFrame,
   WarRoomStateSnapshot,
-  WorkspaceTab, AccountMemorySummary } from './types/syndicate';
+  WindowToggleConfig,
+  WorkspaceTab,
+  AccountMemorySummary,
+} from './types/syndicate';
+import { extractWindowToggles } from './components/WindowTogglesBar';
 
 const WarRoomSection = lazy(() =>
   import('./components/WarRoomSection').then((m) => ({ default: m.WarRoomSection }))
@@ -148,6 +152,16 @@ export default function App() {
 
   useEffect(() => {
     void refreshMemory(sessionId);
+    const controller = new AbortController();
+    const headers: Record<string, string> = {};
+    if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+    fetch('/api/war-room/state', { headers, signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: WarRoomStateSnapshot | null) => {
+        if (data && data.settings) setLiveWarRoomState(data);
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
   }, [sessionId, refreshMemory]);
 
   useEffect(() => {
@@ -323,6 +337,29 @@ export default function App() {
     };
   }, [sessionId]);
 
+  const activeWindowToggles = extractWindowToggles(
+    liveWarRoomState?.settings,
+    Boolean(liveWarRoomState?.settings?.allowFull5mWindow)
+  );
+
+  const handleUpdateWindowToggles = useCallback(
+    async (patch: Partial<WindowToggleConfig>) => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+      const res = await fetch('/api/war-room/config', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to update execution window toggles.');
+      }
+      setLiveWarRoomState(data);
+    },
+    [sessionId]
+  );
+
   const primaryCtaLabel = snapshot?.activeAccount
     ? `${snapshot.activeAccount.loginid} · ${snapshot.activeAccount.balance.toFixed(2)} ${snapshot.activeAccount.currency}`
     : 'Connect Deriv';
@@ -437,7 +474,12 @@ export default function App() {
           }
         >
           {activeTab === 'overview' && (
-            <OverviewSection snapshot={snapshot} onNavigate={setActiveTab} />
+            <OverviewSection
+              snapshot={snapshot}
+              windowToggles={activeWindowToggles}
+              onUpdateWindowToggles={handleUpdateWindowToggles}
+              onNavigate={setActiveTab}
+            />
           )}
 
           {(activeTab === 'warroom' || activeTab === 'matrix') && (
@@ -474,7 +516,11 @@ export default function App() {
               </div>
 
               {warRoomSubTab === 'matrix' || activeTab === 'matrix' ? (
-                <SyndicateMatrixSection sessionId={sessionId} />
+                <SyndicateMatrixSection
+                  sessionId={sessionId}
+                  windowToggles={activeWindowToggles}
+                  onUpdateWindowToggles={handleUpdateWindowToggles}
+                />
               ) : (
                 <WarRoomSection
                   sessionId={sessionId}
@@ -483,6 +529,7 @@ export default function App() {
                   liveTicks={liveTicks}
                   wsConnected={wsConnected}
                   onSnapshotUpdate={setSnapshot}
+                  onWarRoomStateUpdate={setLiveWarRoomState}
                   onNavigateToDeriv={() => setActiveTab('deriv')}
                 />
               )}

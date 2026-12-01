@@ -119,10 +119,35 @@ export class SelfLearningEngine {
     return [...own, ...inherited].slice(0, 20);
   }
 
-  public buildBucketKey(symbol: string, elapsedSec: number, direction: string, volRatio: number): string {
-    const subWin = elapsedSec < 180 ? 'EARLY' : elapsedSec < 240 ? 'MID' : 'ULTRA';
+  public buildBucketKey(
+    symbol: string,
+    elapsedSec: number,
+    direction: string,
+    volRatio: number,
+    durationSec = 120
+  ): string {
+    const subWin =
+      elapsedSec < 60
+        ? 'OPEN_5M'
+        : elapsedSec < 120
+          ? 'BUILD_5M'
+          : elapsedSec < 180
+            ? 'EARLY'
+            : elapsedSec < 240
+              ? 'MID'
+              : 'ULTRA';
     const regime = volRatio < 0.85 ? 'COMPRESSED' : volRatio <= 1.25 ? 'NORMAL' : 'EXPANDING';
-    return `${symbol}:${subWin}:${direction}:${regime}`;
+    const horizonSuffix =
+      durationSec <= 300
+        ? ''
+        : durationSec <= 900
+          ? ':W15M'
+          : durationSec <= 1800
+            ? ':W30M'
+            : durationSec <= 3600
+              ? ':W1H'
+              : ':W4H';
+    return `${symbol}:${subWin}:${direction}:${regime}${horizonSuffix}`;
   }
 
   /** Own posterior first, then the inherited system posterior, then the analytic prior. */
@@ -163,7 +188,7 @@ export class SelfLearningEngine {
   private featurize(ctx: Record<string, number>): number[] {
     return [
       1.0,
-      Math.max(0, Math.min(1, ((ctx.elapsedSec ?? 180) - 120) / 180)),
+      Math.max(0, Math.min(1, (ctx.elapsedSec ?? 180) / 300)),
       Math.max(0, Math.min(3, ctx.volRatio ?? 1.0)),
       Math.max(0, Math.min(1, ctx.hurst ?? 0.5)),
       Math.max(-2, Math.min(2, ctx.velocityNorm ?? 0.0)),

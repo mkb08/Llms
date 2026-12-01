@@ -2,12 +2,15 @@ import { canAutoTradeMarket, canLearnMarket, getMarketPolicy, getMarketRankings,
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_WINDOW_TOGGLES,
   firstPassageSurvivalProb,
   getChronometerState,
+  isDurationAllowedByToggles,
   RECON_TRACKER,
   ReconTracker,
   type MatrixCellEvaluation,
 } from '../server/windowMatrix.ts';
+import { evaluateAll20Agents } from '../server/agentsNotouch.ts';
 import {
   DerivSessionBridge,
   isValidDerivAppId,
@@ -793,6 +796,301 @@ describe('zero-execution fixes & War Room systemLogs telemetry', () => {
     }
   });
 });
+
+describe('full 5m window toggle & multi-horizon integration', () => {
+  it('opens Min 0-2 execution gates only when allowFull5mWindow is true while preserving settlement lock', () => {
+    const base = 3000;
+    const lockedOpen = getChronometerState(base + 30);
+    assert.equal(lockedOpen.phase, 'RECON_MIN_0_2');
+    assert.equal(lockedOpen.executionGateOpen, false);
+    assert.equal(lockedOpen.full5mEnabled, false);
+
+    const open0_60 = getChronometerState(base + 30, { allowFull5mWindow: true });
+    assert.equal(open0_60.phase, 'FULL_5M_OPEN_0_60');
+    assert.equal(open0_60.executionGateOpen, true);
+    assert.equal(open0_60.full5mEnabled, true);
+
+    const open60_120 = getChronometerState(base + 90, { allowFull5mWindow: true });
+    assert.equal(open60_120.phase, 'FULL_5M_BUILD_60_120');
+    assert.equal(open60_120.executionGateOpen, true);
+    assert.equal(open60_120.full5mEnabled, true);
+
+    const settleLock = getChronometerState(base + 297, { allowFull5mWindow: true });
+    assert.equal(settleLock.phase, 'SETTLEMENT_LOCK_295_300');
+    assert.equal(settleLock.executionGateOpen, false);
+  });
+
+  it('ReconTracker.summarizeWithCarryover stabilizes baseline during early 5m ticks only when enabled', () => {
+    const tracker = new ReconTracker();
+    const prevWindow = 6000;
+    const currWindow = 6300;
+    for (let i = 0; i < 8; i++) {
+      tracker.ingestTick('CARRY_SYM', 100 + (i % 2 === 0 ? 0.15 : -0.15), prevWindow + 10 + i * 5);
+    }
+    tracker.ingestTick('CARRY_SYM', 100.05, currWindow + 4);
+    tracker.ingestTick('CARRY_SYM', 100.07, currWindow + 8);
+
+    const withoutCarry = tracker.summarizeWithCarryover('CARRY_SYM', currWindow, false);
+    assert.equal(withoutCarry.tickCount, 2);
+
+    const withCarry = tracker.summarizeWithCarryover('CARRY_SYM', currWindow, true);
+    assert.ok(withCarry.tickCount >= 6);
+    assert.ok(withCarry.reconSigmaPerSqrtS > 0);
+  });
+
+  it('evaluateAll20Agents respects allowFull5mWindow for early 0-120s and 5m duration setups', () => {
+    const tracker = new ReconTracker();
+    const winStart = 9000;
+    for (let i = 0; i < 12; i++) {
+      tracker.ingestTick('R_100', 100 + Math.sin(i * 0.4) * 0.03, winStart + i * 3);
+    }
+    const recon = tracker.summarizeWithCarryover('R_100', winStart, true);
+    const chronoOff = getChronometerState(winStart + 45, { allowFull5mWindow: false });
+    const chronoOn = getChronometerState(winStart + 45, { allowFull5mWindow: true });
+    const cell: MatrixCellEvaluation = {
+      windowId: winStart,
+      elapsedSec: 45,
+      phase: chronoOn.phase,
+      symbol: 'R_100',
+      durationVal: 5,
+      durationUnit: 'm',
+      durationSecEquiv: 300,
+      barrier: '+2.50',
+      direction: 'UPPER',
+      barrierDistance: 2.5,
+      spot: recon.currentPrice,
+      askPrice: 10,
+      payout: 12.8,
+      yieldPct: 28,
+      breakEvenWinProb: 10 / 12.8,
+      fptSurvivalProb: 0.89,
+      posteriorSurvivalProb: 0.87,
+      blendedSurvivalProb: 0.88,
+      expectedValuePerDollar: 0.126,
+      kellyFraction: 0.04,
+      archetypeTag: 'FULL_5M_EARLY_ENTRY',
+      score: 14,
+    };
+
+    const disabledRes = evaluateAll20Agents({
+      chrono: chronoOff,
+      recon,
+      cell: { ...cell, phase: chronoOff.phase },
+      wsPingMs: 25,
+      oauthValid: true,
+      accountBalance: 1000,
+      stake: 10,
+      allowFull5mWindow: false,
+    });
+    assert.equal(disabledRes.hardVetoes >= 1, true);
+    assert.equal(disabledRes.consensusVerdict, 'VETO');
+
+    const enabledRes = evaluateAll20Agents({
+      chrono: chronoOn,
+      recon,
+      cell,
+      wsPingMs: 25,
+      oauthValid: true,
+      accountBalance: 1000,
+      stake: 10,
+      allowFull5mWindow: true,
+    });
+    assert.equal(enabledRes.hardVetoes, 0, `Unexpected hard veto: ${enabledRes.votes.filter((v) => v.verdict === 'VETO').map((v) => v.argument).join('; ')}`);
+    assert.ok(enabledRes.approvals >= 13, `Expected >= 13 approvals, got ${enabledRes.approvals}`);
+    assert.equal(enabledRes.consensusVerdict, 'EXECUTE');
+  });
+
+  it('persists allowFull5mWindow in WarRoomController settings and propagates to shadow target', async () => {
+    const ctrl = WAR_ROOM_MANAGER.getController(null, undefined);
+    try {
+      ctrl.updateSettings({ mode: 'SHADOW', allowFull5mWindow: true, stake: 2.5, maxOpenPositions: 1 });
+      const snap = ctrl.getSnapshot();
+      assert.equal(snap.settings.allowFull5mWindow, true);
+      assert.equal(snap.chrono.full5mEnabled, true);
+
+      const shadowTargets = WAR_ROOM_MANAGER.getActiveShadowTargets();
+      assert.equal(shadowTargets.length, 1);
+      assert.equal(shadowTargets[0].allowFull5mWindow, true);
+
+      ctrl.reloadStrictSettings();
+      assert.equal(ctrl.getSnapshot().settings.allowFull5mWindow, true);
+
+      ctrl.updateSettings({ allowFull5mWindow: false });
+      assert.equal(ctrl.getSnapshot().settings.allowFull5mWindow, false);
+      assert.equal(ctrl.getSnapshot().chrono.full5mEnabled, false);
+      assert.equal(WAR_ROOM_MANAGER.getActiveShadowTargets()[0].allowFull5mWindow, false);
+    } finally {
+      ctrl.updateSettings({ mode: 'STANDBY', allowFull5mWindow: false });
+      await WAR_ROOM_MANAGER.shutdownPublicFeed();
+    }
+  });
+});
+
+describe('all-window toggles (Last-3m, Full-5m, 15m, 30m, 1h, 4h+) & RateLimit protection', () => {
+  it('routes execution gates and durations across all 6 independent window toggles', () => {
+    const base = 3000;
+    // Default keeps Last-3m ON and all extended OFF
+    assert.equal(DEFAULT_WINDOW_TOGGLES.allowLast3mWindow, true);
+    assert.equal(DEFAULT_WINDOW_TOGGLES.allow15mWindow, false);
+
+    // Extended window ON while Last-3m OFF stays open even during Min 0-2 and 295-300s settlement buffer
+    const extOnlyChrono = getChronometerState(base + 297, {
+      allowLast3mWindow: false,
+      allowFull5mWindow: false,
+      allow15mWindow: true,
+    });
+    assert.equal(extOnlyChrono.phase, 'MULTI_WINDOW_OPEN');
+    assert.equal(extOnlyChrono.executionGateOpen, true);
+
+    // Turning ALL windows OFF closes gate across entire cycle
+    const allOffChrono = getChronometerState(base + 150, {
+      allowLast3mWindow: false,
+      allowFull5mWindow: false,
+      allow15mWindow: false,
+      allow30mWindow: false,
+      allow1hWindow: false,
+      allow4hWindow: false,
+    });
+    assert.equal(allOffChrono.executionGateOpen, false);
+
+    // Check isDurationAllowedByToggles for every horizon bucket
+    const togglesAll = {
+      allowLast3mWindow: true,
+      allowFull5mWindow: true,
+      allow15mWindow: true,
+      allow30mWindow: true,
+      allow1hWindow: true,
+      allow4hWindow: true,
+    };
+    const openAt150 = getChronometerState(base + 150, togglesAll);
+    assert.equal(isDurationAllowedByToggles(120, openAt150, togglesAll).allowed, true);
+    assert.equal(isDurationAllowedByToggles(300, openAt150, togglesAll).allowed, true);
+    assert.equal(isDurationAllowedByToggles(900, openAt150, togglesAll).allowed, true);
+    assert.equal(isDurationAllowedByToggles(1800, openAt150, togglesAll).allowed, true);
+    assert.equal(isDurationAllowedByToggles(3600, openAt150, togglesAll).allowed, true);
+    assert.equal(isDurationAllowedByToggles(14400, openAt150, togglesAll).allowed, true);
+
+    // Disabling 15m specifically rejects 900s while keeping 1h allowed
+    const only1h = { ...DEFAULT_WINDOW_TOGGLES, allowLast3mWindow: false, allow1hWindow: true };
+    assert.equal(isDurationAllowedByToggles(900, openAt150, only1h).allowed, false);
+    assert.equal(isDurationAllowedByToggles(3600, openAt150, only1h).allowed, true);
+  });
+
+  it('persists and propagates all 6 window toggle flags through WarRoomController', async () => {
+    const ctrl = WAR_ROOM_MANAGER.getController(null, undefined);
+    try {
+      ctrl.updateSettings({
+        mode: 'SHADOW',
+        allowLast3mWindow: true,
+        allowFull5mWindow: true,
+        allow15mWindow: true,
+        allow30mWindow: true,
+        allow1hWindow: true,
+        allow4hWindow: true,
+      });
+      const snap = ctrl.getSnapshot();
+      assert.equal(snap.settings.allow15mWindow, true);
+      assert.equal(snap.settings.allow30mWindow, true);
+      assert.equal(snap.settings.allow1hWindow, true);
+      assert.equal(snap.settings.allow4hWindow, true);
+      assert.deepEqual(snap.chrono.activeWindowLabels, ['Last-3m', 'Full-5m', '15m', '30m', '1h', '4h+']);
+
+      const target = WAR_ROOM_MANAGER.getActiveShadowTargets()[0];
+      assert.equal(target.windowToggles?.allow15mWindow, true);
+      assert.equal(target.windowToggles?.allow4hWindow, true);
+
+      ctrl.reloadStrictSettings();
+      assert.equal(ctrl.getSnapshot().settings.allow1hWindow, true);
+    } finally {
+      ctrl.updateSettings({
+        mode: 'STANDBY',
+        ...DEFAULT_WINDOW_TOGGLES,
+      });
+      await WAR_ROOM_MANAGER.shutdownPublicFeed();
+    }
+  });
+
+  it('caches proposals for 10s and enters exponential cooldown on Deriv RateLimit without hammering', async () => {
+    const bridge = new DerivSessionBridge('rate-limit-test');
+    let rpcCalls = 0;
+    let shouldRateLimit = false;
+
+    bridge.request = (async (payload: Record<string, unknown>) => {
+      rpcCalls += 1;
+      if (shouldRateLimit) {
+        throw new Error('Deriv API [RateLimit]: You have reached the rate limit for proposal.');
+      }
+      return {
+        proposal: {
+          id: `prop_${rpcCalls}`,
+          ask_price: 10,
+          payout: 12.5,
+          spot: 360.5,
+          longcode: `Mock proposal ${String(payload.barrier || '')}`,
+        },
+      };
+    }) as typeof bridge.request;
+
+    // First scan prices 2 pairs -> 2 RPC calls
+    const first = await bridge.priceProposalMatrix({
+      symbol: 'R_50',
+      stake: 10,
+      barriers: [],
+      durations: [],
+      pairs: [
+        { barrier: '+0.60', duration: 2, durationUnit: 'm' },
+        { barrier: '-0.60', duration: 2, durationUnit: 'm' },
+      ],
+    });
+    assert.equal(first.length, 2);
+    assert.equal(rpcCalls, 2);
+
+    // Immediate second scan uses 10s proposal cache -> 0 new RPC calls
+    const second = await bridge.priceProposalMatrix({
+      symbol: 'R_50',
+      stake: 10,
+      barriers: [],
+      durations: [],
+      pairs: [
+        { barrier: '+0.60', duration: 2, durationUnit: 'm' },
+        { barrier: '-0.60', duration: 2, durationUnit: 'm' },
+      ],
+    });
+    assert.equal(second.length, 2);
+    assert.equal(rpcCalls, 2);
+
+    // RateLimit triggers cooldown and aborts remaining chunks/subsequent scan attempts
+    shouldRateLimit = true;
+    const rlFirst = await bridge.priceProposalMatrix({
+      symbol: 'R_50',
+      stake: 10,
+      barriers: [],
+      durations: [],
+      forceFresh: true,
+      pairs: [
+        { barrier: '+0.80', duration: 3, durationUnit: 'm' },
+        { barrier: '-0.80', duration: 3, durationUnit: 'm' },
+      ],
+    });
+    assert.ok(rlFirst.some((q) => /RateLimit/i.test(q.error || '')));
+    const status = bridge.getProposalRateLimitStatus();
+    assert.equal(status.limited, true);
+    assert.ok(status.remainingSec >= 15);
+
+    const callsBeforeCooldownAttempt = rpcCalls;
+    const rlBlocked = await bridge.priceProposalMatrix({
+      symbol: 'R_50',
+      stake: 10,
+      barriers: [],
+      durations: [],
+      pairs: [{ barrier: '+0.95', duration: 5, durationUnit: 'm' }],
+    });
+    assert.equal(rpcCalls, callsBeforeCooldownAttempt, 'must not call Deriv RPC while cooldown is active');
+    assert.ok(/cooldown/i.test(rlBlocked[0]?.error || ''));
+  });
+});
+
+
 
 
 

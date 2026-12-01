@@ -16,17 +16,24 @@ import {
   parseMaxOpenPositions,
 } from './positionLimits.ts';
 import {
+  activeWindowLabels,
+  anyWindowEnabled,
   type ChronometerState,
+  DEFAULT_WINDOW_TOGGLES,
+  durationToSeconds,
   evaluateMatrixCell,
   getChronometerState,
+  isDurationAllowedByToggles,
   type MatrixCellEvaluation,
+  normalizeWindowToggles,
   RECON_TRACKER,
   type ReconSummary,
+  type WindowToggleConfig,
 } from './windowMatrix.ts';
 
 export type WarRoomMode = 'STANDBY' | 'SHADOW' | 'AUTONOMOUS';
 
-export interface WarRoomSettings {
+export interface WarRoomSettings extends WindowToggleConfig {
   symbol: string;
   autoSelectMarket: boolean;
   stake: number;
@@ -47,6 +54,12 @@ export interface PersistedRunState {
   autoSelectMarket: boolean;
   takeProfitRatio: number;
   rescueDistanceRatio: number;
+  allowLast3mWindow?: boolean;
+  allowFull5mWindow?: boolean;
+  allow15mWindow?: boolean;
+  allow30mWindow?: boolean;
+  allow1hWindow?: boolean;
+  allow4hWindow?: boolean;
   stoppedByUser: boolean;
   updatedAt: number;
 }
@@ -54,6 +67,12 @@ export interface PersistedRunState {
 export interface StrictSettingsSnapshot {
   stake: number;
   maxOpenPositions: number;
+  allowLast3mWindow: boolean;
+  allowFull5mWindow: boolean;
+  allow15mWindow: boolean;
+  allow30mWindow: boolean;
+  allow1hWindow: boolean;
+  allow4hWindow: boolean;
   savedAt: number | null;
 }
 
@@ -420,6 +439,7 @@ export class WarRoomController {
     maxTradesPerWindow: DEFAULT_MAX_OPEN_POSITIONS,
     takeProfitRatio: 0.14,
     rescueDistanceRatio: 0.2,
+    ...DEFAULT_WINDOW_TOGGLES,
   };
   private strictSettingsSavedAt: number | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -438,9 +458,27 @@ export class WarRoomController {
   private sellingInFlight = new Set<number>();
   private lastReconBeatWindow = -1;
   private scanCursor = 0;
+  private quoteRefreshCursor = 0;
   private lastRankBySymbol = new Map<string, MarketCandidateRank>();
-  private cachedBarriers = new Map<string, { barriers: string[]; minSec: number; fetchedAt: number }>();
-  private barrierInFlight = new Map<string, Promise<{ barriers: string[]; minSec: number }>>();
+  private lastLiveQuotes = new Map<
+    string,
+    {
+      quotes: {
+        proposalId: string;
+        barrier: string;
+        duration: number;
+        durationUnit: string;
+        spot: number;
+        askPrice: number;
+        payout: number;
+        quotedAt?: number;
+      }[];
+      windowSig: string;
+      fetchedAt: number;
+    }
+  >();
+  private cachedBarriers = new Map<string, { barriers: string[]; minSec: number; maxSec: number; fetchedAt: number }>();
+  private barrierInFlight = new Map<string, Promise<{ barriers: string[]; minSec: number; maxSec: number }>>();
   private cachedRankings: { data: ReturnType<typeof getMarketRankings>; fetchedAt: number; scope: string } | null = null;
   private lastStreamedKey = '';
   private lastStreamSyncAt = 0;
@@ -449,6 +487,14 @@ export class WarRoomController {
   private lastLoadedScope: string | null = null;
   private onRunStarted?: () => void;
   private onStateChanged?: () => void;
+
+  private getWindowToggles(): WindowToggleConfig {
+    return normalizeWindowToggles(this.settings, this.settings.allowFull5mWindow);
+  }
+
+  private currentChronometer(timestampSec?: number): ChronometerState {
+    return getChronometerState(timestampSec, this.getWindowToggles());
+  }
 
   constructor(bridge: DerivSessionBridge | null, onRunStarted?: () => void, onStateChanged?: () => void) {
     this.bridge = bridge;
@@ -459,17 +505,18 @@ export class WarRoomController {
       this.bridge.subscribeListener((ev) => {
         if (ev.type === 'tick') {
           if (this.settings.mode === 'AUTONOMOUS' && !this.cycleBusy && !this.fastTriggerTimer) {
-            const chronoNow = getChronometerState();
-            if (chronoNow.executionGateOpen && Date.now() - this.lastCycleCompletedAt >= 350) {
+            const rl = this.bridge?.getProposalRateLimitStatus();
+            if (!rl?.limited && Date.now() - this.lastCycleCompletedAt >= 5000) {
+              const chronoNow = this.currentChronometer();
               const openNow = this.bridge?.getSnapshot().openContracts.length ?? 0;
               const slotsNow = computeExecutableSlots(this.settings.maxOpenPositions, openNow);
-              if (slotsNow > 0) {
+              if (chronoNow.executionGateOpen && slotsNow > 0) {
                 this.fastTriggerTimer = setTimeout(() => {
                   this.fastTriggerTimer = null;
                   if (this.settings.mode === 'AUTONOMOUS' && !this.cycleBusy) {
                     void this.runSingleCycle(false);
                   }
-                }, 10);
+                }, 40);
                 this.fastTriggerTimer.unref();
               }
             }
@@ -519,11 +566,19 @@ export class WarRoomController {
     }
   }
 
-  /** Restores the last saved strict inputs (stake + max open positions) from the database. */
+  /** Restores the last saved strict inputs (stake + max open positions + window scope) from the database. */
   private loadPersistedStrictSettings(): void {
-    const saved = DATA_COLLECTOR.loadSystemSetting<{ stake?: unknown; maxOpenPositions?: unknown; savedAt?: unknown }>(
-      STRICT_SETTINGS_KEY
-    );
+    const saved = DATA_COLLECTOR.loadSystemSetting<{
+      stake?: unknown;
+      maxOpenPositions?: unknown;
+      allowLast3mWindow?: unknown;
+      allowFull5mWindow?: unknown;
+      allow15mWindow?: unknown;
+      allow30mWindow?: unknown;
+      allow1hWindow?: unknown;
+      allow4hWindow?: unknown;
+      savedAt?: unknown;
+    }>(STRICT_SETTINGS_KEY);
     if (!saved) return;
     const savedStake = Number(saved.stake);
     if (Number.isFinite(savedStake) && savedStake >= 0.35 && savedStake <= 50000) {
@@ -534,6 +589,12 @@ export class WarRoomController {
       this.settings.maxOpenPositions = savedMax;
       this.settings.maxTradesPerWindow = savedMax;
     }
+    if (typeof saved.allowLast3mWindow === 'boolean') this.settings.allowLast3mWindow = saved.allowLast3mWindow;
+    if (typeof saved.allowFull5mWindow === 'boolean') this.settings.allowFull5mWindow = saved.allowFull5mWindow;
+    if (typeof saved.allow15mWindow === 'boolean') this.settings.allow15mWindow = saved.allow15mWindow;
+    if (typeof saved.allow30mWindow === 'boolean') this.settings.allow30mWindow = saved.allow30mWindow;
+    if (typeof saved.allow1hWindow === 'boolean') this.settings.allow1hWindow = saved.allow1hWindow;
+    if (typeof saved.allow4hWindow === 'boolean') this.settings.allow4hWindow = saved.allow4hWindow;
     this.strictSettingsSavedAt = Number(saved.savedAt) > 0 ? Number(saved.savedAt) : null;
   }
 
@@ -543,6 +604,12 @@ export class WarRoomController {
     DATA_COLLECTOR.saveSystemSetting(STRICT_SETTINGS_KEY, {
       stake: this.settings.stake,
       maxOpenPositions: this.settings.maxOpenPositions,
+      allowLast3mWindow: this.settings.allowLast3mWindow,
+      allowFull5mWindow: this.settings.allowFull5mWindow,
+      allow15mWindow: this.settings.allow15mWindow,
+      allow30mWindow: this.settings.allow30mWindow,
+      allow1hWindow: this.settings.allow1hWindow,
+      allow4hWindow: this.settings.allow4hWindow,
       savedAt,
     });
   }
@@ -554,6 +621,12 @@ export class WarRoomController {
       autoSelectMarket: this.settings.autoSelectMarket,
       takeProfitRatio: this.settings.takeProfitRatio,
       rescueDistanceRatio: this.settings.rescueDistanceRatio,
+      allowLast3mWindow: this.settings.allowLast3mWindow,
+      allowFull5mWindow: this.settings.allowFull5mWindow,
+      allow15mWindow: this.settings.allow15mWindow,
+      allow30mWindow: this.settings.allow30mWindow,
+      allow1hWindow: this.settings.allow1hWindow,
+      allow4hWindow: this.settings.allow4hWindow,
       stoppedByUser,
       updatedAt: Date.now(),
     };
@@ -573,6 +646,12 @@ export class WarRoomController {
       if (typeof saved.autoSelectMarket === 'boolean') {
         this.settings.autoSelectMarket = saved.autoSelectMarket;
       }
+      if (typeof saved.allowLast3mWindow === 'boolean') this.settings.allowLast3mWindow = saved.allowLast3mWindow;
+      if (typeof saved.allowFull5mWindow === 'boolean') this.settings.allowFull5mWindow = saved.allowFull5mWindow;
+      if (typeof saved.allow15mWindow === 'boolean') this.settings.allow15mWindow = saved.allow15mWindow;
+      if (typeof saved.allow30mWindow === 'boolean') this.settings.allow30mWindow = saved.allow30mWindow;
+      if (typeof saved.allow1hWindow === 'boolean') this.settings.allow1hWindow = saved.allow1hWindow;
+      if (typeof saved.allow4hWindow === 'boolean') this.settings.allow4hWindow = saved.allow4hWindow;
       if (typeof saved.takeProfitRatio === 'number' && saved.takeProfitRatio >= 0.03 && saved.takeProfitRatio <= 0.95) {
         this.settings.takeProfitRatio = saved.takeProfitRatio;
       }
@@ -586,6 +665,7 @@ export class WarRoomController {
           : 'SHADOW'
         : 'SHADOW';
       this.settings.mode = targetMode;
+      const winLabels = activeWindowLabels(this.getWindowToggles()).join(', ') || 'None';
       if (saved.mode === 'AUTONOMOUS' && !this.bridge) {
         this.pushLog(
           'WARN',
@@ -601,7 +681,7 @@ export class WarRoomController {
         this.pushLog(
           'INFO',
           'RESTORE',
-          `Restored War Room in ${targetMode} mode (${this.settings.symbol}, stake ${this.settings.stake.toFixed(2)}, max ${this.settings.maxOpenPositions} pos).`,
+          `Restored War Room in ${targetMode} mode (${this.settings.symbol}, stake ${this.settings.stake.toFixed(2)}, max ${this.settings.maxOpenPositions} pos, Windows: ${winLabels}).`,
           { throttleKey: `restore:${targetMode}`, throttleMs: 10_000 }
         );
       }
@@ -638,6 +718,12 @@ export class WarRoomController {
     return {
       stake: this.settings.stake,
       maxOpenPositions: this.settings.maxOpenPositions,
+      allowLast3mWindow: this.settings.allowLast3mWindow,
+      allowFull5mWindow: this.settings.allowFull5mWindow,
+      allow15mWindow: this.settings.allow15mWindow,
+      allow30mWindow: this.settings.allow30mWindow,
+      allow1hWindow: this.settings.allow1hWindow,
+      allow4hWindow: this.settings.allow4hWindow,
       savedAt: this.strictSettingsSavedAt,
     };
   }
@@ -689,12 +775,16 @@ export class WarRoomController {
     if (this.settings.mode !== 'STANDBY' && !this.timer) {
       this.startLoop();
     }
-    const chrono = getChronometerState();
+    const chrono = this.currentChronometer();
     const activeUniverse = this.getActiveMarketUniverse();
     const reconSymbol = activeUniverse.includes(this.settings.symbol)
       ? this.settings.symbol
       : activeUniverse[0] ?? '';
-    const recon = RECON_TRACKER.summarize(reconSymbol, chrono.windowId);
+    const recon = RECON_TRACKER.summarizeWithCarryover(
+      reconSymbol,
+      chrono.windowId,
+      this.settings.allowFull5mWindow
+    );
     const openPositions = this.bridge ? this.bridge.getSnapshot().openContracts.length : 0;
     return {
       running: this.settings.mode !== 'STANDBY',
@@ -772,15 +862,17 @@ export class WarRoomController {
     this.emitState();
   }
 
-  public updateSettings(next: Partial<WarRoomSettings>): WarRoomStateSnapshot {
+  public updateSettings(next: Partial<WarRoomSettings> & { windowToggles?: Partial<WindowToggleConfig> }): WarRoomStateSnapshot {
     return runWithAccount(this.scopeAccount(), () => this.updateSettingsScoped(next));
   }
 
-  private updateSettingsScoped(next: Partial<WarRoomSettings>): WarRoomStateSnapshot {
+  private updateSettingsScoped(next: Partial<WarRoomSettings> & { windowToggles?: Partial<WindowToggleConfig> }): WarRoomStateSnapshot {
     const prevSymbol = this.settings.symbol;
     const prevAuto = this.settings.autoSelectMarket;
     const prevMode = this.settings.mode;
+    const prevToggles = this.getWindowToggles();
     let strictInputsTouched = false;
+    let windowScopeChanged = false;
 
     if (typeof next.symbol === 'string' && /^[A-Za-z0-9_.-]{2,32}$/.test(next.symbol.trim())) {
       this.settings.symbol = next.symbol.trim();
@@ -788,6 +880,33 @@ export class WarRoomController {
     if (typeof next.autoSelectMarket === 'boolean') {
       this.settings.autoSelectMarket = next.autoSelectMarket;
     }
+
+    const incomingToggles: Partial<WindowToggleConfig> = {
+      ...(next.windowToggles ?? {}),
+      ...(typeof next.allowLast3mWindow === 'boolean' ? { allowLast3mWindow: next.allowLast3mWindow } : {}),
+      ...(typeof next.allowFull5mWindow === 'boolean' ? { allowFull5mWindow: next.allowFull5mWindow } : {}),
+      ...(typeof next.allow15mWindow === 'boolean' ? { allow15mWindow: next.allow15mWindow } : {}),
+      ...(typeof next.allow30mWindow === 'boolean' ? { allow30mWindow: next.allow30mWindow } : {}),
+      ...(typeof next.allow1hWindow === 'boolean' ? { allow1hWindow: next.allow1hWindow } : {}),
+      ...(typeof next.allow4hWindow === 'boolean' ? { allow4hWindow: next.allow4hWindow } : {}),
+    };
+    const toggleKeys: (keyof WindowToggleConfig)[] = [
+      'allowLast3mWindow',
+      'allowFull5mWindow',
+      'allow15mWindow',
+      'allow30mWindow',
+      'allow1hWindow',
+      'allow4hWindow',
+    ];
+    for (const k of toggleKeys) {
+      const val = incomingToggles[k];
+      if (typeof val === 'boolean' && val !== prevToggles[k]) {
+        this.settings[k] = val;
+        windowScopeChanged = true;
+        strictInputsTouched = true;
+      }
+    }
+
     if (typeof next.stake === 'number' && !Number.isNaN(next.stake) && next.stake >= 0.35 && next.stake <= 50000) {
       const normalizedStake = Number(next.stake.toFixed(2));
       this.settings.stake = normalizedStake;
@@ -815,13 +934,25 @@ export class WarRoomController {
       this.settings.rescueDistanceRatio = next.rescueDistanceRatio;
     }
 
+    const activeLabelsNow = activeWindowLabels(this.getWindowToggles());
+    if (windowScopeChanged) {
+      this.lastReconBeatWindow = -1;
+      this.lastLiveQuotes.clear();
+      const scopeLabel = activeLabelsNow.length > 0 ? activeLabelsNow.join(' + ') : 'ALL WINDOWS OFF';
+      const chrono = this.currentChronometer();
+      this.pushLog('INFO', 'CONFIG', `Execution Windows updated: ${scopeLabel}.`, {
+        windowId: chrono.windowId,
+        elapsedSec: chrono.elapsedSec,
+      });
+    }
+
     if (this.settings.mode === 'STANDBY') {
       this.stopLoop();
       if (next.mode === 'STANDBY') {
         this.persistRunState(true);
       }
       if (prevMode !== 'STANDBY') {
-        const chrono = getChronometerState();
+        const chrono = this.currentChronometer();
         this.pushDebate(
           chrono.windowId,
           chrono.elapsedSec,
@@ -849,8 +980,9 @@ export class WarRoomController {
         : `Manual (${this.settings.symbol})`;
 
       if (prevMode !== this.settings.mode) {
-        const chrono = getChronometerState();
-        const startSummary = `${this.settings.mode === 'AUTONOMOUS' ? 'Live Auto-Trading' : 'Shadow Research'} started on ${accountLabel} · ${marketLabel} · Fixed stake $${this.settings.stake.toFixed(2)} · Max ${this.settings.maxOpenPositions} pos.`;
+        const chrono = this.currentChronometer();
+        const winText = activeLabelsNow.length > 0 ? activeLabelsNow.join('+') : 'None';
+        const startSummary = `${this.settings.mode === 'AUTONOMOUS' ? 'Live Auto-Trading' : 'Shadow Research'} started on ${accountLabel} · ${marketLabel} · Fixed stake $${this.settings.stake.toFixed(2)} · Max ${this.settings.maxOpenPositions} pos · Windows: ${winText}.`;
         this.pushDebate(
           chrono.windowId,
           chrono.elapsedSec,
@@ -863,7 +995,7 @@ export class WarRoomController {
           windowId: chrono.windowId,
           elapsedSec: chrono.elapsedSec,
         });
-      } else if (strictInputsTouched) {
+      } else if (strictInputsTouched && !windowScopeChanged) {
         this.pushLog(
           'INFO',
           'CONFIG',
@@ -976,9 +1108,14 @@ export class WarRoomController {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    const chrono = getChronometerState();
+    const chrono = this.currentChronometer();
+    const rl = this.bridge?.getProposalRateLimitStatus();
     const fastCadence = this.settings.mode === 'AUTONOMOUS' && chrono.executionGateOpen;
-    const delayMs = fastCadence ? 1500 : 3000;
+    const delayMs = rl?.limited
+      ? Math.max(5000, Math.min(20_000, (rl.remainingSec || 8) * 1000))
+      : fastCadence
+        ? 4500
+        : 8000;
     this.timer = setTimeout(() => {
       if (!this.loopActive) return;
       void this.runSingleCycle(false).finally(() => {
@@ -1019,21 +1156,34 @@ export class WarRoomController {
     }
   }
 
-  private refreshAdaptiveBarriers(symbol: string): Promise<{ barriers: string[]; minSec: number }> {
+  private parseContractDurationSec(raw: unknown, fallbackSec: number): number {
+    const str = String(raw || '').trim().toLowerCase();
+    if (!str) return fallbackSec;
+    const val = Number(str.slice(0, -1));
+    if (!Number.isFinite(val) || val <= 0) return fallbackSec;
+    if (str.endsWith('s')) return Math.max(15, val);
+    if (str.endsWith('m')) return Math.max(60, val * 60);
+    if (str.endsWith('h')) return Math.max(3600, val * 3600);
+    if (str.endsWith('d')) return Math.max(86400, val * 86400);
+    return fallbackSec;
+  }
+
+  private refreshAdaptiveBarriers(symbol: string): Promise<{ barriers: string[]; minSec: number; maxSec: number }> {
     const existing = this.barrierInFlight.get(symbol);
     if (existing) return existing;
 
     const promise = (async () => {
       let barriers = ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'];
       let minSec = 120;
+      let maxSec = 3600;
       if (this.bridge) {
         try {
           const cfRes = await this.bridge.request({ contracts_for: symbol }, 4000);
           const cf = (cfRes.contracts_for as Record<string, unknown>) || {};
           const avail = Array.isArray(cf.available) ? (cf.available as Record<string, unknown>[]) : [];
-          const intradayNotouch = avail.find(
-            (c) => c.contract_type === 'NOTOUCH' && String(c.expiry_type || '') === 'intraday'
-          );
+          const notouchContracts = avail.filter((c) => c.contract_type === 'NOTOUCH');
+          const intradayNotouch =
+            notouchContracts.find((c) => String(c.expiry_type || '') === 'intraday') ?? notouchContracts[0];
           if (intradayNotouch && typeof intradayNotouch.barrier === 'string') {
             const rawStr = intradayNotouch.barrier.trim();
             const num = Math.abs(Number(rawStr));
@@ -1052,16 +1202,25 @@ export class WarRoomController {
                 formatBarrierOffset(-b3, decimals),
               ];
             }
-            const minDur = String(intradayNotouch.min_contract_duration || '2m');
-            if (minDur.endsWith('m')) minSec = Math.max(60, Number(minDur.slice(0, -1)) * 60);
-            else if (minDur.endsWith('s')) minSec = Math.max(15, Number(minDur.slice(0, -1)));
+          }
+          if (notouchContracts.length > 0) {
+            let discoveredMin = Infinity;
+            let discoveredMax = 0;
+            for (const c of notouchContracts) {
+              const cMin = this.parseContractDurationSec(c.min_contract_duration, 120);
+              const cMax = this.parseContractDurationSec(c.max_contract_duration, 3600);
+              if (cMin < discoveredMin) discoveredMin = cMin;
+              if (cMax > discoveredMax) discoveredMax = cMax;
+            }
+            if (Number.isFinite(discoveredMin) && discoveredMin > 0) minSec = discoveredMin;
+            if (discoveredMax >= minSec) maxSec = discoveredMax;
           }
         } catch {
           // Use fallback barriers
         }
       }
-      this.cachedBarriers.set(symbol, { barriers, minSec, fetchedAt: Date.now() });
-      return { barriers, minSec };
+      this.cachedBarriers.set(symbol, { barriers, minSec, maxSec, fetchedAt: Date.now() });
+      return { barriers, minSec, maxSec };
     })().finally(() => {
       this.barrierInFlight.delete(symbol);
     });
@@ -1070,20 +1229,22 @@ export class WarRoomController {
     return promise;
   }
 
-  private async resolveAdaptiveBarriers(symbol: string): Promise<{ barriers: string[]; minSec: number }> {
+  private async resolveAdaptiveBarriers(symbol: string): Promise<{ barriers: string[]; minSec: number; maxSec: number }> {
     const cached = this.cachedBarriers.get(symbol);
     if (cached) {
       if (Date.now() - cached.fetchedAt >= 5 * 60 * 1000) {
         void this.refreshAdaptiveBarriers(symbol);
       }
-      return { barriers: cached.barriers, minSec: cached.minSec };
+      return { barriers: cached.barriers, minSec: cached.minSec, maxSec: cached.maxSec };
     }
-    const fallback = { barriers: ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'], minSec: 120 };
+    const fallback = { barriers: ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'], minSec: 120, maxSec: 3600 };
     if (!this.bridge) return fallback;
     // Cap first-time contracts_for wait to 700ms so execution is never stalled
     return await Promise.race([
       this.refreshAdaptiveBarriers(symbol),
-      new Promise<{ barriers: string[]; minSec: number }>((resolve) => setTimeout(() => resolve(fallback), 700)),
+      new Promise<{ barriers: string[]; minSec: number; maxSec: number }>((resolve) =>
+        setTimeout(() => resolve(fallback), 700)
+      ),
     ]);
   }
 
@@ -1276,18 +1437,31 @@ export class WarRoomController {
 
   public getShadowTarget(): ActiveShadowTarget {
     return runWithAccount(this.scopeAccount(), () => {
-      const saved = DATA_COLLECTOR.loadSystemSetting<{ stake?: unknown; savedAt?: unknown }>(STRICT_SETTINGS_KEY);
+      const saved = DATA_COLLECTOR.loadSystemSetting<{
+        stake?: unknown;
+        allowLast3mWindow?: unknown;
+        allowFull5mWindow?: unknown;
+        allow15mWindow?: unknown;
+        allow30mWindow?: unknown;
+        allow1hWindow?: unknown;
+        allow4hWindow?: unknown;
+        savedAt?: unknown;
+      }>(STRICT_SETTINGS_KEY);
       const savedAt = Number(saved?.savedAt ?? 0);
       const savedStake = Number(saved?.stake);
-      if (
-        Number.isFinite(savedStake) &&
-        savedStake >= 0.35 &&
-        savedStake <= 50000 &&
-        savedAt > (this.strictSettingsSavedAt ?? 0)
-      ) {
-        this.settings.stake = Number(savedStake.toFixed(2));
+      if (savedAt > (this.strictSettingsSavedAt ?? 0)) {
+        if (Number.isFinite(savedStake) && savedStake >= 0.35 && savedStake <= 50000) {
+          this.settings.stake = Number(savedStake.toFixed(2));
+        }
+        if (typeof saved?.allowLast3mWindow === 'boolean') this.settings.allowLast3mWindow = saved.allowLast3mWindow;
+        if (typeof saved?.allowFull5mWindow === 'boolean') this.settings.allowFull5mWindow = saved.allowFull5mWindow;
+        if (typeof saved?.allow15mWindow === 'boolean') this.settings.allow15mWindow = saved.allow15mWindow;
+        if (typeof saved?.allow30mWindow === 'boolean') this.settings.allow30mWindow = saved.allow30mWindow;
+        if (typeof saved?.allow1hWindow === 'boolean') this.settings.allow1hWindow = saved.allow1hWindow;
+        if (typeof saved?.allow4hWindow === 'boolean') this.settings.allow4hWindow = saved.allow4hWindow;
         this.strictSettingsSavedAt = savedAt;
       }
+      const toggles = this.getWindowToggles();
       return {
         account: this.scopeAccount(),
         stake: this.settings.stake,
@@ -1295,6 +1469,8 @@ export class WarRoomController {
         maxOpenPositions: this.settings.maxOpenPositions,
         selectedMarkets: [...getMarketPolicy().autoTradeMarkets],
         running: this.settings.mode !== 'STANDBY',
+        allowFull5mWindow: toggles.allowFull5mWindow,
+        windowToggles: toggles,
       };
     });
   }
@@ -1326,7 +1502,7 @@ export class WarRoomController {
     this.cycleBusy = true;
     try {
       this.reconcileClosedContracts();
-      const chrono = getChronometerState();
+      const chrono = this.currentChronometer();
       const snap = this.bridge?.getSnapshot();
       const activeAccount = snap?.activeAccount;
       const connectedReady = Boolean(this.bridge && snap?.connected && snap.activeLoginid);
@@ -1409,17 +1585,40 @@ export class WarRoomController {
         entryScore(b, elapsed) - entryScore(a, elapsed) ||
         (marketScores.get(b) ?? 0) - (marketScores.get(a) ?? 0);
 
+      const toggles = this.getWindowToggles();
+      const winLabels = activeWindowLabels(toggles);
+      const winSummaryLabel = winLabels.join(' + ') || 'Locked';
+
+      if (!anyWindowEnabled(toggles)) {
+        this.marketRankings = [];
+        this.latestMatrix = [];
+        this.latestVotes = [];
+        this.pushLog(
+          'SKIP',
+          'WINDOW_LOCK',
+          'All execution windows are turned OFF. Enable Last-3m, Full-5m, 15m, 30m, 1h, or 4h+ to scan and execute.',
+          {
+            windowId: chrono.windowId,
+            elapsedSec: chrono.elapsedSec,
+            throttleKey: 'all-windows-off',
+            throttleMs: 20_000,
+          }
+        );
+        this.emitState();
+        return this.getSnapshot();
+      }
+
       if (!chrono.executionGateOpen && !forcePreview) {
         const reconRanks = activeUniverse
           .map((sym) => {
-            const r = RECON_TRACKER.summarize(sym, chrono.windowId);
+            const r = RECON_TRACKER.summarizeWithCarryover(sym, chrono.windowId, toggles.allowFull5mWindow);
             const rScore = scoreReconQuality(r);
             return {
               symbol: sym,
               tickCount: r.tickCount,
               volRatio: r.volRatio,
               bestBarrier: '-',
-              bestDuration: '2m',
+              bestDuration: winSummaryLabel,
               bestEvPct: 0,
               bestFptProb: 0,
               score: rScore,
@@ -1468,14 +1667,38 @@ export class WarRoomController {
         return this.getSnapshot();
       }
 
+      // Skip live Deriv proposal polling if live open-position cap is already filled
+      if (autonomous && connectedReady && !forcePreview) {
+        const openNow = snap?.openContracts.length ?? 0;
+        const slotsAvailable = computeExecutableSlots(this.settings.maxOpenPositions, openNow);
+        if (slotsAvailable === 0) {
+          this.pushLog(
+            'SKIP',
+            'MAX_POSITIONS',
+            `Open position cap (${openNow}/${this.settings.maxOpenPositions}) reached — pausing live proposal requests until a slot frees.`,
+            {
+              windowId: chrono.windowId,
+              elapsedSec: chrono.elapsedSec,
+              throttleKey: `cap-pause:${openNow}:${this.settings.maxOpenPositions}`,
+              throttleMs: 20_000,
+            }
+          );
+          if (this.settings.mode !== 'STANDBY') {
+            MATRIX_LAB.runShadowCycle();
+          }
+          this.emitState();
+          return this.getSnapshot();
+        }
+      }
+
       // Quote top recon markets plus a rotating slice of the remaining SELECTED markets.
       let symbolsToQuote: string[];
       if (!autoRank) {
         symbolsToQuote = [this.settings.symbol];
       } else {
         const byRecon = [...activeUniverse].sort((a, b) => {
-          const ra = RECON_TRACKER.summarize(a, chrono.windowId);
-          const rb = RECON_TRACKER.summarize(b, chrono.windowId);
+          const ra = RECON_TRACKER.summarizeWithCarryover(a, chrono.windowId, toggles.allowFull5mWindow);
+          const rb = RECON_TRACKER.summarizeWithCarryover(b, chrono.windowId, toggles.allowFull5mWindow);
           return historicalOrder(a, b) || scoreReconQuality(rb) - scoreReconQuality(ra);
         });
         const topCore = byRecon.slice(0, 4);
@@ -1518,27 +1741,106 @@ export class WarRoomController {
         council: ReturnType<typeof evaluateAll20Agents>;
       };
 
+      const activeWindowSig = [
+        toggles.allowLast3mWindow ? 1 : 0,
+        toggles.allowFull5mWindow ? 1 : 0,
+        toggles.allow15mWindow ? 1 : 0,
+        toggles.allow30mWindow ? 1 : 0,
+        toggles.allow1hWindow ? 1 : 0,
+        toggles.allow4hWindow ? 1 : 0,
+      ].join('');
+      const LIVE_QUOTE_TTL_MS = 12_000;
+      const MAX_CACHE_USE_MS = 25_000;
+      const nowMs = Date.now();
+      const staleCandidates = symbolsToQuote.filter((sym) => {
+        const cached = this.lastLiveQuotes.get(sym);
+        return !cached || cached.windowSig !== activeWindowSig || nowMs - cached.fetchedAt >= LIVE_QUOTE_TTL_MS;
+      });
+      const rlStatus = this.bridge?.getProposalRateLimitStatus();
+      const maxLiveRefreshThisWave = rlStatus?.limited ? 0 : forcePreview && (rlStatus?.callsLastMin ?? 0) <= 8 ? 2 : 1;
+      const symbolsToRefreshLive = new Set<string>();
+      if (connectedReady && staleCandidates.length > 0 && maxLiveRefreshThisWave > 0) {
+        for (let k = 0; k < Math.min(maxLiveRefreshThisWave, staleCandidates.length); k++) {
+          const picked = staleCandidates[(this.quoteRefreshCursor + k) % staleCandidates.length];
+          symbolsToRefreshLive.add(picked);
+        }
+        this.quoteRefreshCursor = (this.quoteRefreshCursor + symbolsToRefreshLive.size) % Math.max(1, staleCandidates.length);
+      }
+
       const deferredSnapshots: Parameters<typeof DATA_COLLECTOR.recordMatrixSnapshot>[0][] = [];
       const quoteFailureNotes: string[] = [];
       const evalResults = await Promise.allSettled(
         symbolsToQuote.map(async (candSym): Promise<MarketEvalResult | null> => {
-          const candRecon = RECON_TRACKER.summarize(candSym, chrono.windowId);
+          const candRecon = RECON_TRACKER.summarizeWithCarryover(
+            candSym,
+            chrono.windowId,
+            toggles.allowFull5mWindow
+          );
           let rawQuotes: QuotedCell[] = [];
+          const cachedSym = this.lastLiveQuotes.get(candSym);
 
-          if (this.bridge && connectedReady) {
-            const { barriers, minSec } = await this.resolveAdaptiveBarriers(candSym);
-            const alignedSec = Math.max(minSec, Math.min(240, Math.floor(chrono.remainingSec)));
-            const isTopCore = symbolsToQuote.indexOf(candSym) < 4;
-            const barriersSubset = isTopCore ? barriers : barriers.slice(0, 4);
+          if (this.bridge && connectedReady && symbolsToRefreshLive.has(candSym)) {
+            const { barriers, minSec, maxSec } = await this.resolveAdaptiveBarriers(candSym);
+            const full5m = toggles.allowFull5mWindow;
+            const shortWindowActive =
+              chrono.elapsedSec < 295 && (toggles.allowLast3mWindow || full5m) && (chrono.elapsedSec >= 120 || full5m);
 
-            const baseMinDur = Math.max(2, Math.ceil(minSec / 60));
-            const durations: { duration: number; durationUnit: string }[] = [
-              { duration: baseMinDur, durationUnit: 'm' },
-            ];
-            if (alignedSec >= minSec + 8 && Math.abs(alignedSec - baseMinDur * 60) >= 12) {
-              durations.push({ duration: alignedSec, durationUnit: 's' });
-            } else if (isTopCore && chrono.remainingSec >= 180 && baseMinDur < 3) {
-              durations.push({ duration: 3, durationUnit: 'm' });
+            const horizonDurations: { duration: number; durationUnit: string; sec: number }[] = [];
+            if (shortWindowActive) {
+              const baseMinDur = Math.max(minSec < 120 ? 1 : 2, Math.ceil(minSec / 60));
+              if (isDurationAllowedByToggles(baseMinDur * 60, chrono, toggles).allowed) {
+                horizonDurations.push({ duration: baseMinDur, durationUnit: 'm', sec: baseMinDur * 60 });
+              }
+              const maxShort = full5m ? Math.min(300, maxSec) : Math.min(240, maxSec);
+              const alignedSec = Math.max(minSec, Math.min(maxShort, Math.floor(chrono.remainingSec)));
+              if (
+                alignedSec >= minSec + 12 &&
+                Math.abs(alignedSec - baseMinDur * 60) >= 18 &&
+                isDurationAllowedByToggles(alignedSec, chrono, toggles).allowed
+              ) {
+                horizonDurations.push({ duration: alignedSec, durationUnit: 's', sec: alignedSec });
+              } else if (full5m && maxSec >= 300 && !horizonDurations.some((d) => d.sec === 300)) {
+                horizonDurations.push({ duration: 5, durationUnit: 'm', sec: 300 });
+              } else if (maxSec >= 180 && (full5m || chrono.remainingSec >= 180) && !horizonDurations.some((d) => d.sec === 180)) {
+                horizonDurations.push({ duration: 3, durationUnit: 'm', sec: 180 });
+              }
+            }
+            if (toggles.allow15mWindow && maxSec >= 900) {
+              horizonDurations.push({ duration: 15, durationUnit: 'm', sec: 900 });
+            }
+            if (toggles.allow30mWindow && maxSec >= 1800) {
+              horizonDurations.push({ duration: 30, durationUnit: 'm', sec: 1800 });
+            }
+            if (toggles.allow1hWindow && maxSec >= 3600) {
+              horizonDurations.push({ duration: 60, durationUnit: 'm', sec: 3600 });
+            }
+            if (toggles.allow4hWindow && maxSec >= 7200) {
+              const dur4hMin = maxSec >= 14400 ? 240 : 120;
+              horizonDurations.push({ duration: dur4hMin, durationUnit: 'm', sec: dur4hMin * 60 });
+            }
+            if (horizonDurations.length === 0) {
+              const fallbackMin = Math.max(minSec < 120 ? 1 : 2, Math.ceil(minSec / 60));
+              horizonDurations.push({ duration: fallbackMin, durationUnit: 'm', sec: fallbackMin * 60 });
+            }
+
+            // Keep each market scan <= 8 proposal pairs total so Deriv RateLimit is never triggered
+            const coreBarriers = barriers.slice(0, 4);
+            const barriersPerHorizon = horizonDurations.length <= 2 ? 4 : 2;
+            const pairs: { barrier: string; duration: number; durationUnit: string }[] = [];
+            for (const hd of horizonDurations) {
+              const scale = hd.sec > 300 ? Math.max(1, Math.min(8, Math.sqrt(hd.sec / 150))) : 1;
+              for (const bStr of coreBarriers.slice(0, barriersPerHorizon)) {
+                if (pairs.length >= 8) break;
+                let finalBarrier = bStr;
+                if (scale > 1.05) {
+                  const decMatch = bStr.split('.')[1];
+                  const decimals = decMatch ? Math.min(4, decMatch.length) : 2;
+                  const val = Math.abs(Number(bStr)) * scale;
+                  finalBarrier = formatBarrierOffset(bStr.startsWith('-') ? -val : val, decimals);
+                }
+                pairs.push({ barrier: finalBarrier, duration: hd.duration, durationUnit: hd.durationUnit });
+              }
+              if (pairs.length >= 8) break;
             }
 
             let timedOut = false;
@@ -1546,8 +1848,9 @@ export class WarRoomController {
               this.bridge.priceProposalMatrix({
                 symbol: candSym,
                 stake: this.settings.stake,
-                barriers: barriersSubset,
-                durations,
+                barriers: coreBarriers,
+                durations: horizonDurations.map((d) => ({ duration: d.duration, durationUnit: d.durationUnit })),
+                pairs,
               }),
               new Promise<never[]>((resolve) =>
                 setTimeout(() => {
@@ -1568,23 +1871,73 @@ export class WarRoomController {
                 payout: q.payout,
                 quotedAt: q.quotedAt,
               }));
-            if (rawQuotes.length === 0) {
+            if (rawQuotes.length > 0) {
+              this.lastLiveQuotes.set(candSym, {
+                quotes: rawQuotes,
+                windowSig: activeWindowSig,
+                fetchedAt: Date.now(),
+              });
+            } else {
               const firstErr = quotes.find((q) => q.error)?.error;
               quoteFailureNotes.push(
                 `${candSym}: ${timedOut ? 'proposal matrix timeout (>4.2s)' : firstErr || '0 valid quotes'}`
               );
             }
+          } else if (
+            this.bridge &&
+            connectedReady &&
+            cachedSym &&
+            cachedSym.windowSig === activeWindowSig &&
+            nowMs - cachedSym.fetchedAt <= MAX_CACHE_USE_MS
+          ) {
+            rawQuotes = cachedSym.quotes;
+          } else if (this.bridge && connectedReady && rlStatus?.limited) {
+            quoteFailureNotes.push(
+              `${candSym}: proposal rate-limit cooldown (${rlStatus.remainingSec || 1}s left, ${rlStatus.callsLastMin}/${rlStatus.budgetPerMin} calls/min)`
+            );
           }
 
           if (rawQuotes.length === 0 && forcePreview && candSym === symbolsToQuote[0]) {
             const spot = candRecon.currentPrice > 0 ? candRecon.currentPrice : 360;
             const st = this.settings.stake;
-            rawQuotes = [
-              { proposalId: '', barrier: '+0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.48 },
-              { proposalId: '', barrier: '-0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.46 },
-              { proposalId: '', barrier: '+0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
-              { proposalId: '', barrier: '-0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
-            ];
+            if (toggles.allowLast3mWindow || toggles.allowFull5mWindow) {
+              rawQuotes.push(
+                { proposalId: '', barrier: '+0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.48 },
+                { proposalId: '', barrier: '-0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.46 },
+                { proposalId: '', barrier: '+0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
+                { proposalId: '', barrier: '-0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 }
+              );
+            }
+            if (toggles.allowFull5mWindow) {
+              rawQuotes.push(
+                { proposalId: '', barrier: '+1.25', duration: 5, durationUnit: 'm', spot, askPrice: st, payout: st * 1.32 },
+                { proposalId: '', barrier: '-1.25', duration: 5, durationUnit: 'm', spot, askPrice: st, payout: st * 1.31 }
+              );
+            }
+            if (toggles.allow15mWindow) {
+              rawQuotes.push(
+                { proposalId: '', barrier: '+2.20', duration: 15, durationUnit: 'm', spot, askPrice: st, payout: st * 1.28 },
+                { proposalId: '', barrier: '-2.20', duration: 15, durationUnit: 'm', spot, askPrice: st, payout: st * 1.27 }
+              );
+            }
+            if (toggles.allow30mWindow) {
+              rawQuotes.push(
+                { proposalId: '', barrier: '+3.10', duration: 30, durationUnit: 'm', spot, askPrice: st, payout: st * 1.26 },
+                { proposalId: '', barrier: '-3.10', duration: 30, durationUnit: 'm', spot, askPrice: st, payout: st * 1.25 }
+              );
+            }
+            if (toggles.allow1hWindow) {
+              rawQuotes.push(
+                { proposalId: '', barrier: '+4.40', duration: 60, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
+                { proposalId: '', barrier: '-4.40', duration: 60, durationUnit: 'm', spot, askPrice: st, payout: st * 1.23 }
+              );
+            }
+            if (toggles.allow4hWindow) {
+              rawQuotes.push(
+                { proposalId: '', barrier: '+8.50', duration: 240, durationUnit: 'm', spot, askPrice: st, payout: st * 1.21 },
+                { proposalId: '', barrier: '-8.50', duration: 240, durationUnit: 'm', spot, askPrice: st, payout: st * 1.20 }
+              );
+            }
           }
 
           if (rawQuotes.length === 0) return null;
@@ -1592,11 +1945,22 @@ export class WarRoomController {
           const cellEvaluations: CellEvalEntry[] = rawQuotes
             .map((q) => {
               const direction = q.barrier.startsWith('+') ? 'UPPER' : 'LOWER';
-              const bucket = LEARNING_ENGINE.buildBucketKey(candSym, chrono.elapsedSec, direction, candRecon.volRatio);
+              const durSec = durationToSeconds(q.duration, q.durationUnit);
+              const horizonRecon =
+                durSec > 300
+                  ? RECON_TRACKER.summarizeForHorizon(candSym, chrono.windowId, durSec, toggles.allowFull5mWindow)
+                  : candRecon;
+              const bucket = LEARNING_ENGINE.buildBucketKey(
+                candSym,
+                chrono.elapsedSec,
+                direction,
+                horizonRecon.volRatio,
+                durSec
+              );
               const post = LEARNING_ENGINE.getPosterior(bucket);
               const cell = evaluateMatrixCell({
                 chrono,
-                recon: candRecon,
+                recon: horizonRecon,
                 symbol: candSym,
                 barrier: q.barrier,
                 durationVal: q.duration,
@@ -1623,20 +1987,21 @@ export class WarRoomController {
                 evPct: cell.expectedValuePerDollar,
                 context: {
                   elapsedSec: cell.elapsedSec,
-                  volRatio: candRecon.volRatio,
-                  hurst: candRecon.hurstExponent,
+                  volRatio: horizonRecon.volRatio,
+                  hurst: horizonRecon.hurstExponent,
                   fptProb: cell.fptSurvivalProb,
                   yieldNorm: cell.yieldPct / 100,
                 },
               });
               const council = evaluateAll20Agents({
                 chrono,
-                recon: candRecon,
+                recon: horizonRecon,
                 cell,
                 wsPingMs: snap?.latencyMs ?? 45,
                 oauthValid: connectedReady,
                 accountBalance: activeAccount?.balance ?? 0,
                 stake: this.settings.stake,
+                windowToggles: toggles,
               });
               const scored = scoreSignalProfitability({
                 cell,
@@ -1675,17 +2040,20 @@ export class WarRoomController {
       }
 
       if (marketEvaluations.length === 0) {
+        const rlAfter = this.bridge?.getProposalRateLimitStatus();
         this.pushLog(
           connectedReady ? 'WARN' : 'INFO',
-          'QUOTES',
-          connectedReady
-            ? `No executable quotes returned across ${symbolsToQuote.length} scanned market(s).`
-            : `Waiting for Deriv connection to price proposals across ${symbolsToQuote.join(', ')}.`,
+          rlAfter?.limited ? 'RATE_LIMIT' : 'QUOTES',
+          rlAfter?.limited
+            ? `Deriv proposal rate-limit cooldown (${rlAfter.remainingSec || 1}s left, ${rlAfter.callsLastMin}/${rlAfter.budgetPerMin} calls/min) — auto-resuming.`
+            : connectedReady
+              ? `No executable quotes returned across ${symbolsToQuote.length} scanned market(s).`
+              : `Waiting for Deriv connection to price proposals across ${symbolsToQuote.join(', ')}.`,
           {
             details: quoteFailureNotes.slice(0, 4).join(' | ') || undefined,
             windowId: chrono.windowId,
             elapsedSec: chrono.elapsedSec,
-            throttleKey: `empty-quotes:${chrono.windowId}`,
+            throttleKey: `empty-quotes:${chrono.windowId}:${rlAfter?.limited ? 'rl' : 'q'}`,
             throttleMs: 8000,
           }
         );
@@ -1741,13 +2109,13 @@ export class WarRoomController {
           if (existing) {
             return { ...existing, selected: sym === winner.symbol };
           }
-          const r = RECON_TRACKER.summarize(sym, chrono.windowId);
+          const r = RECON_TRACKER.summarizeWithCarryover(sym, chrono.windowId, toggles.allowFull5mWindow);
           return {
             symbol: sym,
             tickCount: r.tickCount,
             volRatio: r.volRatio,
             bestBarrier: '-',
-            bestDuration: '2m',
+            bestDuration: winSummaryLabel,
             bestEvPct: 0,
             bestFptProb: 0,
             score: scoreReconQuality(r),
@@ -1774,7 +2142,7 @@ export class WarRoomController {
         `Top scan ${winner.symbol} ${winner.topCell.barrier} (${winner.topCell.durationVal}${winner.topCell.durationUnit}): ${winner.council.consensusVerdict} · EV ${(winner.topCell.expectedValuePerDollar * 100).toFixed(1)}% · FPT ${(winner.topCell.fptSurvivalProb * 100).toFixed(1)}% · ${winner.council.approvals}/19 approvals${winnerVetoAgents ? ` · Vetoes: ${winnerVetoAgents}` : ''}`,
         {
           symbol: winner.symbol,
-          details: `Scanned ${marketEvaluations.length}/${symbolsToQuote.length} market(s) · Mode=${this.settings.mode}${quoteFailureNotes.length ? ` · Quote misses: ${quoteFailureNotes.slice(0, 2).join('; ')}` : ''}`,
+          details: `Scanned ${marketEvaluations.length}/${symbolsToQuote.length} market(s) · Mode=${this.settings.mode} · Windows=${winSummaryLabel}${quoteFailureNotes.length ? ` · Quote misses: ${quoteFailureNotes.slice(0, 2).join('; ')}` : ''}`,
           windowId: chrono.windowId,
           elapsedSec: chrono.elapsedSec,
           throttleKey: `scan:${winner.symbol}:${winner.council.consensusVerdict}`,
@@ -1784,10 +2152,10 @@ export class WarRoomController {
 
       let tradedCount = this.tradesInWindow.get(chrono.windowId) || 0;
       const bridge = this.bridge;
-      const entryClock = getChronometerState();
+      const entryClock = this.currentChronometer();
       const agentEnabled = LEARNING_AGENT.isEnabled();
       const isFreshQuote = (quotedAt?: number) =>
-        Boolean(quotedAt) && Date.now() - Number(quotedAt) <= 12_000;
+        Boolean(quotedAt) && Date.now() - Number(quotedAt) <= MAX_CACHE_USE_MS;
 
       // Build all distinct executable signals across EVERY quoted cell of EVERY market
       // so a single market with multiple profitable barrier/duration/direction/entry signals
@@ -1839,7 +2207,7 @@ export class WarRoomController {
             this.pushLog(
               'SKIP',
               'STALE_QUOTE',
-              `Skipped ${m.symbol} ${entry.cell.barrier} ${entry.cell.durationVal}${entry.cell.durationUnit}: ${entry.quote.proposalId ? `quote age ${quoteAgeMs}ms > 12000ms` : 'missing live proposalId'}.`,
+              `Skipped ${m.symbol} ${entry.cell.barrier} ${entry.cell.durationVal}${entry.cell.durationUnit}: ${entry.quote.proposalId ? `quote age ${quoteAgeMs}ms > 25000ms` : 'missing live proposalId'}.`,
               {
                 symbol: m.symbol,
                 windowId: chrono.windowId,
@@ -2072,12 +2440,13 @@ export class WarRoomController {
           existingOpen: existingOpenRefs,
           allowMarket: (sym) => canAutoTradeMarket(sym, livePolicy),
           shouldDeferMarginal: (c) =>
+            c.cell.durationSecEquiv <= 300 &&
             c.expectedEv < 0.05 &&
             chrono.remainingSec >= 95 &&
             shouldPreferLaterEntry(
               entriesByMarket.get(c.symbol) ?? [],
               entryClock.elapsedSec,
-              (sec) => getChronometerState(entryClock.windowId + sec).executionGateOpen
+              (sec) => getChronometerState(entryClock.windowId + sec, toggles).executionGateOpen
             ),
         });
 
@@ -2134,10 +2503,38 @@ export class WarRoomController {
         let executed = 0;
         const settlements = await Promise.allSettled(
           candidates.map(async (candidate) => {
+            let activeProposalId = candidate.quote.proposalId;
+            let activeAskPrice = candidate.quote.askPrice;
+            let activeSpot = candidate.cell.spot;
+            const quoteAge = candidate.quote.quotedAt ? Date.now() - candidate.quote.quotedAt : 0;
+
+            if (quoteAge > 9_000) {
+              const refreshed = await bridge.priceProposalMatrix({
+                symbol: candidate.cell.symbol,
+                stake: this.settings.stake,
+                barriers: [candidate.cell.barrier],
+                durations: [{ duration: candidate.quote.duration, durationUnit: candidate.quote.durationUnit }],
+                pairs: [
+                  {
+                    barrier: candidate.cell.barrier,
+                    duration: candidate.quote.duration,
+                    durationUnit: candidate.quote.durationUnit,
+                  },
+                ],
+                forceFresh: true,
+              });
+              const q = refreshed.find((x) => !x.error && x.proposalId && x.askPrice > 0 && x.payout > x.askPrice);
+              if (q) {
+                activeProposalId = q.proposalId;
+                activeAskPrice = q.askPrice;
+                activeSpot = q.spot || activeSpot;
+              }
+            }
+
             this.pushLog(
               'SIGNAL',
               'ORDER_SUBMIT',
-              `[${acctTag}] Submitting NOTOUCH buy on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, stake ${this.settings.stake.toFixed(2)}, ask ${candidate.quote.askPrice.toFixed(2)}, EV +${(candidate.expectedEv * 100).toFixed(1)}%).`,
+              `[${acctTag}] Submitting NOTOUCH buy on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, stake ${this.settings.stake.toFixed(2)}, ask ${activeAskPrice.toFixed(2)}, EV +${(candidate.expectedEv * 100).toFixed(1)}%).`,
               {
                 symbol: candidate.cell.symbol,
                 windowId: chrono.windowId,
@@ -2145,11 +2542,11 @@ export class WarRoomController {
               }
             );
             try {
-              return await bridge.buyContract(candidate.quote.proposalId, candidate.quote.askPrice, {
+              return await bridge.buyContract(activeProposalId, activeAskPrice, {
                 symbol: candidate.cell.symbol,
                 barrier: candidate.cell.barrier,
                 durationSec: candidate.cell.durationSecEquiv,
-                spot: candidate.cell.spot,
+                spot: activeSpot,
               });
             } catch (err) {
               const msg = err instanceof Error ? err.message : '';
@@ -2170,6 +2567,14 @@ export class WarRoomController {
                   stake: this.settings.stake,
                   barriers: [candidate.cell.barrier],
                   durations: [{ duration: candidate.quote.duration, durationUnit: candidate.quote.durationUnit }],
+                  pairs: [
+                    {
+                      barrier: candidate.cell.barrier,
+                      duration: candidate.quote.duration,
+                      durationUnit: candidate.quote.durationUnit,
+                    },
+                  ],
+                  forceFresh: true,
                 });
                 const q = fresh.find((x) => !x.error && x.proposalId && x.askPrice > 0 && x.payout > x.askPrice);
                 if (q) {

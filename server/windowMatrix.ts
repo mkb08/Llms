@@ -1,9 +1,30 @@
 export type WindowPhase =
   | 'RECON_MIN_0_2'
+  | 'FULL_5M_OPEN_0_60'
+  | 'FULL_5M_BUILD_60_120'
   | 'SNIPER_EARLY_120_180'
   | 'SNIPER_MID_180_240'
   | 'SNIPER_ULTRA_240_295'
+  | 'MULTI_WINDOW_OPEN'
   | 'SETTLEMENT_LOCK_295_300';
+
+export interface WindowToggleConfig {
+  allowLast3mWindow: boolean;
+  allowFull5mWindow: boolean;
+  allow15mWindow: boolean;
+  allow30mWindow: boolean;
+  allow1hWindow: boolean;
+  allow4hWindow: boolean;
+}
+
+export const DEFAULT_WINDOW_TOGGLES: WindowToggleConfig = {
+  allowLast3mWindow: true,
+  allowFull5mWindow: false,
+  allow15mWindow: false,
+  allow30mWindow: false,
+  allow1hWindow: false,
+  allow4hWindow: false,
+};
 
 export interface ChronometerState {
   windowId: number;
@@ -13,6 +34,9 @@ export interface ChronometerState {
   phase: WindowPhase;
   executionGateOpen: boolean;
   subWindowLabel: string;
+  full5mEnabled?: boolean;
+  windowToggles?: WindowToggleConfig;
+  activeWindowLabels?: string[];
 }
 
 export interface TickSample {
@@ -72,36 +96,200 @@ const WINDOW_SEC = 300;
 const RECON_END = 120;
 const MAX_KELLY_FRACTION = 0.025;
 
-export function getChronometerState(timestampSec?: number): ChronometerState {
+export function normalizeWindowToggles(
+  input?: Partial<WindowToggleConfig> | null,
+  fallbackFull5m = false
+): WindowToggleConfig {
+  return {
+    allowLast3mWindow:
+      typeof input?.allowLast3mWindow === 'boolean' ? input.allowLast3mWindow : true,
+    allowFull5mWindow:
+      typeof input?.allowFull5mWindow === 'boolean' ? input.allowFull5mWindow : fallbackFull5m,
+    allow15mWindow: Boolean(input?.allow15mWindow),
+    allow30mWindow: Boolean(input?.allow30mWindow),
+    allow1hWindow: Boolean(input?.allow1hWindow),
+    allow4hWindow: Boolean(input?.allow4hWindow),
+  };
+}
+
+export function hasExtendedWindows(toggles: WindowToggleConfig): boolean {
+  return Boolean(
+    toggles.allow15mWindow ||
+      toggles.allow30mWindow ||
+      toggles.allow1hWindow ||
+      toggles.allow4hWindow
+  );
+}
+
+export function anyWindowEnabled(toggles: WindowToggleConfig): boolean {
+  return Boolean(
+    toggles.allowLast3mWindow ||
+      toggles.allowFull5mWindow ||
+      hasExtendedWindows(toggles)
+  );
+}
+
+export function activeWindowLabels(toggles: WindowToggleConfig): string[] {
+  const labels: string[] = [];
+  if (toggles.allowLast3mWindow) labels.push('Last-3m');
+  if (toggles.allowFull5mWindow) labels.push('Full-5m');
+  if (toggles.allow15mWindow) labels.push('15m');
+  if (toggles.allow30mWindow) labels.push('30m');
+  if (toggles.allow1hWindow) labels.push('1h');
+  if (toggles.allow4hWindow) labels.push('4h+');
+  return labels;
+}
+
+export function isDurationAllowedByToggles(
+  durationSec: number,
+  chrono: ChronometerState,
+  togglesInput?: Partial<WindowToggleConfig> | null
+): { allowed: boolean; windowTag: string; reason: string } {
+  const toggles = normalizeWindowToggles(
+    togglesInput ?? chrono.windowToggles,
+    Boolean(chrono.full5mEnabled)
+  );
+  const elapsed = chrono.elapsedSec;
+  if (durationSec <= 240) {
+    if (elapsed >= 295) {
+      return { allowed: false, windowTag: 'LAST_3M', reason: '5m settlement lock (295–300s) active for <=4m contracts' };
+    }
+    if (elapsed < 120) {
+      if (toggles.allowFull5mWindow) {
+        return { allowed: true, windowTag: 'FULL_5M', reason: 'Full-5m window open for early 2m–4m horizon' };
+      }
+      return { allowed: false, windowTag: 'LAST_3M', reason: 'Full-5m toggle OFF during Min 0–2 recon (120s lock)' };
+    }
+    if (toggles.allowLast3mWindow || toggles.allowFull5mWindow) {
+      return { allowed: true, windowTag: 'LAST_3M', reason: 'Last-3m sniper / Full-5m gate open' };
+    }
+    return { allowed: false, windowTag: 'LAST_3M', reason: 'Last-3m & Full-5m window toggles are both OFF' };
+  }
+  if (durationSec <= 300) {
+    if (elapsed >= 295) {
+      return { allowed: false, windowTag: 'FULL_5M', reason: '5m settlement lock (295–300s) active for 5m contract' };
+    }
+    if (toggles.allowFull5mWindow) {
+      return { allowed: true, windowTag: 'FULL_5M', reason: 'Full-5m window open for 5m horizon' };
+    }
+    return { allowed: false, windowTag: 'FULL_5M', reason: 'Full-5m window toggle is OFF for 5m contracts' };
+  }
+  if (durationSec <= 900) {
+    return toggles.allow15mWindow
+      ? { allowed: true, windowTag: 'W15M', reason: '15-Min window toggle ON' }
+      : { allowed: false, windowTag: 'W15M', reason: '15-Min window toggle is OFF' };
+  }
+  if (durationSec <= 1800) {
+    return toggles.allow30mWindow
+      ? { allowed: true, windowTag: 'W30M', reason: '30-Min window toggle ON' }
+      : { allowed: false, windowTag: 'W30M', reason: '30-Min window toggle is OFF' };
+  }
+  if (durationSec <= 3600) {
+    return toggles.allow1hWindow
+      ? { allowed: true, windowTag: 'W1H', reason: '1-Hour window toggle ON' }
+      : { allowed: false, windowTag: 'W1H', reason: '1-Hour window toggle is OFF' };
+  }
+  return toggles.allow4hWindow
+    ? { allowed: true, windowTag: 'W4H', reason: '4-Hour+ extended window toggle ON' }
+    : { allowed: false, windowTag: 'W4H', reason: '4-Hour+ extended window toggle is OFF' };
+}
+
+export function getChronometerState(
+  timestampSec?: number,
+  options?: Partial<WindowToggleConfig>
+): ChronometerState {
   const now = timestampSec ?? Date.now() / 1000;
   const windowId = Math.floor(now / WINDOW_SEC) * WINDOW_SEC;
   const elapsed = now - windowId;
   const remaining = Math.max(0, WINDOW_SEC - elapsed);
+  const windowToggles = normalizeWindowToggles(options);
+  const full5mEnabled = windowToggles.allowFull5mWindow;
+  const extEnabled = hasExtendedWindows(windowToggles);
+  const labels = activeWindowLabels(windowToggles);
 
   let phase: WindowPhase;
   let executionGateOpen: boolean;
   let subWindowLabel: string;
 
   if (elapsed < RECON_END) {
-    phase = 'RECON_MIN_0_2';
-    executionGateOpen = false;
-    subWindowLabel = 'Minutes 0–2 Reconnaissance & Trap Mapping (Execution Locked)';
+    if (full5mEnabled) {
+      executionGateOpen = true;
+      if (elapsed < 60) {
+        phase = 'FULL_5M_OPEN_0_60';
+        subWindowLabel = `Full-5m Open [0s–60s] · Active: ${labels.join(' / ')}`;
+      } else {
+        phase = 'FULL_5M_BUILD_60_120';
+        subWindowLabel = `Full-5m Build [60s–120s] · Active: ${labels.join(' / ')}`;
+      }
+    } else if (extEnabled) {
+      phase = 'MULTI_WINDOW_OPEN';
+      executionGateOpen = true;
+      subWindowLabel = `Multi-Window Active [${labels.filter((l) => l !== 'Last-3m').join(' / ')}] · 5m Recon Collecting`;
+    } else {
+      phase = 'RECON_MIN_0_2';
+      executionGateOpen = false;
+      subWindowLabel = windowToggles.allowLast3mWindow
+        ? 'Minutes 0–2 Reconnaissance & Trap Mapping (Execution Locked)'
+        : 'All Execution Windows Turned Off (Standing By)';
+    }
   } else if (elapsed < 180) {
-    phase = 'SNIPER_EARLY_120_180';
-    executionGateOpen = true;
-    subWindowLabel = 'Early Last-3m [120s–180s] Post-Sweep Sniper Window';
+    if (windowToggles.allowLast3mWindow || full5mEnabled) {
+      phase = 'SNIPER_EARLY_120_180';
+      executionGateOpen = true;
+      subWindowLabel = extEnabled
+        ? `Early Last-3m [120s–180s] + Multi-Window (${labels.join(' / ')})`
+        : 'Early Last-3m [120s–180s] Post-Sweep Sniper Window';
+    } else if (extEnabled) {
+      phase = 'MULTI_WINDOW_OPEN';
+      executionGateOpen = true;
+      subWindowLabel = `Multi-Window Active (${labels.join(' / ')})`;
+    } else {
+      phase = 'RECON_MIN_0_2';
+      executionGateOpen = false;
+      subWindowLabel = 'All Execution Windows Turned Off';
+    }
   } else if (elapsed < 240) {
-    phase = 'SNIPER_MID_180_240';
-    executionGateOpen = true;
-    subWindowLabel = 'Mid Last-3m [180s–240s] Drift-Away Confirmation Window';
+    if (windowToggles.allowLast3mWindow || full5mEnabled) {
+      phase = 'SNIPER_MID_180_240';
+      executionGateOpen = true;
+      subWindowLabel = extEnabled
+        ? `Mid Last-3m [180s–240s] + Multi-Window (${labels.join(' / ')})`
+        : 'Mid Last-3m [180s–240s] Drift-Away Confirmation Window';
+    } else if (extEnabled) {
+      phase = 'MULTI_WINDOW_OPEN';
+      executionGateOpen = true;
+      subWindowLabel = `Multi-Window Active (${labels.join(' / ')})`;
+    } else {
+      phase = 'RECON_MIN_0_2';
+      executionGateOpen = false;
+      subWindowLabel = 'All Execution Windows Turned Off';
+    }
   } else if (elapsed < 295) {
-    phase = 'SNIPER_ULTRA_240_295';
-    executionGateOpen = true;
-    subWindowLabel = 'Ultra-Theta Crush [240s–295s] Exponential FPT Decay';
+    if (windowToggles.allowLast3mWindow || full5mEnabled) {
+      phase = 'SNIPER_ULTRA_240_295';
+      executionGateOpen = true;
+      subWindowLabel = extEnabled
+        ? `Ultra-Theta Crush [240s–295s] + Multi-Window (${labels.join(' / ')})`
+        : 'Ultra-Theta Crush [240s–295s] Exponential FPT Decay';
+    } else if (extEnabled) {
+      phase = 'MULTI_WINDOW_OPEN';
+      executionGateOpen = true;
+      subWindowLabel = `Multi-Window Active (${labels.join(' / ')})`;
+    } else {
+      phase = 'RECON_MIN_0_2';
+      executionGateOpen = false;
+      subWindowLabel = 'All Execution Windows Turned Off';
+    }
   } else {
-    phase = 'SETTLEMENT_LOCK_295_300';
-    executionGateOpen = false;
-    subWindowLabel = 'Settlement Buffer [295s–300s] New Entries Locked';
+    if (extEnabled) {
+      phase = 'MULTI_WINDOW_OPEN';
+      executionGateOpen = true;
+      subWindowLabel = `Multi-Window Open (${labels.filter((l) => l !== 'Last-3m' && l !== 'Full-5m').join(' / ')}) · 5m Buffer`;
+    } else {
+      phase = 'SETTLEMENT_LOCK_295_300';
+      executionGateOpen = false;
+      subWindowLabel = 'Settlement Buffer [295s–300s] New Entries Locked';
+    }
   }
 
   return {
@@ -112,6 +300,9 @@ export function getChronometerState(timestampSec?: number): ChronometerState {
     phase,
     executionGateOpen,
     subWindowLabel,
+    full5mEnabled,
+    windowToggles,
+    activeWindowLabels: labels,
   };
 }
 
@@ -179,7 +370,7 @@ export class ReconTracker {
 
     for (const k of this.ticks.keys()) {
       const wid = Number(k.split(':')[0]);
-      if (wid < chrono.windowId - 1200) {
+      if (wid < chrono.windowId - 14400) {
         this.ticks.delete(k);
       }
     }
@@ -339,6 +530,116 @@ export class ReconTracker {
       sweptLowExhaustion: sweptLow,
     };
   }
+
+  /**
+   * Window-rollover-safe Recon summary: when full-5m trading is active during
+   * early seconds of a brand-new window (< 10 ticks recorded yet), carry over
+   * volatility, trap range, and tick count baseline from the closing window
+   * so 0s-20s entries evaluate truthfully without zero-sigma degeneracy.
+   */
+  public summarizeWithCarryover(
+    symbol: string,
+    windowId?: number,
+    allowFull5mWindow = false
+  ): ReconSummary {
+    const wid = windowId ?? getChronometerState().windowId;
+    const cur = this.summarize(symbol, wid);
+    if (!allowFull5mWindow || cur.tickCount >= 10) {
+      return cur;
+    }
+    const prev = this.summarize(symbol, wid - WINDOW_SEC);
+    if (prev.tickCount < 6) {
+      return cur;
+    }
+    const sigmaRecon = cur.reconSigmaPerSqrtS > 1e-12 ? cur.reconSigmaPerSqrtS : prev.last3mSigmaPerSqrtS || prev.reconSigmaPerSqrtS;
+    const sigmaLast3m = cur.last3mSigmaPerSqrtS > 1e-12 ? cur.last3mSigmaPerSqrtS : prev.last3mSigmaPerSqrtS || prev.reconSigmaPerSqrtS;
+    const reconHigh = cur.tickCount > 0 ? Math.max(cur.reconHigh, prev.last3mHigh || prev.reconHigh) : prev.last3mHigh || prev.reconHigh;
+    const reconLow =
+      cur.tickCount > 0
+        ? Math.min(cur.reconLow, prev.last3mLow > 0 ? prev.last3mLow : prev.reconLow)
+        : prev.last3mLow > 0
+          ? prev.last3mLow
+          : prev.reconLow;
+    const reconRange = Math.max(0, reconHigh - reconLow);
+    const currentPrice = cur.currentPrice > 0 ? cur.currentPrice : prev.currentPrice;
+    return {
+      ...cur,
+      tickCount: Math.max(cur.tickCount, Math.min(6, prev.tickCount)),
+      openPrice: cur.openPrice > 0 ? cur.openPrice : prev.currentPrice,
+      currentPrice,
+      reconHigh,
+      reconLow,
+      reconRange: Number(reconRange.toFixed(6)),
+      last3mHigh: cur.last3mHigh > 0 ? cur.last3mHigh : reconHigh,
+      last3mLow: cur.last3mLow > 0 ? cur.last3mLow : reconLow,
+      reconSigmaPerSqrtS: sigmaRecon,
+      last3mSigmaPerSqrtS: sigmaLast3m,
+      volRatio: sigmaRecon > 1e-12 ? Number((sigmaLast3m / sigmaRecon).toFixed(4)) : prev.volRatio,
+      hurstExponent: cur.tickCount >= 16 ? cur.hurstExponent : prev.hurstExponent,
+      tickVelocity: cur.tickCount >= 2 ? cur.tickVelocity : prev.tickVelocity,
+      driftPerSec: cur.tickCount >= 3 ? cur.driftPerSec : prev.driftPerSec,
+    };
+  }
+
+  /**
+   * Horizon-aware recon summary: blends volatility and structural range across trailing
+   * 5m windows matching longer contract horizons (15m, 30m, 1h, 4h) while preserving
+   * fast tick-level responsiveness for 2m-5m contracts.
+   */
+  public summarizeForHorizon(
+    symbol: string,
+    windowId: number,
+    durationSec: number,
+    useCarryover = false
+  ): ReconSummary {
+    const base = this.summarizeWithCarryover(symbol, windowId, useCarryover || durationSec > 300);
+    if (durationSec <= 300) return base;
+
+    const windowsBack = Math.max(2, Math.min(48, Math.ceil(durationSec / WINDOW_SEC)));
+    const combined: TickSample[] = [];
+    for (let i = windowsBack - 1; i >= 0; i--) {
+      const wTicks = this.ticks.get(`${windowId - i * WINDOW_SEC}:${symbol}`);
+      if (wTicks && wTicks.length > 0) combined.push(...wTicks);
+    }
+    if (combined.length < 10) return base;
+
+    const horizonSigma = this.calcSigma(combined);
+    let hHigh = -Infinity;
+    let hLow = Infinity;
+    const tailPrices: number[] = [];
+    for (let i = 0; i < combined.length; i++) {
+      const q = combined[i].quote;
+      if (q > hHigh) hHigh = q;
+      if (q < hLow) hLow = q;
+      if (i >= combined.length - 128) tailPrices.push(q);
+    }
+    const dtSpan = Math.max(1, combined[combined.length - 1].epoch - combined[0].epoch);
+    const horizonDrift = (combined[combined.length - 1].quote - combined[0].quote) / dtSpan;
+    const blendedSigma =
+      base.last3mSigmaPerSqrtS > 1e-12 && horizonSigma > 1e-12
+        ? 0.45 * base.last3mSigmaPerSqrtS + 0.55 * horizonSigma
+        : horizonSigma || base.last3mSigmaPerSqrtS;
+    const blendedDrift = 0.5 * base.driftPerSec + 0.5 * horizonDrift;
+
+    return {
+      ...base,
+      tickCount: Math.max(base.tickCount, combined.length),
+      reconHigh: Number.isFinite(hHigh) ? Math.max(base.reconHigh, hHigh) : base.reconHigh,
+      reconLow: Number.isFinite(hLow) ? Math.min(base.reconLow || hLow, hLow) : base.reconLow,
+      reconRange:
+        Number.isFinite(hHigh) && Number.isFinite(hLow)
+          ? Number(Math.max(base.reconRange, hHigh - hLow).toFixed(6))
+          : base.reconRange,
+      reconSigmaPerSqrtS: blendedSigma > 0 ? blendedSigma : base.reconSigmaPerSqrtS,
+      last3mSigmaPerSqrtS: blendedSigma > 0 ? blendedSigma : base.last3mSigmaPerSqrtS,
+      volRatio:
+        horizonSigma > 1e-12 && base.last3mSigmaPerSqrtS > 1e-12
+          ? Number((base.last3mSigmaPerSqrtS / horizonSigma).toFixed(4))
+          : base.volRatio,
+      driftPerSec: blendedDrift,
+      hurstExponent: tailPrices.length >= 16 ? this.calcHurst(tailPrices) : base.hurstExponent,
+    };
+  }
 }
 
 export function durationToSeconds(duration: number, unit: string): number {
@@ -383,8 +684,13 @@ export function evaluateMatrixCell(params: {
   let archetypeTag = 'STRUCTURAL_RANGE_SHIELD';
   if (direction === 'UPPER' && recon.sweptHighExhaustion) archetypeTag = 'POST_SWEEP_EXHAUSTION';
   else if (direction === 'LOWER' && recon.sweptLowExhaustion) archetypeTag = 'POST_SWEEP_EXHAUSTION';
-  else if (recon.volRatio < 0.85 && chrono.elapsedSec >= 240) archetypeTag = 'THETA_CRUSH';
+  else if (recon.volRatio < 0.85 && chrono.elapsedSec >= 240 && durSec <= 300) archetypeTag = 'THETA_CRUSH';
+  else if (durSec >= 7200) archetypeTag = 'MULTI_WINDOW_4H_EXTENDED';
+  else if (durSec >= 2400) archetypeTag = 'MULTI_WINDOW_1H_SWING';
+  else if (durSec >= 1200) archetypeTag = 'MULTI_WINDOW_30M_RANGE';
+  else if (durSec >= 600) archetypeTag = 'MULTI_WINDOW_15M_TREND';
   else if (driftAway > 0) archetypeTag = 'UNILATERAL_DRIFT_AWAY';
+  else if (chrono.full5mEnabled && chrono.elapsedSec < 120) archetypeTag = 'FULL_5M_EARLY_ENTRY';
 
   const score = evPerDollar * 100 + (blended - breakEven) * 50 + (1 - recon.volRatio) * 5;
 

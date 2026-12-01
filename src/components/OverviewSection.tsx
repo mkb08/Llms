@@ -1,15 +1,29 @@
 import { useEffect, useState } from 'react';
 import { ArrowUpRight, CheckCircle2, Clock, Layers, ShieldAlert } from 'lucide-react';
 import { PHASE_ROADMAP, PROJECT_FILE_TREE } from '../data/learningCouncilData';
-import { DerivSessionSnapshot, WorkspaceTab } from '../types/syndicate';
+import {
+  DEFAULT_WINDOW_TOGGLES,
+  DerivSessionSnapshot,
+  WindowToggleConfig,
+  WorkspaceTab,
+} from '../types/syndicate';
+import { WindowTogglesBar } from './WindowTogglesBar';
 
 interface OverviewSectionProps {
   snapshot: DerivSessionSnapshot | null;
+  windowToggles?: WindowToggleConfig;
+  onUpdateWindowToggles?: (patch: Partial<WindowToggleConfig>) => Promise<void> | void;
   onNavigate: (tab: WorkspaceTab) => void;
 }
 
-export function OverviewSection({ snapshot, onNavigate }: OverviewSectionProps) {
+export function OverviewSection({
+  snapshot,
+  windowToggles = DEFAULT_WINDOW_TOGGLES,
+  onUpdateWindowToggles,
+  onNavigate,
+}: OverviewSectionProps) {
   const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+  const [toggleBusy, setToggleBusy] = useState(false);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -18,17 +32,65 @@ export function OverviewSection({ snapshot, onNavigate }: OverviewSectionProps) 
     return () => clearInterval(timer);
   }, []);
 
+  const allowFull5m = windowToggles.allowFull5mWindow;
+  const allowLast3m = windowToggles.allowLast3mWindow;
+  const hasExtended =
+    windowToggles.allow15mWindow ||
+    windowToggles.allow30mWindow ||
+    windowToggles.allow1hWindow ||
+    windowToggles.allow4hWindow;
+
+  const activeList: string[] = [];
+  if (allowLast3m) activeList.push('Last-3m');
+  if (allowFull5m) activeList.push('Full-5m');
+  if (windowToggles.allow15mWindow) activeList.push('15m');
+  if (windowToggles.allow30mWindow) activeList.push('30m');
+  if (windowToggles.allow1hWindow) activeList.push('1h');
+  if (windowToggles.allow4hWindow) activeList.push('4h+');
+
   const elapsed = nowSec % 300;
   const remaining = 300 - elapsed;
-  const isSniperZone = elapsed >= 120;
-  const subWindow =
-    elapsed < 120
-      ? 'Minutes 0–2 · Reconnaissance & Trap Mapping'
-      : elapsed < 180
-        ? 'Early Last-3m (120s–180s) · Post-Sweep Hunt'
-        : elapsed < 240
-          ? 'Mid Last-3m (180s–240s) · Drift-Away Confirmation'
-          : 'Ultra-Theta Crush (240s–300s) · Exponential FPT Decay';
+  const isSettlementLock = elapsed >= 295 && !hasExtended;
+  const isGateOpen =
+    elapsed >= 295
+      ? hasExtended
+      : elapsed < 120
+        ? allowFull5m || hasExtended
+        : allowLast3m || allowFull5m || hasExtended;
+
+  const subWindow = elapsed >= 295
+    ? hasExtended
+      ? `Multi-Window Active (${activeList.filter((l) => l !== 'Last-3m' && l !== 'Full-5m').join(' / ')}) · 5m Settlement Buffer`
+      : 'Settlement Buffer [295s–300s] · New Entries Locked'
+    : elapsed < 120
+      ? allowFull5m
+        ? elapsed < 60
+          ? `Full-5m Open [0s–60s] · Active: ${activeList.join(' / ')}`
+          : `Full-5m Build [60s–120s] · Active: ${activeList.join(' / ')}`
+        : hasExtended
+          ? `Multi-Window Active [${activeList.filter((l) => l !== 'Last-3m').join(' / ')}] · 5m Recon Collecting`
+          : allowLast3m
+            ? 'Minutes 0–2 · Reconnaissance & Trap Mapping'
+            : 'All Execution Windows Turned Off'
+      : allowLast3m || allowFull5m
+        ? elapsed < 180
+          ? `Early Last-3m (120s–180s)${hasExtended ? ` + ${activeList.join(' / ')}` : ' · Post-Sweep Hunt'}`
+          : elapsed < 240
+            ? `Mid Last-3m (180s–240s)${hasExtended ? ` + ${activeList.join(' / ')}` : ' · Drift-Away Confirmation'}`
+            : `Ultra-Theta Crush (240s–295s)${hasExtended ? ` + ${activeList.join(' / ')}` : ' · Exponential FPT Decay'}`
+        : hasExtended
+          ? `Multi-Window Active (${activeList.join(' / ')})`
+          : 'All Execution Windows Turned Off';
+
+  const handleToggleChange = async (patch: Partial<WindowToggleConfig>) => {
+    if (!onUpdateWindowToggles) return;
+    setToggleBusy(true);
+    try {
+      await onUpdateWindowToggles(patch);
+    } finally {
+      setToggleBusy(false);
+    }
+  };
 
   const windowStartEpoch = nowSec - elapsed;
   const windowEndEpoch = windowStartEpoch + 300;
@@ -81,7 +143,7 @@ export function OverviewSection({ snapshot, onNavigate }: OverviewSectionProps) 
                 <div className="text-xs text-slate-500 dark:text-slate-400">Elapsed / Remaining</div>
                 <div className="text-2xl font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-50">
                   {String(elapsed).padStart(3, '0')}s <span className="text-slate-400">/</span>{' '}
-                  <span className={isSniperZone ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                  <span className={isGateOpen ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
                     {String(remaining).padStart(3, '0')}s
                   </span>
                 </div>
@@ -90,12 +152,22 @@ export function OverviewSection({ snapshot, onNavigate }: OverviewSectionProps) 
                 <div className="text-xs text-slate-500 dark:text-slate-400">Gate State</div>
                 <div
                   className={`text-sm font-semibold ${
-                    isSniperZone
+                    isGateOpen
                       ? 'text-emerald-600 dark:text-emerald-400'
                       : 'text-amber-600 dark:text-amber-400'
                   }`}
                 >
-                  {isSniperZone ? 'SNIPER ZONE OPEN' : 'RECON LOCKED'}
+                  {isGateOpen
+                    ? elapsed < 120 && allowFull5m
+                      ? 'FULL-5M OPEN'
+                      : (elapsed < 120 || elapsed >= 295 || (!allowLast3m && !allowFull5m)) && hasExtended
+                        ? 'MULTI-WINDOW OPEN'
+                        : 'SNIPER ZONE OPEN'
+                    : isSettlementLock
+                      ? 'SETTLEMENT LOCK'
+                      : activeList.length === 0
+                        ? 'WINDOWS OFF'
+                        : 'RECON LOCKED'}
                 </div>
               </div>
             </div>
@@ -103,19 +175,21 @@ export function OverviewSection({ snapshot, onNavigate }: OverviewSectionProps) 
             {/* Progress Bar across 0-120s Recon vs 120-300s Sniper */}
             <div className="space-y-1.5">
               <div className="relative h-2 w-full rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className="absolute inset-y-0 left-0 bg-amber-500/40 border-r border-amber-500"
-                  style={{ width: '40%' }}
-                />
+                {!allowFull5m && !hasExtended && (
+                  <div
+                    className="absolute inset-y-0 left-0 bg-amber-500/40 border-r border-amber-500"
+                    style={{ width: '40%' }}
+                  />
+                )}
                 <div
                   className={`absolute inset-y-0 left-0 transition-all duration-300 ${
-                    isSniperZone ? 'bg-emerald-600 dark:bg-emerald-500' : 'bg-amber-600 dark:bg-amber-500'
+                    isGateOpen ? 'bg-emerald-600 dark:bg-emerald-500' : 'bg-amber-600 dark:bg-amber-500'
                   }`}
                   style={{ width: `${(elapsed / 300) * 100}%` }}
                 />
               </div>
               <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                <span>0s Recon</span>
+                <span>{allowFull5m ? '0s Full-5m' : hasExtended ? '0s Multi' : '0s Recon'}</span>
                 <span>120s Gate</span>
                 <span>240s Ultra</span>
                 <span>300s Close</span>
@@ -127,6 +201,17 @@ export function OverviewSection({ snapshot, onNavigate }: OverviewSectionProps) 
             </div>
           </div>
         </div>
+
+        {onUpdateWindowToggles && (
+          <div className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-800">
+            <WindowTogglesBar
+              compact
+              toggles={windowToggles}
+              busy={toggleBusy}
+              onChange={handleToggleChange}
+            />
+          </div>
+        )}
       </section>
 
       {/* 4-Column Quantitative KPI / Doctrine Strip */}

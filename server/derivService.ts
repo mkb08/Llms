@@ -222,6 +222,10 @@ export class DerivSessionBridge {
   private lastPortfolioSyncAt = 0;
   private consecutivePingFailures = 0;
   private autoReconnect = false;
+  private proposalTimestamps: number[] = [];
+  private proposalCooldownUntil = 0;
+  private consecutiveRateLimits = 0;
+  private proposalCache = new Map<string, ProposalQuote>();
 
   private appIdExplicit = false;
 
@@ -247,6 +251,23 @@ export class DerivSessionBridge {
 
   public setAutoReconnect(enabled: boolean): void {
     this.autoReconnect = Boolean(enabled);
+  }
+
+  public getProposalRateLimitStatus(): {
+    limited: boolean;
+    remainingSec: number;
+    callsLastMin: number;
+    budgetPerMin: number;
+  } {
+    const now = Date.now();
+    this.proposalTimestamps = this.proposalTimestamps.filter((ts) => now - ts < 60_000);
+    const remMs = Math.max(0, this.proposalCooldownUntil - now);
+    return {
+      limited: remMs > 0 || this.proposalTimestamps.length >= 20,
+      remainingSec: Math.ceil(remMs / 1000),
+      callsLastMin: this.proposalTimestamps.length,
+      budgetPerMin: 20,
+    };
   }
 
   public subscribeListener(listener: SessionEventListener): () => void {
@@ -1114,26 +1135,107 @@ export class DerivSessionBridge {
     stake: number;
     barriers: string[];
     durations: { duration: number; durationUnit: string }[];
+    pairs?: { barrier: string; duration: number; durationUnit: string }[];
+    forceFresh?: boolean;
   }): Promise<ProposalQuote[]> {
     const currency = this.activeLoginid ? this.accounts.get(this.activeLoginid)?.currency || 'USD' : 'USD';
+    const stakeNorm = Number(params.stake.toFixed(2));
     const tasks: { barrier: string; duration: number; durationUnit: string }[] = [];
-    for (const d of params.durations) {
-      for (const b of params.barriers) {
-        tasks.push({ barrier: b, duration: d.duration, durationUnit: d.durationUnit });
+    if (Array.isArray(params.pairs) && params.pairs.length > 0) {
+      for (const pair of params.pairs) {
+        tasks.push({ barrier: pair.barrier, duration: pair.duration, durationUnit: pair.durationUnit });
+      }
+    } else {
+      for (const d of params.durations) {
+        for (const b of params.barriers) {
+          tasks.push({ barrier: b, duration: d.duration, durationUnit: d.durationUnit });
+        }
       }
     }
 
+    const now = Date.now();
+    this.proposalTimestamps = this.proposalTimestamps.filter((ts) => now - ts < 60_000);
+    const cacheTtlMs = params.forceFresh ? 2000 : 10_000;
     const results: ProposalQuote[] = [];
-    const chunkSize = 16;
-    for (let i = 0; i < tasks.length; i += chunkSize) {
-      const slice = tasks.slice(i, i + chunkSize);
+    const pendingTasks: { barrier: string; duration: number; durationUnit: string; cacheKey: string }[] = [];
+
+    for (const cell of tasks) {
+      const cacheKey = `${currency}:${params.symbol}:${stakeNorm}:${cell.duration}${cell.durationUnit}:${cell.barrier}`;
+      const cached = this.proposalCache.get(cacheKey);
+      if (cached && cached.quotedAt && now - cached.quotedAt <= cacheTtlMs && cached.proposalId) {
+        results.push(cached);
+      } else {
+        pendingTasks.push({ ...cell, cacheKey });
+      }
+    }
+
+    if (pendingTasks.length === 0) {
+      return results;
+    }
+
+    if (now < this.proposalCooldownUntil) {
+      const remSec = Math.max(1, Math.ceil((this.proposalCooldownUntil - now) / 1000));
+      if (results.length > 0) return results;
+      return [
+        {
+          proposalId: '',
+          symbol: params.symbol,
+          barrier: pendingTasks[0].barrier,
+          duration: pendingTasks[0].duration,
+          durationUnit: pendingTasks[0].durationUnit,
+          askPrice: 0,
+          payout: 0,
+          netProfit: 0,
+          yieldPct: 0,
+          breakEvenWinProb: 1,
+          spot: 0,
+          longcode: '',
+          error: `Proposal rate-limit cooldown (${remSec}s left — letting Deriv bucket recover)`,
+        },
+      ];
+    }
+
+    const maxBudget = params.forceFresh ? 26 : 20;
+    const availableBudget = Math.max(0, maxBudget - this.proposalTimestamps.length);
+    if (availableBudget === 0) {
+      if (results.length > 0) return results;
+      return [
+        {
+          proposalId: '',
+          symbol: params.symbol,
+          barrier: pendingTasks[0].barrier,
+          duration: pendingTasks[0].duration,
+          durationUnit: pendingTasks[0].durationUnit,
+          askPrice: 0,
+          payout: 0,
+          netProfit: 0,
+          yieldPct: 0,
+          breakEvenWinProb: 1,
+          spot: 0,
+          longcode: '',
+          error: `Local proposal throttle (${this.proposalTimestamps.length}/${maxBudget} calls/min) preventing Deriv RateLimit`,
+        },
+      ];
+    }
+
+    const throttledTasks = pendingTasks.slice(0, availableBudget);
+    const chunkSize = 4;
+    let rateLimitHit = false;
+
+    for (let i = 0; i < throttledTasks.length; i += chunkSize) {
+      if (rateLimitHit) break;
+      const slice = throttledTasks.slice(i, i + chunkSize);
+      const reqNow = Date.now();
+      for (let k = 0; k < slice.length; k++) {
+        this.proposalTimestamps.push(reqNow);
+      }
       const quotes = await Promise.all(
         slice.map(async (cell): Promise<ProposalQuote> => {
           try {
             const res = await this.request(
               {
                 proposal: 1,
-                amount: Number(params.stake.toFixed(2)),
+                amount: stakeNorm,
                 basis: 'stake',
                 contract_type: 'NOTOUCH',
                 currency,
@@ -1147,7 +1249,8 @@ export class DerivSessionBridge {
             const p = res.proposal as Record<string, unknown>;
             const ask = Number(p.ask_price);
             const payout = Number(p.payout);
-            return {
+            this.consecutiveRateLimits = 0;
+            const quote: ProposalQuote = {
               proposalId: String(p.id),
               symbol: params.symbol,
               barrier: cell.barrier,
@@ -1162,7 +1265,13 @@ export class DerivSessionBridge {
               longcode: String(p.longcode || ''),
               quotedAt: Date.now(),
             };
+            this.proposalCache.set(cell.cacheKey, quote);
+            return quote;
           } catch (err) {
+            const errMsg = err instanceof Error ? err.message : 'Proposal failed';
+            if (/RateLimit|TooManyRequests|rate limit/i.test(errMsg)) {
+              rateLimitHit = true;
+            }
             return {
               proposalId: '',
               symbol: params.symbol,
@@ -1176,13 +1285,27 @@ export class DerivSessionBridge {
               breakEvenWinProb: 1,
               spot: 0,
               longcode: '',
-              error: err instanceof Error ? err.message : 'Proposal failed',
+              error: errMsg,
             };
           }
         })
       );
       results.push(...quotes);
     }
+
+    if (rateLimitHit) {
+      this.consecutiveRateLimits += 1;
+      const cooldownMs = Math.min(60_000, 22_000 + (this.consecutiveRateLimits - 1) * 15_000);
+      this.proposalCooldownUntil = Date.now() + cooldownMs;
+    }
+
+    if (this.proposalCache.size > 400) {
+      const cutoff = Date.now() - 25_000;
+      for (const [k, q] of this.proposalCache.entries()) {
+        if (!q.quotedAt || q.quotedAt < cutoff) this.proposalCache.delete(k);
+      }
+    }
+
     return results;
   }
 
