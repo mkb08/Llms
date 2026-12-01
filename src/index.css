@@ -8,6 +8,10 @@
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
   }
 
+  html, body {
+    overflow-anchor: none;
+  }
+
   body {
     font-family: var(--font-body);
   }

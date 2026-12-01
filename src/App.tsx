@@ -27,6 +27,8 @@ const DeploymentSection = lazy(() =>
   import('./components/DeploymentSection').then((m) => ({ default: m.DeploymentSection }))
 );
 
+const SAVED_SESSION_KEY = 'notouch_deriv_session_id';
+
 const NAV_ITEMS: { id: WorkspaceTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'warroom', label: 'War Room' },
@@ -40,7 +42,31 @@ export default function App() {
   const [warRoomSubTab, setWarRoomSubTab] = useState<'live' | 'matrix'>('live');
   const [councilSubTab, setCouncilSubTab] = useState<'council' | 'brain'>('council');
   const [darkMode, setDarkMode] = useState(false);
-  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionId, setSessionIdState] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(SAVED_SESSION_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const setSessionId = useCallback((sid: string | null) => {
+    setSessionIdState(sid);
+    try {
+      if (sid) {
+        localStorage.setItem(SAVED_SESSION_KEY, sid);
+      } else {
+        localStorage.removeItem(SAVED_SESSION_KEY);
+      }
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, []);
+  const handleLogout = useCallback(() => {
+    setSessionId(null);
+    setSnapshot(null);
+    setLiveWarRoomState(null);
+    setLiveTicks({});
+  }, [setSessionId]);
   const [snapshot, setSnapshot] = useState<DerivSessionSnapshot | null>(null);
   const [liveWarRoomState, setLiveWarRoomState] = useState<WarRoomStateSnapshot | null>(null);
   const [liveTicks, setLiveTicks] = useState<Record<string, TickFrame>>({});
@@ -224,9 +250,14 @@ export default function App() {
         const res = await fetch('/api/deriv/snapshot', {
           headers: { Authorization: `Bearer ${sessionId}` },
         });
-        if (!cancelled && res.ok) {
-          const data = (await res.json()) as DerivSessionSnapshot;
-          setSnapshot(data);
+        if (!cancelled) {
+          if (res.status === 401) {
+            setSessionId(null);
+            setSnapshot(null);
+          } else if (res.ok) {
+            const data = (await res.json()) as DerivSessionSnapshot;
+            setSnapshot(data);
+          }
         }
       } catch {
         // Ignore transient network hiccup
@@ -279,7 +310,7 @@ export default function App() {
             })}
           </nav>
 
-          <div className="shrink-0">
+          <div className="shrink-0 flex items-center gap-2">
             <button
               type="button"
               onClick={() => setActiveTab('deriv')}
@@ -287,6 +318,15 @@ export default function App() {
             >
               {primaryCtaLabel}
             </button>
+            {sessionId && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="px-2.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Log Out
+              </button>
+            )}
           </div>
         </div>
 
