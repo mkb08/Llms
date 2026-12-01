@@ -1,5 +1,5 @@
 import { canAutoTradeMarket, getMarketPolicy, getMarketRankings, getSelectedMarketUniverse, shouldPreferLaterEntry } from './marketPolicy.ts';
-import { DerivSessionBridge } from './derivService.ts';
+import { DerivSessionBridge, SESSION_MANAGER } from './derivService.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
 import { evaluateAll20Agents, type AgentVote } from './agentsNotouch.ts';
@@ -7,7 +7,7 @@ import { type AgentDecision, LEARNING_AGENT } from './learningAgent.ts';
 import { MATRIX_LAB, type ActiveShadowTarget } from './matrixLab.ts';
 import { TRADE_LEDGER } from './tradeLedger.ts';
 import { LEARNING_ORCHESTRATOR } from './learningOrchestrator.ts';
-import { runWithAccount } from './accountScope.ts';
+import { SYSTEM_SCOPE, currentAccount, runWithAccount, stickyScope } from './accountScope.ts';
 import { PATTERN_LAB } from './patternLab.ts';
 import {
   DEFAULT_MAX_OPEN_POSITIONS,
@@ -37,6 +37,18 @@ export interface WarRoomSettings {
   maxTradesPerWindow: number;
   takeProfitRatio: number;
   rescueDistanceRatio: number;
+}
+
+export const RUN_STATE_KEY = 'war_room_run_state';
+
+export interface PersistedRunState {
+  mode: WarRoomMode;
+  symbol: string;
+  autoSelectMarket: boolean;
+  takeProfitRatio: number;
+  rescueDistanceRatio: number;
+  stoppedByUser: boolean;
+  updatedAt: number;
 }
 
 export interface StrictSettingsSnapshot {
@@ -385,6 +397,9 @@ export class WarRoomController {
   };
   private strictSettingsSavedAt: number | null = null;
   private timer: NodeJS.Timeout | null = null;
+  private loopActive = false;
+  private fastTriggerTimer: NodeJS.Timeout | null = null;
+  private lastCycleCompletedAt = 0;
   private cycleBusy = false;
   private latestMatrix: MatrixCellEvaluation[] = [];
   private latestVotes: AgentVote[] = [];
@@ -397,18 +412,41 @@ export class WarRoomController {
   private scanCursor = 0;
   private lastRankBySymbol = new Map<string, MarketCandidateRank>();
   private cachedBarriers = new Map<string, { barriers: string[]; minSec: number; fetchedAt: number }>();
+  private barrierInFlight = new Map<string, Promise<{ barriers: string[]; minSec: number }>>();
+  private cachedRankings: { data: ReturnType<typeof getMarketRankings>; fetchedAt: number; scope: string } | null = null;
+  private lastStreamedKey = '';
+  private lastStreamSyncAt = 0;
   private subscribers = new Set<(state: WarRoomStateSnapshot) => void>();
 
   private lastLoadedScope: string | null = null;
   private onRunStarted?: () => void;
+  private onStateChanged?: () => void;
 
-  constructor(bridge: DerivSessionBridge | null, onRunStarted?: () => void) {
+  constructor(bridge: DerivSessionBridge | null, onRunStarted?: () => void, onStateChanged?: () => void) {
     this.bridge = bridge;
     this.onRunStarted = onRunStarted;
+    this.onStateChanged = onStateChanged;
     if (this.bridge) {
       ensureBridgeTickIngestion(this.bridge);
       this.bridge.subscribeListener((ev) => {
-        if (ev.type === 'proposal_open_contract' && ev.data && typeof ev.data === 'object') {
+        if (ev.type === 'tick') {
+          if (this.settings.mode === 'AUTONOMOUS' && !this.cycleBusy && !this.fastTriggerTimer) {
+            const chronoNow = getChronometerState();
+            if (chronoNow.executionGateOpen && Date.now() - this.lastCycleCompletedAt >= 350) {
+              const openNow = this.bridge?.getSnapshot().openContracts.length ?? 0;
+              const slotsNow = computeExecutableSlots(this.settings.maxOpenPositions, openNow);
+              if (slotsNow > 0) {
+                this.fastTriggerTimer = setTimeout(() => {
+                  this.fastTriggerTimer = null;
+                  if (this.settings.mode === 'AUTONOMOUS' && !this.cycleBusy) {
+                    void this.runSingleCycle(false);
+                  }
+                }, 10);
+                this.fastTriggerTimer.unref();
+              }
+            }
+          }
+        } else if (ev.type === 'proposal_open_contract' && ev.data && typeof ev.data === 'object') {
           const poc = ev.data as Record<string, unknown>;
           const isSold = Number(poc.is_sold ?? 0) === 1 || (poc.status !== undefined && poc.status !== 'open');
           if (isSold) {
@@ -424,10 +462,15 @@ export class WarRoomController {
           (ev.data as { connected?: boolean }).connected === true
         ) {
           this.reloadStrictSettingsIfScopeChanged();
+          this.lastStreamedKey = '';
           if (this.settings.mode !== 'STANDBY') {
             void this.ensureMarketStreams().catch(() => undefined);
+            this.prewarmAllSelectedBarriers();
           }
+          this.onStateChanged?.();
           this.emitState();
+        } else if (ev.type === 'connection') {
+          this.onStateChanged?.();
         } else if (ev.type === 'snapshot') {
           this.reloadStrictSettingsIfScopeChanged();
           this.emitState();
@@ -437,8 +480,12 @@ export class WarRoomController {
     this.reloadStrictSettings();
   }
 
+  public isBridgeConnected(): boolean {
+    return Boolean(this.bridge && this.bridge.getSnapshot().connected && this.bridge.getActiveLoginid());
+  }
+
   private reloadStrictSettingsIfScopeChanged(): void {
-    const scope = this.scopeAccount() ?? '__system__';
+    const scope = this.scopeAccount();
     if (scope !== this.lastLoadedScope) {
       this.reloadStrictSettings();
     }
@@ -472,16 +519,72 @@ export class WarRoomController {
     });
   }
 
+  private persistRunState(stoppedByUser: boolean): void {
+    const payload: PersistedRunState = {
+      mode: this.settings.mode,
+      symbol: this.settings.symbol,
+      autoSelectMarket: this.settings.autoSelectMarket,
+      takeProfitRatio: this.settings.takeProfitRatio,
+      rescueDistanceRatio: this.settings.rescueDistanceRatio,
+      stoppedByUser,
+      updatedAt: Date.now(),
+    };
+    DATA_COLLECTOR.saveSystemSetting(RUN_STATE_KEY, payload);
+  }
+
+  /** Restores previously active War Room mode on boot/reconnect unless explicitly stopped by user. */
+  public restorePersistedRunState(): boolean {
+    return runWithAccount(this.scopeAccount(), () => {
+      const saved = DATA_COLLECTOR.loadSystemSetting<Partial<PersistedRunState>>(RUN_STATE_KEY);
+      if (!saved || saved.stoppedByUser === true || !saved.mode || saved.mode === 'STANDBY') {
+        return false;
+      }
+      if (typeof saved.symbol === 'string' && /^[A-Za-z0-9_.-]{2,32}$/.test(saved.symbol.trim())) {
+        this.settings.symbol = saved.symbol.trim();
+      }
+      if (typeof saved.autoSelectMarket === 'boolean') {
+        this.settings.autoSelectMarket = saved.autoSelectMarket;
+      }
+      if (typeof saved.takeProfitRatio === 'number' && saved.takeProfitRatio >= 0.03 && saved.takeProfitRatio <= 0.95) {
+        this.settings.takeProfitRatio = saved.takeProfitRatio;
+      }
+      if (typeof saved.rescueDistanceRatio === 'number' && saved.rescueDistanceRatio >= 0.05 && saved.rescueDistanceRatio <= 0.6) {
+        this.settings.rescueDistanceRatio = saved.rescueDistanceRatio;
+      }
+
+      const targetMode: WarRoomMode = this.bridge
+        ? saved.mode === 'AUTONOMOUS'
+          ? 'AUTONOMOUS'
+          : 'SHADOW'
+        : 'SHADOW';
+      this.settings.mode = targetMode;
+      this.lastStreamedKey = '';
+      if (this.bridge) {
+        void this.ensureMarketStreams().catch(() => undefined);
+        this.prewarmAllSelectedBarriers();
+      }
+      this.onRunStarted?.();
+      this.startLoop();
+      this.onStateChanged?.();
+      this.emitState();
+      return true;
+    });
+  }
+
   /** Re-reads saved strict settings (used after cloud DB hydration on server boot or account switch). */
   public reloadStrictSettings(): void {
     const scope = this.scopeAccount();
-    this.lastLoadedScope = scope ?? '__system__';
+    this.lastLoadedScope = scope;
     runWithAccount(scope, () => this.loadPersistedStrictSettings());
   }
 
-  /** The Deriv account this controller trades for (null → shared system scope). */
-  private scopeAccount(): string | null {
-    return this.bridge?.getActiveLoginid() ?? null;
+  /** The Deriv account this controller trades for (falls back to ALS / sticky scope). */
+  private scopeAccount(): string {
+    const bridgeAcct = this.bridge?.getActiveLoginid();
+    if (bridgeAcct) return bridgeAcct;
+    const ctx = currentAccount();
+    if (ctx !== SYSTEM_SCOPE) return ctx;
+    return stickyScope();
   }
 
   private getStrictSettingsSnapshot(): StrictSettingsSnapshot {
@@ -583,8 +686,16 @@ export class WarRoomController {
         this.settings.mode !== 'STANDBY'
           ? Array.from(new Set([...selectedMarkets, ...getMarketPolicy().autoTradeMarkets]))
           : selectedMarkets;
+      const key = streamMarkets.join(',');
+      if (key === this.lastStreamedKey && Date.now() - this.lastStreamSyncAt < 45_000) {
+        return selectedMarkets;
+      }
+      this.lastStreamedKey = key;
+      this.lastStreamSyncAt = Date.now();
       // Also forgets old streams when the saved selection changes or becomes empty.
-      await this.bridge.subscribeMultipleTicks(streamMarkets, 70).catch(() => undefined);
+      await this.bridge.subscribeMultipleTicks(streamMarkets, 70).catch(() => {
+        this.lastStreamedKey = '';
+      });
     }
     return selectedMarkets;
   }
@@ -598,9 +709,13 @@ export class WarRoomController {
     this.marketRankings = [];
     this.latestMatrix = [];
     this.latestVotes = [];
+    this.lastStreamedKey = '';
+    this.cachedRankings = null;
     if (this.settings.mode !== 'STANDBY') {
       void this.ensureMarketStreams().catch(() => undefined);
+      this.prewarmAllSelectedBarriers();
     }
+    this.onStateChanged?.();
     this.emitState();
   }
 
@@ -649,6 +764,9 @@ export class WarRoomController {
 
     if (this.settings.mode === 'STANDBY') {
       this.stopLoop();
+      if (next.mode === 'STANDBY') {
+        this.persistRunState(true);
+      }
       if (prevMode !== 'STANDBY') {
         const chrono = getChronometerState();
         this.pushDebate(
@@ -661,6 +779,7 @@ export class WarRoomController {
         );
       }
     } else {
+      this.persistRunState(false);
       const snap = this.bridge?.getSnapshot();
       const acc = snap?.activeAccount;
       const accountLabel = acc
@@ -687,9 +806,11 @@ export class WarRoomController {
         this.bridge &&
         (prevMode === 'STANDBY' || prevSymbol !== this.settings.symbol || prevAuto !== this.settings.autoSelectMarket)
       ) {
+        this.lastStreamedKey = '';
         ensureBridgeTickIngestion(this.bridge);
         void this.ensureMarketStreams().catch(() => undefined);
       }
+      this.prewarmAllSelectedBarriers();
       this.onRunStarted?.();
       this.startLoop();
       if (prevMode === 'STANDBY') {
@@ -700,6 +821,7 @@ export class WarRoomController {
         kickoff.unref();
       }
     }
+    this.onStateChanged?.();
     this.emitState();
     return this.getSnapshot();
   }
@@ -725,67 +847,121 @@ export class WarRoomController {
     this.debateLog = this.debateLog.slice(0, 80);
   }
 
+  private scheduleNextLoop(): void {
+    if (!this.loopActive) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    const chrono = getChronometerState();
+    const fastCadence = this.settings.mode === 'AUTONOMOUS' && chrono.executionGateOpen;
+    const delayMs = fastCadence ? 1500 : 3000;
+    this.timer = setTimeout(() => {
+      if (!this.loopActive) return;
+      void this.runSingleCycle(false).finally(() => {
+        this.scheduleNextLoop();
+      });
+    }, delayMs);
+    this.timer.unref();
+  }
+
   public startLoop(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => {
-      void this.runSingleCycle(false);
-    }, 5000);
-    void this.runSingleCycle(false);
+    if (this.loopActive) return;
+    this.loopActive = true;
+    void this.runSingleCycle(false).finally(() => {
+      this.scheduleNextLoop();
+    });
   }
 
   public stopLoop(): void {
+    this.loopActive = false;
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
     }
+    if (this.fastTriggerTimer) {
+      clearTimeout(this.fastTriggerTimer);
+      this.fastTriggerTimer = null;
+    }
+  }
+
+  private prewarmAllSelectedBarriers(): void {
+    if (!this.bridge || !this.isBridgeConnected()) return;
+    const markets = getMarketPolicy().autoTradeMarkets;
+    for (const sym of markets) {
+      const cached = this.cachedBarriers.get(sym);
+      if (!cached || Date.now() - cached.fetchedAt >= 5 * 60 * 1000) {
+        void this.refreshAdaptiveBarriers(sym);
+      }
+    }
+  }
+
+  private refreshAdaptiveBarriers(symbol: string): Promise<{ barriers: string[]; minSec: number }> {
+    const existing = this.barrierInFlight.get(symbol);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      let barriers = ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'];
+      let minSec = 120;
+      if (this.bridge) {
+        try {
+          const cfRes = await this.bridge.request({ contracts_for: symbol }, 4000);
+          const cf = (cfRes.contracts_for as Record<string, unknown>) || {};
+          const avail = Array.isArray(cf.available) ? (cf.available as Record<string, unknown>[]) : [];
+          const intradayNotouch = avail.find(
+            (c) => c.contract_type === 'NOTOUCH' && String(c.expiry_type || '') === 'intraday'
+          );
+          if (intradayNotouch && typeof intradayNotouch.barrier === 'string') {
+            const rawStr = intradayNotouch.barrier.trim();
+            const num = Math.abs(Number(rawStr));
+            if (!Number.isNaN(num) && num > 0) {
+              const decMatch = rawStr.split('.')[1];
+              const decimals = decMatch ? Math.min(4, decMatch.length) : 2;
+              const b1 = num;
+              const b2 = Number((num * 1.4).toFixed(decimals));
+              const b3 = Number((num * 1.9).toFixed(decimals));
+              barriers = [
+                formatBarrierOffset(b1, decimals),
+                formatBarrierOffset(-b1, decimals),
+                formatBarrierOffset(b2, decimals),
+                formatBarrierOffset(-b2, decimals),
+                formatBarrierOffset(b3, decimals),
+                formatBarrierOffset(-b3, decimals),
+              ];
+            }
+            const minDur = String(intradayNotouch.min_contract_duration || '2m');
+            if (minDur.endsWith('m')) minSec = Math.max(60, Number(minDur.slice(0, -1)) * 60);
+            else if (minDur.endsWith('s')) minSec = Math.max(15, Number(minDur.slice(0, -1)));
+          }
+        } catch {
+          // Use fallback barriers
+        }
+      }
+      this.cachedBarriers.set(symbol, { barriers, minSec, fetchedAt: Date.now() });
+      return { barriers, minSec };
+    })().finally(() => {
+      this.barrierInFlight.delete(symbol);
+    });
+
+    this.barrierInFlight.set(symbol, promise);
+    return promise;
   }
 
   private async resolveAdaptiveBarriers(symbol: string): Promise<{ barriers: string[]; minSec: number }> {
     const cached = this.cachedBarriers.get(symbol);
-    if (cached && Date.now() - cached.fetchedAt < 5 * 60 * 1000) {
+    if (cached) {
+      if (Date.now() - cached.fetchedAt >= 5 * 60 * 1000) {
+        void this.refreshAdaptiveBarriers(symbol);
+      }
       return { barriers: cached.barriers, minSec: cached.minSec };
     }
-
-    let barriers = ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'];
-    let minSec = 120;
-
-    if (this.bridge) {
-      try {
-        const cfRes = await this.bridge.request({ contracts_for: symbol }, 7000);
-        const cf = (cfRes.contracts_for as Record<string, unknown>) || {};
-        const avail = Array.isArray(cf.available) ? (cf.available as Record<string, unknown>[]) : [];
-        const intradayNotouch = avail.find(
-          (c) => c.contract_type === 'NOTOUCH' && String(c.expiry_type || '') === 'intraday'
-        );
-        if (intradayNotouch && typeof intradayNotouch.barrier === 'string') {
-          const rawStr = intradayNotouch.barrier.trim();
-          const num = Math.abs(Number(rawStr));
-          if (!Number.isNaN(num) && num > 0) {
-            const decMatch = rawStr.split('.')[1];
-            const decimals = decMatch ? Math.min(4, decMatch.length) : 2;
-            const b1 = num;
-            const b2 = Number((num * 1.40).toFixed(decimals));
-            const b3 = Number((num * 1.90).toFixed(decimals));
-            barriers = [
-              formatBarrierOffset(b1, decimals),
-              formatBarrierOffset(-b1, decimals),
-              formatBarrierOffset(b2, decimals),
-              formatBarrierOffset(-b2, decimals),
-              formatBarrierOffset(b3, decimals),
-              formatBarrierOffset(-b3, decimals),
-            ];
-          }
-          const minDur = String(intradayNotouch.min_contract_duration || '2m');
-          if (minDur.endsWith('m')) minSec = Math.max(60, Number(minDur.slice(0, -1)) * 60);
-          else if (minDur.endsWith('s')) minSec = Math.max(15, Number(minDur.slice(0, -1)));
-        }
-      } catch {
-        // Use fallback barriers
-      }
-    }
-
-    this.cachedBarriers.set(symbol, { barriers, minSec, fetchedAt: Date.now() });
-    return { barriers, minSec };
+    const fallback = { barriers: ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'], minSec: 120 };
+    if (!this.bridge) return fallback;
+    // Cap first-time contracts_for wait to 700ms so execution is never stalled
+    return await Promise.race([
+      this.refreshAdaptiveBarriers(symbol),
+      new Promise<{ barriers: string[]; minSec: number }>((resolve) => setTimeout(() => resolve(fallback), 700)),
+    ]);
   }
 
   /** Persist a settlement (live or manual) exactly once, then trigger learning. */
@@ -817,7 +993,7 @@ export class WarRoomController {
           extra: { source: 'deriv-poc-settlement', longcode: poc.longcode ?? null },
         },
       });
-      existing = TRADE_LEDGER.findByContract('live', cid);
+      existing = TRADE_LEDGER.findByContract('live', cid, account);
     }
     if (!existing || existing.status === 'closed') return;
     const closed = TRADE_LEDGER.close({
@@ -1013,11 +1189,16 @@ export class WarRoomController {
 
       let activeUniverse = this.getActiveMarketUniverse();
       if (this.bridge && connectedReady) {
-        // Non-blocking portfolio sync so it never delays signal-to-execution
+        // Non-blocking portfolio & tick stream sync so live execution never waits on house-keeping
         void this.bridge.syncPortfolioAndHistory(false).catch(() => undefined);
-        await this.ensureMarketStreams();
-        // The selection may have changed while Deriv subscriptions were updating.
-        activeUniverse = this.getActiveMarketUniverse();
+        const targetStreamKey = (
+          this.settings.mode !== 'STANDBY'
+            ? Array.from(new Set([...activeUniverse, ...getMarketPolicy().autoTradeMarkets]))
+            : activeUniverse
+        ).join(',');
+        if (targetStreamKey !== this.lastStreamedKey) {
+          void this.ensureMarketStreams().catch(() => undefined);
+        }
       }
 
       const autonomous = this.settings.mode === 'AUTONOMOUS';
@@ -1029,7 +1210,20 @@ export class WarRoomController {
         this.emitState();
         return this.getSnapshot();
       }
-      const history = autonomous && activeUniverse.length ? getMarketRankings() : null;
+      const scopeNow = this.scopeAccount();
+      let history: ReturnType<typeof getMarketRankings> | null = null;
+      if (autonomous && activeUniverse.length) {
+        if (
+          this.cachedRankings &&
+          this.cachedRankings.scope === scopeNow &&
+          Date.now() - this.cachedRankings.fetchedAt < 15_000
+        ) {
+          history = this.cachedRankings.data;
+        } else {
+          history = getMarketRankings();
+          this.cachedRankings = { data: history, fetchedAt: Date.now(), scope: scopeNow };
+        }
+      }
       const marketScores = new Map(history?.markets.map((row) => [row.symbol, row.score]));
       const entriesByMarket = new Map<string, NonNullable<typeof history>['entries']>();
       for (const row of history?.entries ?? []) {
@@ -1140,6 +1334,7 @@ export class WarRoomController {
         council: ReturnType<typeof evaluateAll20Agents>;
       };
 
+      const deferredSnapshots: Parameters<typeof DATA_COLLECTOR.recordMatrixSnapshot>[0][] = [];
       const evalResults = await Promise.allSettled(
         symbolsToQuote.map(async (candSym): Promise<MarketEvalResult | null> => {
           const candRecon = RECON_TRACKER.summarize(candSym, chrono.windowId);
@@ -1161,12 +1356,15 @@ export class WarRoomController {
               durations.push({ duration: 3, durationUnit: 'm' });
             }
 
-            const quotes = await this.bridge.priceProposalMatrix({
-              symbol: candSym,
-              stake: this.settings.stake,
-              barriers: barriersSubset,
-              durations,
-            });
+            const quotes = await Promise.race([
+              this.bridge.priceProposalMatrix({
+                symbol: candSym,
+                stake: this.settings.stake,
+                barriers: barriersSubset,
+                durations,
+              }),
+              new Promise<never[]>((resolve) => setTimeout(() => resolve([]), 1800)),
+            ]);
             rawQuotes = quotes
               .filter((q) => !q.error && q.askPrice > 0 && q.proposalId)
               .map((q) => ({
@@ -1211,7 +1409,7 @@ export class WarRoomController {
                 payout: q.payout,
                 posteriorProb: post.mean,
               });
-              DATA_COLLECTOR.recordMatrixSnapshot({
+              deferredSnapshots.push({
                 windowId: cell.windowId,
                 symbol: cell.symbol,
                 elapsedSec: cell.elapsedSec,
@@ -1374,7 +1572,7 @@ export class WarRoomController {
       const entryClock = getChronometerState();
       const agentEnabled = LEARNING_AGENT.isEnabled();
       const isFreshQuote = (quotedAt?: number) =>
-        Boolean(quotedAt) && Date.now() - Number(quotedAt) <= 9500;
+        Boolean(quotedAt) && Date.now() - Number(quotedAt) <= 4500;
 
       // Build all distinct executable signals across EVERY quoted cell of EVERY market
       // so a single market with multiple profitable barrier/duration/direction/entry signals
@@ -1401,6 +1599,7 @@ export class WarRoomController {
 
       const executable: Candidate[] = [];
       const armBucket = Math.floor(chrono.elapsedSec / 10) * 10;
+      let latestAgentEval: { decision: AgentDecision; symbol: string } | null = null;
 
       for (const m of marketEvaluations) {
         let symbolArms: ReturnType<typeof MATRIX_LAB.getArmStats> = [];
@@ -1409,6 +1608,10 @@ export class WarRoomController {
         } catch {
           symbolArms = [];
         }
+        const symbolPrior = TRADE_LEDGER.getSymbolPrior(m.symbol, 'shadow');
+        const patternUpper = PATTERN_LAB.getPatternScore(m.symbol, 'UPPER');
+        const patternLower = PATTERN_LAB.getPatternScore(m.symbol, 'LOWER');
+        const digitEdge = PATTERN_LAB.getDigitEdge(m.symbol);
 
         for (const entry of m.evaluated) {
           const arbiter = entry.council.votes[entry.council.votes.length - 1];
@@ -1420,8 +1623,7 @@ export class WarRoomController {
             continue;
           }
 
-          const patternScore = PATTERN_LAB.getPatternScore(m.symbol, entry.cell.direction);
-          const digitEdge = PATTERN_LAB.getDigitEdge(m.symbol);
+          const patternScore = entry.cell.direction === 'UPPER' ? patternUpper : patternLower;
           const matchedArm =
             symbolArms.find(
               (a) =>
@@ -1445,37 +1647,42 @@ export class WarRoomController {
             }
           );
 
-          // Always evaluate with LearningAgent so Last Decision stays populated and
-          // expert context is recorded; only enforce its veto when Guard is ON.
-          const agentDecision = LEARNING_AGENT.decide({
-            symbol: m.symbol,
-            direction: entry.cell.direction,
-            barrier: entry.cell.barrier,
-            durationSec: entry.cell.durationSecEquiv,
-            stake: this.settings.stake,
-            ask: entry.cell.askPrice,
-            payout: entry.cell.payout,
-            breakEven: entry.cell.breakEvenWinProb,
-            fptProb: entry.cell.fptSurvivalProb,
-            posteriorProb: entry.cell.posteriorSurvivalProb,
-            blendedProb: entry.cell.blendedSurvivalProb,
-            ev: entry.cell.expectedValuePerDollar,
-            kelly: entry.cell.kellyFraction,
-            elapsedSec: chrono.elapsedSec,
-            volRatio: m.recon.volRatio,
-            hurst: m.recon.hurstExponent,
-            driftPerSec: m.recon.driftPerSec,
-            tickVelocity: m.recon.tickVelocity,
-            approvals: entry.council.approvals,
-            hardVetoes: entry.council.hardVetoes,
-            weightedSurvivalProb: entry.council.weightedSurvivalProb,
-            linucbScore,
-            councilVerdict: entry.council.consensusVerdict,
-            armWinRate: matchedArm?.meanWinRate,
-            armTrials: matchedArm ? matchedArm.cfTrials + matchedArm.ptTrials : 0,
-            patternScore,
-            digitEdge,
-          });
+          // Zero-DB-write evaluation during signal scan; persisted once post-buy.
+          const agentDecision = LEARNING_AGENT.decide(
+            {
+              symbol: m.symbol,
+              direction: entry.cell.direction,
+              barrier: entry.cell.barrier,
+              durationSec: entry.cell.durationSecEquiv,
+              stake: this.settings.stake,
+              ask: entry.cell.askPrice,
+              payout: entry.cell.payout,
+              breakEven: entry.cell.breakEvenWinProb,
+              fptProb: entry.cell.fptSurvivalProb,
+              posteriorProb: entry.cell.posteriorSurvivalProb,
+              blendedProb: entry.cell.blendedSurvivalProb,
+              ev: entry.cell.expectedValuePerDollar,
+              kelly: entry.cell.kellyFraction,
+              elapsedSec: chrono.elapsedSec,
+              volRatio: m.recon.volRatio,
+              hurst: m.recon.hurstExponent,
+              driftPerSec: m.recon.driftPerSec,
+              tickVelocity: m.recon.tickVelocity,
+              approvals: entry.council.approvals,
+              hardVetoes: entry.council.hardVetoes,
+              weightedSurvivalProb: entry.council.weightedSurvivalProb,
+              linucbScore,
+              councilVerdict: entry.council.consensusVerdict,
+              armWinRate: matchedArm?.meanWinRate,
+              armTrials: matchedArm ? matchedArm.cfTrials + matchedArm.ptTrials : 0,
+              patternScore,
+              digitEdge,
+            },
+            { persistLastDecision: false, symbolPrior }
+          );
+          if (!latestAgentEval) {
+            latestAgentEval = { decision: agentDecision, symbol: m.symbol };
+          }
 
           if (agentEnabled && !agentDecision.approve) {
             this.pushDebate(
@@ -1529,11 +1736,6 @@ export class WarRoomController {
         }
       }
 
-      // Keep continuous background matrix shadow testing active whenever War Room is running
-      if (this.settings.mode !== 'STANDBY') {
-        MATRIX_LAB.runShadowCycle();
-      }
-
       if (
         this.settings.mode === 'AUTONOMOUS' &&
         bridge &&
@@ -1573,22 +1775,50 @@ export class WarRoomController {
             ),
         });
 
+        if (candidates[0]?.agentDecision) {
+          latestAgentEval = { decision: candidates[0].agentDecision, symbol: candidates[0].symbol };
+        }
+
         let executed = 0;
         const settlements = await Promise.allSettled(
-          candidates.map((candidate) =>
-            bridge.buyContract(candidate.quote.proposalId, candidate.quote.askPrice, {
-              symbol: candidate.cell.symbol,
-              barrier: candidate.cell.barrier,
-              durationSec: candidate.cell.durationSecEquiv,
-              spot: candidate.cell.spot,
-            })
-          )
+          candidates.map(async (candidate) => {
+            try {
+              return await bridge.buyContract(candidate.quote.proposalId, candidate.quote.askPrice, {
+                symbol: candidate.cell.symbol,
+                barrier: candidate.cell.barrier,
+                durationSec: candidate.cell.durationSecEquiv,
+                spot: candidate.cell.spot,
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : '';
+              // 1 instant re-quote + buy retry if micro-tick price shifted between proposal & buy
+              if (/price|offer|expired|moved|ask/i.test(msg)) {
+                const fresh = await bridge.priceProposalMatrix({
+                  symbol: candidate.cell.symbol,
+                  stake: this.settings.stake,
+                  barriers: [candidate.cell.barrier],
+                  durations: [{ duration: candidate.quote.duration, durationUnit: candidate.quote.durationUnit }],
+                });
+                const q = fresh.find((x) => !x.error && x.proposalId && x.askPrice > 0 && x.payout > x.askPrice);
+                if (q) {
+                  return await bridge.buyContract(q.proposalId, q.askPrice, {
+                    symbol: candidate.cell.symbol,
+                    barrier: candidate.cell.barrier,
+                    durationSec: candidate.cell.durationSecEquiv,
+                    spot: q.spot,
+                  });
+                }
+              }
+              throw err;
+            }
+          })
         );
 
         settlements.forEach((settlement, idx) => {
           const candidate = candidates[idx];
           if (settlement.status === 'fulfilled') {
             const bought = settlement.value;
+            const buyLatencyMs = candidate.quote.quotedAt ? Math.max(0, Date.now() - candidate.quote.quotedAt) : null;
             executed += 1;
             tradedCount += 1;
             this.tradesInWindow.set(chrono.windowId, tradedCount);
@@ -1646,6 +1876,7 @@ export class WarRoomController {
                   extra: {
                     profitUtility: candidate.profitUtility,
                     expectedNetProfit: candidate.expectedNetProfit,
+                    quoteToBuyMs: buyLatencyMs,
                   },
                   agent: candidate.agentDecision
                     ? {
@@ -1671,7 +1902,7 @@ export class WarRoomController {
               20,
               'Agent 20 · Live Deriv Execution',
               'EXECUTED',
-              `[${acctTag}] Bought NOTOUCH #${String(bought.contract_id)} on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, E[Profit]=+${candidate.expectedNetProfit.toFixed(2)} ${activeAccount.currency} / +${(candidate.expectedEv * 100).toFixed(1)}%, P_win=${(candidate.pCalibrated * 100).toFixed(1)}%) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} · position ${Math.min(openPositionsNow + executed, strictCap)}/${strictCap}.`
+              `[${acctTag}] Bought NOTOUCH #${String(bought.contract_id)} on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, E[Profit]=+${candidate.expectedNetProfit.toFixed(2)} ${activeAccount.currency} / +${(candidate.expectedEv * 100).toFixed(1)}%, P_win=${(candidate.pCalibrated * 100).toFixed(1)}%${buyLatencyMs !== null ? `, fill=${buyLatencyMs}ms` : ''}) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} · position ${Math.min(openPositionsNow + executed, strictCap)}/${strictCap}.`
             );
           } else {
             this.pushDebate(
@@ -1699,6 +1930,36 @@ export class WarRoomController {
         }
       }
 
+      // Defer non-critical persistence & shadow-swarm sweeps until AFTER live buyContract() finishes
+      const evalScope = this.scopeAccount();
+      const shouldRunShadow = this.settings.mode !== 'STANDBY';
+      const topAgentToSave = latestAgentEval;
+      setImmediate(() => {
+        runWithAccount(evalScope, () => {
+          for (const snapRow of deferredSnapshots) {
+            try {
+              DATA_COLLECTOR.recordMatrixSnapshot(snapRow);
+            } catch {
+              // Ignore non-fatal archive write failure
+            }
+          }
+          if (topAgentToSave) {
+            try {
+              LEARNING_AGENT.persistDecision(topAgentToSave.decision, topAgentToSave.symbol);
+            } catch {
+              // Ignore
+            }
+          }
+          if (shouldRunShadow) {
+            try {
+              MATRIX_LAB.runShadowCycle();
+            } catch {
+              // Ignore
+            }
+          }
+        });
+      });
+
       this.emitState();
       return this.getSnapshot();
     } catch (err) {
@@ -1714,6 +1975,7 @@ export class WarRoomController {
       this.emitState();
       return this.getSnapshot();
     } finally {
+      this.lastCycleCompletedAt = Date.now();
       this.cycleBusy = false;
     }
   }
@@ -1721,10 +1983,22 @@ export class WarRoomController {
 
 class WarRoomManager {
   private controllers = new Map<string, WarRoomController>();
-  private previewController = new WarRoomController(null);
+  private previewController: WarRoomController;
+  private publicFeedBridge: DerivSessionBridge | null = null;
+  private publicFeedKey = '';
+  private publicFeedSyncing = false;
 
   constructor() {
+    this.previewController = new WarRoomController(null, undefined, () => {
+      void this.syncPublicFeed();
+    });
     MATRIX_LAB.setActiveTargetsProvider(() => this.getActiveShadowTargets());
+    SESSION_MANAGER.setActiveSessionCheck((sid) => this.isSessionRunning(sid));
+  }
+
+  public isSessionRunning(sessionId: string): boolean {
+    const ctrl = this.controllers.get(sessionId);
+    return Boolean(ctrl && ctrl.getShadowTarget().running);
   }
 
   public getController(sessionId?: string | null, bridge?: DerivSessionBridge): WarRoomController {
@@ -1733,10 +2007,16 @@ class WarRoomManager {
     }
     let ctrl = this.controllers.get(sessionId);
     if (!ctrl) {
-      ctrl = new WarRoomController(bridge, () => {
-        // Once an authenticated session starts running, halt any leftover preview loop.
-        this.previewController.stopFromManager();
-      });
+      ctrl = new WarRoomController(
+        bridge,
+        () => {
+          // Once an authenticated session starts running, halt any leftover preview loop.
+          this.previewController.stopFromManager();
+        },
+        () => {
+          void this.syncPublicFeed();
+        }
+      );
       this.controllers.set(sessionId, ctrl);
     }
     return ctrl;
@@ -1764,6 +2044,64 @@ class WarRoomManager {
     this.previewController.reloadStrictSettings();
     for (const ctrl of this.controllers.values()) {
       ctrl.reloadStrictSettings();
+    }
+  }
+
+  public restorePersistedRunStates(): void {
+    runWithAccount(stickyScope(), () => {
+      this.previewController.restorePersistedRunState();
+    });
+    void this.syncPublicFeed();
+  }
+
+  /** Keep public Deriv ticks flowing across all selected markets when running without a live authenticated stream. */
+  public async syncPublicFeed(): Promise<void> {
+    if (this.publicFeedSyncing) return;
+    this.publicFeedSyncing = true;
+    try {
+      const hasConnectedLiveController = Array.from(this.controllers.values()).some(
+        (c) => c.getShadowTarget().running && c.isBridgeConnected()
+      );
+      const anyRunning =
+        this.previewController.getShadowTarget().running ||
+        Array.from(this.controllers.values()).some((c) => c.getShadowTarget().running);
+
+      if (!anyRunning || hasConnectedLiveController) {
+        if (this.publicFeedBridge) {
+          this.publicFeedKey = '';
+          const old = this.publicFeedBridge;
+          this.publicFeedBridge = null;
+          await old.close().catch(() => undefined);
+        }
+        return;
+      }
+
+      const markets = runWithAccount(stickyScope(), () => getMarketPolicy().autoTradeMarkets);
+      if (markets.length === 0) return;
+
+      const key = markets.join(',');
+      if (!this.publicFeedBridge) {
+        const feed = new DerivSessionBridge('__public_ticks__');
+        feed.setAutoReconnect(true);
+        ensureBridgeTickIngestion(feed);
+        feed.subscribeListener((ev) => {
+          if (ev.type === 'connection' && (ev.data as { connected?: boolean })?.connected === true) {
+            this.publicFeedKey = '';
+            void this.syncPublicFeed();
+          }
+        });
+        this.publicFeedBridge = feed;
+        await feed.connect().catch(() => undefined);
+      }
+
+      if (key !== this.publicFeedKey) {
+        this.publicFeedKey = key;
+        await this.publicFeedBridge.subscribeMultipleTicks(markets, 70).catch(() => {
+          this.publicFeedKey = '';
+        });
+      }
+    } finally {
+      this.publicFeedSyncing = false;
     }
   }
 

@@ -100,8 +100,9 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 function sigmoid(z: number): number {
-  if (z >= 0) return 1 / (1 + Math.exp(-z));
-  const e = Math.exp(z);
+  const cz = Number.isFinite(z) ? clamp(z, -12, 12) : 0;
+  if (cz >= 0) return 1 / (1 + Math.exp(-cz));
+  const e = Math.exp(cz);
   return e / (1 + e);
 }
 
@@ -184,7 +185,7 @@ export class UniversalLearningAgent {
           ? {
               ...defaultModel(),
               ...savedModel,
-              weights: savedModel.weights.map((v) => (Number.isFinite(v) ? Number(v) : 0)),
+              weights: savedModel.weights.map((v) => clamp(Number.isFinite(v) ? Number(v) : 0, -8, 8)),
               expertBrier: savedModel.expertBrier ?? {},
             }
           : defaultModel();
@@ -233,13 +234,13 @@ export class UniversalLearningAgent {
   }
 
   /** The full context vector the model and its explanations are built on. */
-  private featurize(c: LearningCandidate): number[] {
-    const symbolPrior = TRADE_LEDGER.getSymbolPrior(c.symbol, 'shadow');
+  private featurize(c: LearningCandidate, preloadedPrior?: { winRate: number; samples: number }): number[] {
+    const symbolPrior = preloadedPrior ?? TRADE_LEDGER.getSymbolPrior(c.symbol, 'shadow');
     const armRate = Number.isFinite(c.armWinRate ?? NaN) ? Number(c.armWinRate) : 0.5;
     const armConfidence = clamp(Number(c.armTrials ?? 0) / 60, 0, 1);
     return [
       1,
-      c.breakEven,
+      clamp(c.breakEven, 0, 1),
       clamp(c.weightedSurvivalProb, 0, 1),
       clamp(c.fptProb - c.breakEven, -1, 1),
       clamp(c.ev, -1, 1),
@@ -254,11 +255,18 @@ export class UniversalLearningAgent {
       clamp(c.patternScore ?? 0, -1, 1),
       clamp(c.digitEdge ?? 0, -1, 1),
       clamp((symbolPrior.winRate - 0.5) * clamp(symbolPrior.samples / 40, 0, 1) * 2, -1, 1),
-    ];
+    ].map((v) => (Number.isFinite(v) ? v : 0));
   }
 
   private expertProbabilities(c: LearningCandidate): Record<string, number> {
-    const armRate = clamp(Number.isFinite(c.armWinRate ?? NaN) ? Number(c.armWinRate) : 0.5, 0.01, 0.99);
+    const rawArm = Number.isFinite(c.armWinRate ?? NaN) ? Number(c.armWinRate) : 0.5;
+    const armTrials = Math.max(0, Number(c.armTrials ?? 0));
+    const armShrink = clamp(armTrials / 5, 0, 1);
+    const armRate = clamp(
+      armShrink * rawArm + (1 - armShrink) * clamp(c.blendedProb, 0.05, 0.95),
+      0.01,
+      0.99
+    );
     const linucbProb = clamp(0.5 + c.linucbScore * 0.05, 0.01, 0.99);
     const patternProb = clamp(c.blendedProb + (c.patternScore ?? 0) * 0.05, 0.01, 0.99);
     return {
@@ -283,10 +291,20 @@ export class UniversalLearningAgent {
     return out;
   }
 
-  public decide(candidate: LearningCandidate): AgentDecision {
+  public persistDecision(decision: AgentDecision, symbol: string): void {
+    const account = currentAccount();
+    const last: LastDecision = { ...decision, symbol, at: Date.now() };
+    this.lastDecisions.set(account, last);
+    DATA_COLLECTOR.saveSystemSetting(LAST_DECISION_KEY, last);
+  }
+
+  public decide(
+    candidate: LearningCandidate,
+    options?: { persistLastDecision?: boolean; symbolPrior?: { winRate: number; samples: number } }
+  ): AgentDecision {
     const account = currentAccount();
     const { config, model } = this.state();
-    const x = this.featurize(candidate);
+    const x = this.featurize(candidate, options?.symbolPrior);
     const experts = this.expertProbabilities(candidate);
     const hedge = this.hedgeWeights(model);
     const expertConsensus = Object.entries(experts).reduce((sum, [name, p]) => sum + p * (hedge[name] ?? 0), 0);
@@ -349,7 +367,9 @@ export class UniversalLearningAgent {
     };
     const last: LastDecision = { ...decision, symbol: candidate.symbol, at: Date.now() };
     this.lastDecisions.set(account, last);
-    DATA_COLLECTOR.saveSystemSetting(LAST_DECISION_KEY, last);
+    if (options?.persistLastDecision !== false) {
+      DATA_COLLECTOR.saveSystemSetting(LAST_DECISION_KEY, last);
+    }
     return decision;
   }
 
@@ -382,13 +402,13 @@ export class UniversalLearningAgent {
     }
 
     // 2) Logistic model: rebuild the same feature vector from the stored context
-    const features = this.reconstructFeatures(trade, ctx);
+    const features = this.reconstructFeatures(trade, ctx).map((v) => (Number.isFinite(v) ? v : 0));
     const pModel = sigmoid(features.reduce((s, xi, i) => s + xi * model.weights[i], 0));
     const lr = 0.08 / (1 + model.samples / 250);
     const l2 = 4e-4;
     const grad = label - pModel;
     for (let i = 0; i < FEATURE_DIM; i++) {
-      model.weights[i] += lr * (grad * features[i] - l2 * model.weights[i]);
+      model.weights[i] = clamp(model.weights[i] + lr * (grad * features[i] - l2 * model.weights[i]), -8, 8);
     }
     model.samples += 1;
     if (label === 1) model.wins += 1;

@@ -76,6 +76,7 @@ const ENTRY_BUCKETS_DEEP = [
 ];
 const ENTRY_BUCKETS_LIGHT = [120, 150, 180, 210, 240, 270];
 const BARRIER_PCTS_DEEP = [0.0005, 0.0008, 0.0012, 0.0015, 0.0022, 0.003, 0.004, 0.006, 0.009];
+const BARRIER_PCTS_FALLBACK = [0.012, 0.018, 0.025];
 const BARRIER_PCTS_LIGHT = [0.0015, 0.0025, 0.004];
 const DURATIONS_DEEP = [30, 60, 90, 120, 180, 240];
 const DURATIONS_LIGHT = [120, 240];
@@ -157,6 +158,7 @@ export class MatrixLab {
   private replayQueue: { windowId: number; symbol: string }[] = [];
   private openTradeIds = new Map<string, string>();
   private matrixCursor = new Map<string, number>();
+  private symbolCursor = new Map<string, number>();
 
   public init(): void {
     if (this.initialized) return;
@@ -569,14 +571,22 @@ export class MatrixLab {
     const entryBucket = Math.min(290, Math.max(0, Math.floor(chrono.elapsedSec / 10) * 10));
     const openContractsNow = PAPER_BROKER.getOpenContracts().filter((c) => c.account === account);
     let openForAccount = openContractsNow.length;
-    if (openForAccount >= MAX_SHADOW_OPEN) return 0;
+    const maxShadowOpen = Math.max(MAX_SHADOW_OPEN, selectedMarkets.length * MAX_SHADOW_PER_SYMBOL);
+    if (openForAccount >= maxShadowOpen) return 0;
 
     const alignedWindowDur = Math.max(30, Math.min(300, Math.round(Math.max(30, chrono.remainingSec) / 10) * 10));
     const durations = Array.from(new Set([...DURATIONS_DEEP, alignedWindowDur]));
     let opened = 0;
 
-    for (const symbol of selectedMarkets) {
-      if (openForAccount >= MAX_SHADOW_OPEN) break;
+    const symOffset = (this.symbolCursor.get(account) ?? 0) % selectedMarkets.length;
+    this.symbolCursor.set(account, (symOffset + 1) % selectedMarkets.length);
+    const orderedMarkets = [
+      ...selectedMarkets.slice(symOffset),
+      ...selectedMarkets.slice(0, symOffset),
+    ];
+
+    for (const symbol of orderedMarkets) {
+      if (openForAccount >= maxShadowOpen) break;
 
       let recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
       let spot = recon.currentPrice;
@@ -635,76 +645,83 @@ export class MatrixLab {
       };
 
       const candidates: MatrixShadowCandidate[] = [];
-      for (const barrierPct of BARRIER_PCTS_DEEP) {
-        const distance = spot * barrierPct;
-        for (const durationSec of durations) {
-          const yieldPct = PAYOUT_MODEL.predictYield({
-            distance,
-            sigmaPerSqrtSec: sigma,
-            durationSec,
-          });
-          if (yieldPct < 0.03) continue;
-
-          for (const direction of ['UPPER', 'LOWER'] as const) {
-            const cfg: ArmConfig = {
-              symbol,
-              entryBucket,
-              barrierPct,
-              durationSec,
-              direction,
-            };
-            const key = armKeyOf(cfg);
-            const alreadyOpenExact = openForSymbolList.some(
-              (c) =>
-                (c.armKey === key && c.windowId === chrono.windowId) ||
-                (c.direction === direction &&
-                  Math.abs(c.barrierPct - barrierPct) < 1e-6 &&
-                  c.durationSec === durationSec)
-            );
-            if (alreadyOpenExact) continue;
-
-            const driftAway = direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec;
-            const fptProb = firstPassageSurvivalProb(distance, driftAway, sigma, durationSec);
-            const bucket = LEARNING_ENGINE.buildBucketKey(symbol, chrono.elapsedSec, direction, recon.volRatio);
-            const posteriorProb = LEARNING_ENGINE.getPosterior(bucket).mean;
-            const stats = existingStatsByKey.get(key);
-            const ptTrials = stats?.ptTrials ?? 0;
-            const totalTrials = (stats?.cfTrials ?? 0) + ptTrials;
-            const meanWinRate = stats ? stats.meanWinRate : 0.5 * fptProb + 0.5 * posteriorProb;
-            const ucb = stats ? stats.ucb : Math.min(0.99, fptProb + 0.08);
-            const lcb = stats ? stats.lcb : Math.max(0.05, fptProb - 0.12);
-            const blendedProb = Number((0.55 * fptProb + 0.45 * (stats ? meanWinRate : posteriorProb)).toFixed(6));
-
-            const ev = blendedProb * (1 + yieldPct) - 1;
-            const ucbEv = ucb * (1 + yieldPct) - 1;
-            // Skip mathematically hopeless ultra-close suicidal configurations unless under-tested at sane survival
-            if (fptProb < 0.25 && totalTrials > 2) continue;
-
-            const exploreBonus = ptTrials === 0 ? 0.52 : 0.28 / Math.sqrt(1 + ptTrials);
-            const score = 0.55 * ev + 0.45 * ucbEv + exploreBonus;
-            const level = direction === 'UPPER' ? spot + distance : spot - distance;
-
-            candidates.push({
-              armKey: key,
-              barrierPct,
-              durationSec,
-              direction,
+      const evaluateBarriers = (pcts: number[]) => {
+        for (const barrierPct of pcts) {
+          const distance = spot * barrierPct;
+          for (const durationSec of durations) {
+            const yieldPct = PAYOUT_MODEL.predictYield({
               distance,
-              level,
-              yieldPct,
-              fptProb,
-              posteriorProb,
-              blendedProb,
-              ev,
-              ptTrials,
-              totalTrials,
-              meanWinRate,
-              ucb,
-              lcb,
-              score,
+              sigmaPerSqrtSec: sigma,
+              durationSec,
             });
+            if (yieldPct < 0.03) continue;
+
+            for (const direction of ['UPPER', 'LOWER'] as const) {
+              const cfg: ArmConfig = {
+                symbol,
+                entryBucket,
+                barrierPct,
+                durationSec,
+                direction,
+              };
+              const key = armKeyOf(cfg);
+              const alreadyOpenExact = openForSymbolList.some(
+                (c) =>
+                  (c.armKey === key && c.windowId === chrono.windowId) ||
+                  (c.direction === direction &&
+                    Math.abs(c.barrierPct - barrierPct) < 1e-6 &&
+                    c.durationSec === durationSec)
+              );
+              if (alreadyOpenExact) continue;
+
+              const driftAway = direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec;
+              const fptProb = firstPassageSurvivalProb(distance, driftAway, sigma, durationSec);
+              const bucket = LEARNING_ENGINE.buildBucketKey(symbol, chrono.elapsedSec, direction, recon.volRatio);
+              const posteriorProb = LEARNING_ENGINE.getPosterior(bucket).mean;
+              const stats = existingStatsByKey.get(key);
+              const ptTrials = stats?.ptTrials ?? 0;
+              const totalTrials = (stats?.cfTrials ?? 0) + ptTrials;
+              const meanWinRate = stats ? stats.meanWinRate : 0.5 * fptProb + 0.5 * posteriorProb;
+              const ucb = stats ? stats.ucb : Math.min(0.99, fptProb + 0.08);
+              const lcb = stats ? stats.lcb : Math.max(0.05, fptProb - 0.12);
+              const blendedProb = Number((0.55 * fptProb + 0.45 * (stats ? meanWinRate : posteriorProb)).toFixed(6));
+
+              const ev = blendedProb * (1 + yieldPct) - 1;
+              const ucbEv = ucb * (1 + yieldPct) - 1;
+              // Skip mathematically hopeless ultra-close suicidal configurations unless under-tested at sane survival
+              if (fptProb < 0.25 && totalTrials > 2) continue;
+
+              const exploreBonus = ptTrials === 0 ? 0.52 : 0.28 / Math.sqrt(1 + ptTrials);
+              const score = 0.55 * ev + 0.45 * ucbEv + exploreBonus;
+              const level = direction === 'UPPER' ? spot + distance : spot - distance;
+
+              candidates.push({
+                armKey: key,
+                barrierPct,
+                durationSec,
+                direction,
+                distance,
+                level,
+                yieldPct,
+                fptProb,
+                posteriorProb,
+                blendedProb,
+                ev,
+                ptTrials,
+                totalTrials,
+                meanWinRate,
+                ucb,
+                lcb,
+                score,
+              });
+            }
           }
         }
+      };
+
+      evaluateBarriers(BARRIER_PCTS_DEEP);
+      if (candidates.length === 0) {
+        evaluateBarriers(BARRIER_PCTS_FALLBACK);
       }
 
       if (candidates.length === 0) continue;
@@ -739,7 +756,7 @@ export class MatrixLab {
       this.matrixCursor.set(symbol, cursor + 1);
 
       for (const cand of picks) {
-        if (openForAccount >= MAX_SHADOW_OPEN || openForSymbol >= MAX_SHADOW_PER_SYMBOL) break;
+        if (openForAccount >= maxShadowOpen || openForSymbol >= MAX_SHADOW_PER_SYMBOL) break;
         const contract = PAPER_BROKER.open({
           symbol,
           direction: cand.direction,
@@ -843,19 +860,29 @@ export class MatrixLab {
     const chrono = getChronometerState();
     const now = chrono.nowTs;
     for (const contract of PAPER_BROKER.getOpenContracts()) {
-      let ticks: { epoch: number; quote: number }[] = [
-        ...RECON_TRACKER.getTicks(contract.windowId - 300, contract.symbol),
-        ...RECON_TRACKER.getTicks(contract.windowId, contract.symbol),
-        ...RECON_TRACKER.getTicks(contract.windowId + 300, contract.symbol),
-      ];
+      const winIds = new Set<number>([
+        contract.windowId - 300,
+        contract.windowId,
+        contract.windowId + 300,
+        chrono.windowId,
+      ]);
+      if (contract.expiresAt > contract.windowId + 600) {
+        winIds.add(contract.windowId + 600);
+      }
+      let ticks: { epoch: number; quote: number }[] = [];
+      for (const wid of winIds) {
+        const wTicks = RECON_TRACKER.getTicks(wid, contract.symbol);
+        if (wTicks.length > 0) ticks.push(...wTicks);
+      }
       let requireTicks = false;
-      if (ticks.length === 0) {
-        ticks = DATA_COLLECTOR.getTicksInRange(
+      if (ticks.length === 0 || (now >= contract.expiresAt && ticks[ticks.length - 1].epoch < contract.expiresAt - 15)) {
+        const dbTicks = DATA_COLLECTOR.getTicksInRange(
           contract.symbol,
           contract.openedAt,
           Math.min(now, contract.expiresAt)
         );
-        requireTicks = true;
+        if (dbTicks.length > ticks.length) ticks = dbTicks;
+        if (ticks.length === 0) requireTicks = true;
       }
       const result = PAPER_BROKER.settle(contract, ticks, now, { requireTicks });
       if (!result.changed) continue;

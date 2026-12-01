@@ -113,7 +113,10 @@ async function activateAccountMemory(bridge: ReturnType<typeof SESSION_MANAGER.c
   const summary = await ACCOUNT_MEMORY.activate(loginid, bridge);
   const sid = bridge.sessionId;
   const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
-  runWithAccount(loginid, () => ctrl.reloadStrictSettings());
+  runWithAccount(loginid, () => {
+    ctrl.reloadStrictSettings();
+    ctrl.restorePersistedRunState();
+  });
   return summary;
 }
 
@@ -123,6 +126,7 @@ async function startServer() {
   ACCOUNT_MEMORY.initLocal();
   await LEARNING_ENGINE.init();
   WAR_ROOM_MANAGER.reloadPersistedStrictSettings();
+  WAR_ROOM_MANAGER.restorePersistedRunStates();
 
   // 2) Hydrate cloud Neon PostgreSQL memory + orchestrator recovery in background
   //    so large cloud tables never stall server port readiness.
@@ -132,7 +136,9 @@ async function startServer() {
       await ACCOUNT_MEMORY.initPostgres();
       await LEARNING_ENGINE.init();
       WAR_ROOM_MANAGER.reloadPersistedStrictSettings();
+      WAR_ROOM_MANAGER.restorePersistedRunStates();
       await LEARNING_ORCHESTRATOR.init();
+      WAR_ROOM_MANAGER.restorePersistedRunStates();
     } catch (err) {
       console.error(
         '[Bootstrap] Cloud memory / learning init error:',
@@ -443,10 +449,7 @@ async function startServer() {
     }
   });
 
-  app.use(
-    /^\/api\/(learning|matrix|agents|war-room|brain)\//,
-    accountScoped
-  );
+  app.use('/api', accountScoped);
 
   app.get('/api/learning/memory', (req: Request, res: Response) => {
     const requested = typeof req.query.account === 'string' ? req.query.account.trim() : '';

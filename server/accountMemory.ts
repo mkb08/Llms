@@ -125,6 +125,7 @@ class AccountMemory {
     LEARNING_AGENT.init();
     this.ensureProfileSchema();
     migrateSqliteLearningSchema();
+    this.restoreStickyFromProfiles();
     this.localReady = true;
   }
 
@@ -199,6 +200,21 @@ class AccountMemory {
       );
     `);
     await this.restoreProfilesFromPostgres(pool);
+    this.restoreStickyFromProfiles();
+  }
+
+  private restoreStickyFromProfiles(): void {
+    if (getStickyAccount()) return;
+    try {
+      const row = DATA_COLLECTOR.getDb()
+        .prepare('SELECT loginid FROM account_profiles ORDER BY last_seen_at DESC LIMIT 1')
+        .get() as { loginid?: string } | undefined;
+      if (row && isValidLoginid(row.loginid)) {
+        setStickyAccount(row.loginid);
+      }
+    } catch {
+      // Non-fatal on fresh schema
+    }
   }
 
   /** Account profiles live in the cloud too, so they survive a fresh deploy. */

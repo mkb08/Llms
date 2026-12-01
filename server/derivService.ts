@@ -220,6 +220,8 @@ export class DerivSessionBridge {
   private cachedNotouchSymbols: { symbols: string[]; fetchedAt: number } | null = null;
   private connectInFlight: Promise<void> | null = null;
   private lastPortfolioSyncAt = 0;
+  private consecutivePingFailures = 0;
+  private autoReconnect = false;
 
   private appIdExplicit = false;
 
@@ -241,6 +243,10 @@ export class DerivSessionBridge {
       this.appId = appId.trim();
       this.appIdExplicit = this.appId !== '1089';
     }
+  }
+
+  public setAutoReconnect(enabled: boolean): void {
+    this.autoReconnect = Boolean(enabled);
   }
 
   public subscribeListener(listener: SessionEventListener): () => void {
@@ -467,6 +473,7 @@ export class DerivSessionBridge {
       const contracts = Array.isArray(portfolio.contracts) ? (portfolio.contracts as Record<string, unknown>[]) : [];
       const liveIds = new Set<number>();
 
+      const pendingPocSubs: number[] = [];
       for (const c of contracts) {
         const cid = Number(c.contract_id);
         if (!Number.isNaN(cid) && cid > 0) {
@@ -484,11 +491,16 @@ export class DerivSessionBridge {
             : c;
           this.openContracts.set(cid, merged);
           if (!alreadyTracked) {
-            await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }, 5000).catch(
-              () => undefined
-            );
+            pendingPocSubs.push(cid);
           }
         }
+      }
+      if (pendingPocSubs.length > 0) {
+        await Promise.allSettled(
+          pendingPocSubs.map((cid) =>
+            this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }, 4000).catch(() => undefined)
+          )
+        );
       }
 
       for (const existingCid of Array.from(this.openContracts.keys())) {
@@ -649,6 +661,7 @@ export class DerivSessionBridge {
         settled = true;
         this.ws = socket;
         this.connected = true;
+        this.consecutivePingFailures = 0;
         this.startPingLoop();
         this.emit('connection', { connected: true, appId: this.appId });
         resolve();
@@ -682,7 +695,7 @@ export class DerivSessionBridge {
         this.stopPingLoop();
         this.rejectAllPending(new Error('Deriv WebSocket connection closed.'));
         this.emit('connection', { connected: false, appId: this.appId });
-        if (!this.closing && this.activeLoginid) {
+        if (!this.closing && (this.activeLoginid || this.autoReconnect)) {
           this.scheduleReconnect();
         }
       });
@@ -720,11 +733,20 @@ export class DerivSessionBridge {
       if (!this.connected) return;
       const t0 = performance.now();
       try {
-        await this.request({ ping: 1 }, 8000);
+        await this.request({ ping: 1 }, 5000);
+        this.consecutivePingFailures = 0;
         this.latencyMs = Math.round((performance.now() - t0) * 100) / 100;
         this.emit('latency', { latencyMs: this.latencyMs });
       } catch {
-        // Ignore transient ping timeout
+        this.consecutivePingFailures += 1;
+        if (this.consecutivePingFailures >= 2 && this.ws && (this.activeLoginid || this.autoReconnect)) {
+          this.consecutivePingFailures = 0;
+          try {
+            this.ws.terminate();
+          } catch {
+            // Ignore terminate error
+          }
+        }
       }
     };
     void runPing();
@@ -1102,7 +1124,7 @@ export class DerivSessionBridge {
     }
 
     const results: ProposalQuote[] = [];
-    const chunkSize = 6;
+    const chunkSize = 16;
     for (let i = 0; i < tasks.length; i += chunkSize) {
       const slice = tasks.slice(i, i + chunkSize);
       const quotes = await Promise.all(
@@ -1120,7 +1142,7 @@ export class DerivSessionBridge {
                 underlying_symbol: params.symbol,
                 barrier: cell.barrier,
               },
-              9000
+              2500
             );
             const p = res.proposal as Record<string, unknown>;
             const ask = Number(p.ask_price);
@@ -1169,9 +1191,9 @@ export class DerivSessionBridge {
     maxPrice: number,
     meta?: { symbol?: string; barrier?: string; durationSec?: number; spot?: number }
   ): Promise<Record<string, unknown>> {
-    // Allow up to 1% positive slippage on max_price so micro-tick ask movements don't reject valid instant fills
-    const guardedMaxPrice = Number((maxPrice * 1.01).toFixed(2));
-    const res = await this.request({ buy: proposalId, price: guardedMaxPrice }, 6000);
+    // Allow up to 1.5% positive slippage on max_price so micro-tick ask movements don't reject valid instant fills
+    const guardedMaxPrice = Number((maxPrice * 1.015).toFixed(2));
+    const res = await this.request({ buy: proposalId, price: guardedMaxPrice }, 4500);
     const bought = res.buy as Record<string, unknown>;
     const cid = Number(bought.contract_id);
     if (!Number.isNaN(cid) && cid > 0) {
@@ -1302,6 +1324,7 @@ class DerivSessionManager {
   private sessions = new Map<string, { bridge: DerivSessionBridge; lastAccessedAt: number }>();
   private oneTimeCodes = new Map<string, string>();
   private oauthStates = new Map<string, PendingOAuthState>();
+  private activeSessionCheck: ((sessionId: string) => boolean) | null = null;
 
   constructor() {
     const gcTimer = setInterval(() => {
@@ -1310,9 +1333,17 @@ class DerivSessionManager {
     gcTimer.unref();
   }
 
+  public setActiveSessionCheck(fn: (sessionId: string) => boolean): void {
+    this.activeSessionCheck = fn;
+  }
+
   private evictExpiredSessions(): void {
     const now = Date.now();
     for (const [sid, entry] of this.sessions.entries()) {
+      if (this.activeSessionCheck?.(sid)) {
+        entry.lastAccessedAt = now;
+        continue;
+      }
       if (now - entry.lastAccessedAt > SESSION_TTL_MS) {
         this.sessions.delete(sid);
         void entry.bridge.close();
@@ -1327,6 +1358,7 @@ class DerivSessionManager {
         let oldestKey: string | null = null;
         let oldestTime = Infinity;
         for (const [sid, entry] of this.sessions.entries()) {
+          if (this.activeSessionCheck?.(sid)) continue;
           if (entry.lastAccessedAt < oldestTime) {
             oldestTime = entry.lastAccessedAt;
             oldestKey = sid;
@@ -1348,7 +1380,7 @@ class DerivSessionManager {
   public getSession(sessionId: string): DerivSessionBridge | undefined {
     const entry = this.sessions.get(sessionId);
     if (!entry) return undefined;
-    if (Date.now() - entry.lastAccessedAt > SESSION_TTL_MS) {
+    if (Date.now() - entry.lastAccessedAt > SESSION_TTL_MS && !this.activeSessionCheck?.(sessionId)) {
       this.sessions.delete(sessionId);
       void entry.bridge.close();
       return undefined;

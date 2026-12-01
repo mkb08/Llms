@@ -3,7 +3,7 @@ import { LEARNING_ENGINE } from './selfLearningEngine.ts';
 import { LEARNING_AGENT } from './learningAgent.ts';
 import { MATRIX_LAB } from './matrixLab.ts';
 import { PATTERN_LAB } from './patternLab.ts';
-import { PAYOUT_MODEL } from './shadowBroker.ts';
+import { PAPER_BROKER, PAYOUT_MODEL } from './shadowBroker.ts';
 import { RL_POLICY } from './rlPolicy.ts';
 import { STRATEGY_DISCOVERY } from './strategyDiscovery.ts';
 import { LESSON_STORE } from './lessonStore.ts';
@@ -71,7 +71,8 @@ class LearningOrchestrator {
     // the ones whose evidence is gone (never guess an outcome).
     try {
       const recovered = await MATRIX_LAB.recoverAfterRestart();
-      const abandoned = TRADE_LEDGER.abandonStaleShadowTrades();
+      const activeOpenIds = new Set(PAPER_BROKER.getOpenContracts().map((c) => c.id));
+      const abandoned = TRADE_LEDGER.abandonStaleShadowTrades(activeOpenIds);
       if (recovered.recovered > 0 || abandoned > 0) {
         console.log(
           `[LearningOrchestrator] Restart recovery: ${recovered.recovered} paper contract(s) restored · ` +
@@ -110,7 +111,7 @@ class LearningOrchestrator {
     this.every(5_000, () => this.processClosedTrades());
 
     // 2) Shadow swarm: continuously paper-test every implied config matrix while War Room is active (always settles open)
-    this.every(5_000, () => MATRIX_LAB.runShadowCycle());
+    this.every(3_500, () => MATRIX_LAB.runShadowCycle());
 
     // 3) Window-close replay fan-out (bounded slice per tick)
     this.every(10_000, () => MATRIX_LAB.processReplayQueue(2));

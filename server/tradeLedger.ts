@@ -569,24 +569,70 @@ export class TradeLedger {
   }
 
   /**
-   * Safety net after `recoverAfterRestart()`: any shadow row still open (its
-   * paper contract was never persisted) is closed as void — never guessed.
+   * Safety net after `recoverAfterRestart()`: any shadow row still open whose
+   * paper contract was NOT restored into memory is closed as void — never guessed.
    */
-  public abandonStaleShadowTrades(): number {
+  public abandonStaleShadowTrades(activeContractIds?: Set<string>): number {
     this.init();
     const now = nowSec();
-    const result = this.db
-      .prepare(
+    if (!activeContractIds || activeContractIds.size === 0) {
+      const result = this.db
+        .prepare(
+          `UPDATE trades SET status = 'closed', outcome = 'void', settlement_source = 'server-restart',
+           closed_at = ?, learned_at = ? WHERE mode = 'shadow' AND status = 'open'`
+        )
+        .run(now, now);
+      DATA_COLLECTOR.mirrorWrite(
         `UPDATE trades SET status = 'closed', outcome = 'void', settlement_source = 'server-restart',
-         closed_at = ?, learned_at = ? WHERE mode = 'shadow' AND status = 'open'`
-      )
-      .run(now, now);
-    DATA_COLLECTOR.mirrorWrite(
-      `UPDATE trades SET status = 'closed', outcome = 'void', settlement_source = 'server-restart',
-       closed_at = $1, learned_at = $1 WHERE mode = 'shadow' AND status = 'open'`,
-      [now]
-    );
-    return Number((result as { changes?: number }).changes ?? 0);
+         closed_at = $1, learned_at = $1 WHERE mode = 'shadow' AND status = 'open'`,
+        [now]
+      );
+      return Number((result as { changes?: number }).changes ?? 0);
+    }
+
+    const openRows = this.db
+      .prepare(`SELECT id, contract_id FROM trades WHERE mode = 'shadow' AND status = 'open'`)
+      .all() as { id: string; contract_id: string | null }[];
+    const orphanIds = openRows
+      .filter((r) => !r.contract_id || !activeContractIds.has(String(r.contract_id)))
+      .map((r) => String(r.id));
+    if (orphanIds.length === 0) return 0;
+
+    let voided = 0;
+    const chunkSize = 200;
+    this.db.exec('BEGIN');
+    try {
+      for (let i = 0; i < orphanIds.length; i += chunkSize) {
+        const chunk = orphanIds.slice(i, i + chunkSize);
+        const qMarks = chunk.map(() => '?').join(', ');
+        const res = this.db
+          .prepare(
+            `UPDATE trades SET status = 'closed', outcome = 'void', settlement_source = 'server-restart',
+             closed_at = ?, learned_at = ? WHERE id IN (${qMarks}) AND status = 'open'`
+          )
+          .run(now, now, ...chunk);
+        voided += Number((res as { changes?: number }).changes ?? 0);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    for (let i = 0; i < orphanIds.length; i += chunkSize) {
+      const chunk = orphanIds.slice(i, i + chunkSize);
+      const pgPlaceholders = chunk.map((_, idx) => `$${idx + 2}`).join(', ');
+      DATA_COLLECTOR.mirrorWrite(
+        `UPDATE trades SET status = 'closed', outcome = 'void', settlement_source = 'server-restart',
+         closed_at = $1, learned_at = $1 WHERE id IN (${pgPlaceholders}) AND status = 'open'`,
+        [now, ...chunk]
+      );
+    }
+    return voided;
   }
 
   /** Void one open trade that can no longer be settled truthfully. */
