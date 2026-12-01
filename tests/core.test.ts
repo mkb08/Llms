@@ -1,4 +1,4 @@
-import { canAutoTradeMarket, canLearnMarket, getMarketPolicy, getMarketRankings, saveMarketPolicy, shouldPreferLaterEntry, winConfidence } from '../server/marketPolicy.ts';
+import { canAutoTradeMarket, canLearnMarket, getMarketPolicy, getMarketRankings, getSelectedMarketUniverse, saveMarketPolicy, shouldPreferLaterEntry, winConfidence } from '../server/marketPolicy.ts';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -341,6 +341,10 @@ describe('strict market policy and scoped rankings', () => {
       assert.equal(canLearnMarket('TEST_B'), true);
       assert.equal(canAutoTradeMarket('TEST_A'), true);
       assert.equal(canAutoTradeMarket('TEST_C'), false);
+      assert.deepEqual(getSelectedMarketUniverse('TEST_C', true), ['TEST_A', 'TEST_B']);
+      assert.deepEqual(getSelectedMarketUniverse('TEST_B', false), ['TEST_B']);
+      assert.deepEqual(getSelectedMarketUniverse('TEST_C', false), [],
+        'manual preview must not stream or scan an unselected stale symbol');
       close('TEST_A', 2, 149);
       close('TEST_A', -10, 141);
       close('TEST_C', 2, 170);
@@ -350,11 +354,15 @@ describe('strict market policy and scoped rankings', () => {
       saveMarketPolicy({ learnAllMarkets: true });
       assert.equal(canLearnMarket('TEST_C'), true);
       assert.equal(canAutoTradeMarket('TEST_C'), false);
+      assert.deepEqual(getSelectedMarketUniverse('TEST_C', true), ['TEST_A', 'TEST_B'],
+        'learning from all markets must never widen the War Room scan or execution universe');
       assert.equal(getMarketRankings().markets.some(row => row.symbol === 'TEST_C'), true);
       assert.equal(TRADE_LEDGER.getUnlearnedClosed(1000).filter(t => ids.includes(t.id)).length, 3);
       saveMarketPolicy({ autoTradeMarkets: [], learnAllMarkets: false });
       assert.deepEqual(getMarketRankings(), { markets: [], entries: [] });
       assert.equal(canAutoTradeMarket('TEST_A'), false); // A previously eligible quote is now blocked.
+      assert.deepEqual(getSelectedMarketUniverse('TEST_A', true), [],
+        'an empty selection must fail closed for the entire scan and execution universe');
     } finally {
       for (const id of ids) db.prepare('DELETE FROM trades WHERE id = ?').run(id);
       saveMarketPolicy(original);

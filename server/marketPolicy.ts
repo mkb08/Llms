@@ -28,6 +28,20 @@ export function canAutoTradeMarket(symbol: string, policy = getMarketPolicy()) {
   return policy.autoTradeMarkets.includes(symbol);
 }
 
+/**
+ * The only universe the War Room may stream, scan, quote, or execute.
+ * Manual preview narrows the saved selection to one market; automatic modes use
+ * the whole selection. Unknown/stale manual symbols and empty selections fail closed.
+ */
+export function getSelectedMarketUniverse(
+  symbol: string,
+  autoSelectMarket: boolean,
+  policy = getMarketPolicy()
+): string[] {
+  if (autoSelectMarket) return [...policy.autoTradeMarkets];
+  return policy.autoTradeMarkets.includes(symbol) ? [symbol] : [];
+}
+
 export function canLearnMarket(symbol: string, policy = getMarketPolicy()) {
   return policy.learnAllMarkets || policy.autoTradeMarkets.includes(symbol);
 }

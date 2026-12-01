@@ -1,4 +1,4 @@
-import { canAutoTradeMarket, getMarketPolicy, getMarketRankings, shouldPreferLaterEntry } from './marketPolicy.ts';
+import { canAutoTradeMarket, getMarketPolicy, getMarketRankings, getSelectedMarketUniverse, shouldPreferLaterEntry } from './marketPolicy.ts';
 import { DerivSessionBridge } from './derivService.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
@@ -71,6 +71,7 @@ export interface DebateMessage {
 
 export interface WarRoomStateSnapshot {
   running: boolean;
+  autoTradeMarkets: string[];
   settings: WarRoomSettings;
   strictSettings: StrictSettingsSnapshot;
   chrono: ChronometerState;
@@ -98,11 +99,6 @@ export interface WarRoomStateSnapshot {
   serverTs?: number;
 }
 
-const DEFAULT_CANDIDATE_MARKETS = [
-  'R_100', '1HZ100V', 'R_75', '1HZ75V', 'R_50', '1HZ50V',
-  'R_25', '1HZ25V', 'R_10', '1HZ10V', '1HZ15V', '1HZ30V',
-  '1HZ90V', 'RDBEAR', 'RDBULL',
-];
 const wiredTickBridges = new WeakSet<DerivSessionBridge>();
 
 export function ensureBridgeTickIngestion(bridge: DerivSessionBridge): void {
@@ -169,8 +165,6 @@ export class WarRoomController {
   private initialDistances = new Map<number, number>();
   private sellingInFlight = new Set<number>();
   private lastReconBeatWindow = -1;
-  private candidateMarkets: string[] = [...DEFAULT_CANDIDATE_MARKETS];
-  private marketsDiscoveredAt = 0;
   private scanCursor = 0;
   private lastRankBySymbol = new Map<string, MarketCandidateRank>();
   private cachedBarriers = new Map<string, { barriers: string[]; minSec: number; fetchedAt: number }>();
@@ -293,10 +287,15 @@ export class WarRoomController {
       this.startLoop();
     }
     const chrono = getChronometerState();
-    const recon = RECON_TRACKER.summarize(this.settings.symbol, chrono.windowId);
+    const activeUniverse = this.getActiveMarketUniverse();
+    const reconSymbol = activeUniverse.includes(this.settings.symbol)
+      ? this.settings.symbol
+      : activeUniverse[0] ?? '';
+    const recon = RECON_TRACKER.summarize(reconSymbol, chrono.windowId);
     const openPositions = this.bridge ? this.bridge.getSnapshot().openContracts.length : 0;
     return {
       running: this.settings.mode !== 'STANDBY',
+      autoTradeMarkets: [...getMarketPolicy().autoTradeMarkets],
       settings: {
         ...this.settings,
         maxTradesPerWindow: this.settings.maxOpenPositions,
@@ -315,33 +314,35 @@ export class WarRoomController {
     };
   }
 
+  private getActiveMarketUniverse(): string[] {
+    return getSelectedMarketUniverse(
+      this.settings.symbol,
+      this.settings.mode === 'AUTONOMOUS' || this.settings.autoSelectMarket
+    );
+  }
+
   private async ensureMarketStreams(): Promise<string[]> {
-    if (!this.bridge) {
-      return [this.settings.symbol];
+    const selectedMarkets = this.getActiveMarketUniverse();
+    if (this.bridge) {
+      // This also forgets every old stream when the saved selection changes or becomes empty.
+      await this.bridge.subscribeMultipleTicks(selectedMarkets, 70).catch(() => undefined);
     }
+    return selectedMarkets;
+  }
 
-    const policy = getMarketPolicy();
-    if (!this.settings.autoSelectMarket && this.settings.mode !== 'AUTONOMOUS') {
-      await this.bridge.subscribeMultipleTicks([this.settings.symbol]).catch(() => undefined);
-      return [this.settings.symbol];
+  /** Apply a newly saved allowlist immediately instead of waiting for the next scan. */
+  public reloadMarketPolicy(): void {
+    const selectedMarkets = getMarketPolicy().autoTradeMarkets;
+    if (!selectedMarkets.includes(this.settings.symbol)) {
+      this.settings.symbol = selectedMarkets[0] ?? '';
     }
-
-    if (Date.now() - this.marketsDiscoveredAt > 10 * 60 * 1000 || this.candidateMarkets.length === 0) {
-      try {
-        const discovered = await this.bridge.discoverNotouchIntradaySymbols(35);
-        if (discovered.length > 0) {
-          this.candidateMarkets = discovered;
-          this.marketsDiscoveredAt = Date.now();
-        }
-      } catch {
-        // Keep existing candidate markets
-      }
+    this.marketRankings = [];
+    this.latestMatrix = [];
+    this.latestVotes = [];
+    if (this.settings.mode !== 'STANDBY') {
+      void this.ensureMarketStreams().catch(() => undefined);
     }
-
-    const streams = this.settings.mode !== 'AUTONOMOUS' ? this.candidateMarkets
-      : policy.learnAllMarkets ? [...new Set([...policy.autoTradeMarkets, ...this.candidateMarkets])] : policy.autoTradeMarkets;
-    await this.bridge.subscribeMultipleTicks(streams, this.settings.mode === 'AUTONOMOUS' ? 70 : 35).catch(() => undefined);
-    return this.candidateMarkets;
+    this.emitState();
   }
 
   public updateSettings(next: Partial<WarRoomSettings>): WarRoomStateSnapshot {
@@ -673,18 +674,24 @@ export class WarRoomController {
       const activeAccount = snap?.activeAccount;
       const connectedReady = Boolean(this.bridge && snap?.connected && snap.activeLoginid);
 
-      let activeUniverse = [this.settings.symbol];
+      let activeUniverse = this.getActiveMarketUniverse();
       if (this.bridge && connectedReady) {
         // Non-blocking portfolio sync so it never delays signal-to-execution
         void this.bridge.syncPortfolioAndHistory(false).catch(() => undefined);
-        activeUniverse = await this.ensureMarketStreams();
-      } else if (this.settings.autoSelectMarket) {
-        activeUniverse = this.candidateMarkets;
+        await this.ensureMarketStreams();
+        // The selection may have changed while Deriv subscriptions were updating.
+        activeUniverse = this.getActiveMarketUniverse();
       }
 
       const autonomous = this.settings.mode === 'AUTONOMOUS';
-      if (autonomous) activeUniverse = getMarketPolicy().autoTradeMarkets;
       const autoRank = autonomous || this.settings.autoSelectMarket;
+      if (activeUniverse.length === 0) {
+        this.marketRankings = [];
+        this.latestMatrix = [];
+        this.latestVotes = [];
+        this.emitState();
+        return this.getSnapshot();
+      }
       const history = autonomous && activeUniverse.length ? getMarketRankings() : null;
       const marketScores = new Map(history?.markets.map((row) => [row.symbol, row.score]));
       const entriesByMarket = new Map<string, NonNullable<typeof history>['entries']>();
@@ -736,14 +743,14 @@ export class WarRoomController {
             1,
             'Agent 01 · Window Chronometrist',
             'RECON_LOCK',
-            `Min 0–2 Reconnaissance active across all ${activeUniverse.length} eligible Deriv NOTOUCH markets. Execution gate opens at t=120s (${Math.max(0, Math.round(120 - chrono.elapsedSec))}s remaining).`
+            `Min 0–2 Reconnaissance active across ${activeUniverse.length} selected Deriv NOTOUCH market${activeUniverse.length === 1 ? '' : 's'}. Execution gate opens at t=120s (${Math.max(0, Math.round(120 - chrono.elapsedSec))}s remaining).`
           );
         }
         this.emitState();
         return this.getSnapshot();
       }
 
-      // Quote top recon markets PLUS a rotating slice of the rest of the universe so ALL NOTOUCH markets are scanned & traded
+      // Quote top recon markets plus a rotating slice of the remaining SELECTED markets.
       let symbolsToQuote: string[];
       if (!autoRank) {
         symbolsToQuote = [this.settings.symbol];
@@ -922,8 +929,9 @@ export class WarRoomController {
       );
 
       const marketEvaluations: MarketEvalResult[] = [];
+      const latestUniverse = this.getActiveMarketUniverse();
       for (const res of evalResults) {
-        if (res.status === 'fulfilled' && res.value) {
+        if (res.status === 'fulfilled' && res.value && latestUniverse.includes(res.value.symbol)) {
           marketEvaluations.push(res.value);
         }
       }
@@ -951,7 +959,7 @@ export class WarRoomController {
           3,
           'Agent 03 · Auto-Market Scanner',
           'MARKET_SWITCH',
-          `Auto-selected best market ${winner.symbol} (EV ${(winner.topCell.expectedValuePerDollar * 100).toFixed(2)}%, FPT ${(winner.topCell.fptSurvivalProb * 100).toFixed(1)}%, ${winner.council.approvals}/19 approvals) across ${activeUniverse.length} Deriv NOTOUCH markets.`
+          `Auto-selected best market ${winner.symbol} (EV ${(winner.topCell.expectedValuePerDollar * 100).toFixed(2)}%, FPT ${(winner.topCell.fptSurvivalProb * 100).toFixed(1)}%, ${winner.council.approvals}/19 approvals) across ${activeUniverse.length} selected Deriv NOTOUCH markets.`
         );
       }
 

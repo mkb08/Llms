@@ -143,6 +143,10 @@ export function WarRoomSection({
       setErrMsg('Connect your Deriv Demo or Real account in Deriv Bridge before starting Live Auto-Trading.');
       return;
     }
+    if (mode === 'AUTONOMOUS' && (state?.autoTradeMarkets.length ?? 0) === 0) {
+      setErrMsg('Select and save at least one market before starting Auto-Trading.');
+      return;
+    }
     if (
       mode === 'AUTONOMOUS' &&
       derivSnapshot?.activeAccount &&
@@ -155,7 +159,13 @@ export function WarRoomSection({
     }
 
     const nextAuto = overrideAuto ?? autoSelectMarket;
-    const nextSym = (overrideSymbol ?? symbol).trim() || 'R_100';
+    const allowedMarkets = state?.autoTradeMarkets ?? [];
+    const requestedSymbol = (overrideSymbol ?? symbol).trim();
+    const nextSym = nextAuto
+      ? requestedSymbol
+      : allowedMarkets.includes(requestedSymbol)
+        ? requestedSymbol
+        : allowedMarkets[0] ?? '';
 
     configSeqRef.current += 1;
     setBusy(true);
@@ -238,9 +248,19 @@ export function WarRoomSection({
 
   const handleToggleAutoMarket = async () => {
     const nextAuto = !autoSelectMarket;
+    const allowedMarkets = state?.autoTradeMarkets ?? [];
+    const nextSymbol = (nextAuto || allowedMarkets.includes(symbol)) ? symbol : allowedMarkets[0] ?? '';
     setAutoSelectMarket(nextAuto);
+    setSymbol(nextSymbol);
     if (state && state.settings.mode !== 'STANDBY') {
-      await pushConfig(state.settings.mode, nextAuto);
+      await pushConfig(state.settings.mode, nextAuto, nextSymbol);
+    }
+  };
+
+  const handleMarketsSaved = (markets: string[]) => {
+    setState((current) => current ? { ...current, autoTradeMarkets: markets } : current);
+    if (!autoSelectMarket && !markets.includes(symbol)) {
+      setSymbol(markets[0] ?? '');
     }
   };
 
@@ -326,6 +346,7 @@ export function WarRoomSection({
   const closedContracts = derivSnapshot?.closedContracts ?? [];
   const recentTx = derivSnapshot?.transactions ?? [];
   const marketRankings = state?.marketRankings ?? [];
+  const selectedMarkets = state?.autoTradeMarkets ?? [];
 
   const paramsChangedWhileRunning =
     isRunning &&
@@ -338,13 +359,13 @@ export function WarRoomSection({
 
   return (
     <div className="space-y-8">
-      <MarketPolicyControls sessionId={sessionId} />
+      <MarketPolicyControls sessionId={sessionId} onMarketsSaved={handleMarketsSaved} />
       {/* Start / Stop Auto-Trading & Fixed Stake Command Console */}
       <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div className="space-y-1">
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Continuous Auto-Trader · Scans All Deriv NOTOUCH Markets · Runs Until You Stop It
+              Continuous Auto-Trader · Scans Only Your Selected Deriv NOTOUCH Markets · Runs Until You Stop It
             </p>
             <h2 className="text-xl font-semibold text-slate-900 dark:text-slate-50">
               Auto-Trading Control & Fixed Stake Console
@@ -372,7 +393,8 @@ export function WarRoomSection({
             {!isRunning ? (
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || selectedMarkets.length === 0}
+                title={selectedMarkets.length === 0 ? 'Select and save at least one market first' : undefined}
                 onClick={() => void pushConfig('AUTONOMOUS')}
                 className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
               >
@@ -533,16 +555,22 @@ export function WarRoomSection({
                 {autoSelectMarket ? 'AUTO PREVIEW' : 'MANUAL PREVIEW'}
               </button>
             </div>
-            <input
-              type="text"
-              disabled={autoSelectMarket}
-              value={autoSelectMarket ? `AUTO · ${state?.settings.symbol || symbol}` : symbol}
-              onChange={(e) => setSymbol(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void applyParamsWhileRunning();
-              }}
-              className="w-full px-2.5 py-2 font-mono font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 disabled:opacity-80"
-            />
+            {autoSelectMarket ? (
+              <div className="w-full rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-2 font-mono text-xs font-semibold dark:border-slate-700 dark:bg-slate-950">
+                AUTO · {selectedMarkets.length} SELECTED
+              </div>
+            ) : (
+              <select
+                aria-label="Manual preview market"
+                disabled={busy || selectedMarkets.length === 0}
+                value={selectedMarkets.includes(symbol) ? symbol : ''}
+                onChange={(e) => setSymbol(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-2 font-mono font-semibold dark:border-slate-700 dark:bg-slate-950 disabled:opacity-80"
+              >
+                {selectedMarkets.length === 0 && <option value="">No saved markets</option>}
+                {selectedMarkets.map((market) => <option key={market} value={market}>{market}</option>)}
+              </select>
+            )}
           </div>
 
           <label className="space-y-1">
@@ -591,19 +619,25 @@ export function WarRoomSection({
           </div>
         </div>
 
+        {selectedMarkets.length === 0 && (
+          <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+            No markets selected. Streaming, scanning, and new Autopilot execution are blocked until you select and save at least one market above.
+          </div>
+        )}
+
         {savedNotice && (
           <div className="border border-emerald-300 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 rounded-lg px-4 py-2.5 text-xs font-medium">
             {savedNotice} · Persisted to the configured database and enforced on every execution cycle.
           </div>
         )}
 
-        {/* Auto-Market Scanner Leaderboard across ALL Eligible Deriv NOTOUCH Markets */}
+        {/* Auto-Market Scanner Leaderboard across the saved market selection only */}
         {marketRankings.length > 0 && (
           <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-slate-50/70 dark:bg-slate-950/60 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-sky-500" />
-                Scanning All {marketRankings.length} Eligible Deriv NOTOUCH Markets Live
+                Scanning {marketRankings.length} Selected Deriv NOTOUCH Market{marketRankings.length === 1 ? '' : 's'} Live
               </span>
               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                 Active Winner: <strong className="text-slate-900 dark:text-slate-100">{state?.settings.symbol}</strong>
