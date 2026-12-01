@@ -1,3 +1,4 @@
+import { canAutoTradeMarket, getMarketPolicy, getMarketRankings, shouldPreferLaterEntry } from './marketPolicy.ts';
 import { DerivSessionBridge } from './derivService.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
@@ -319,7 +320,8 @@ export class WarRoomController {
       return [this.settings.symbol];
     }
 
-    if (!this.settings.autoSelectMarket) {
+    const policy = getMarketPolicy();
+    if (!this.settings.autoSelectMarket && this.settings.mode !== 'AUTONOMOUS') {
       await this.bridge.subscribeMultipleTicks([this.settings.symbol]).catch(() => undefined);
       return [this.settings.symbol];
     }
@@ -336,7 +338,9 @@ export class WarRoomController {
       }
     }
 
-    await this.bridge.subscribeMultipleTicks(this.candidateMarkets).catch(() => undefined);
+    const streams = this.settings.mode !== 'AUTONOMOUS' ? this.candidateMarkets
+      : policy.learnAllMarkets ? [...new Set([...policy.autoTradeMarkets, ...this.candidateMarkets])] : policy.autoTradeMarkets;
+    await this.bridge.subscribeMultipleTicks(streams, this.settings.mode === 'AUTONOMOUS' ? 70 : 35).catch(() => undefined);
     return this.candidateMarkets;
   }
 
@@ -398,7 +402,9 @@ export class WarRoomController {
       const accountLabel = acc
         ? `${acc.isVirtual ? 'Demo' : 'Real'} (${acc.loginid})`
         : 'Preview';
-      const marketLabel = this.settings.autoSelectMarket
+      const marketLabel = this.settings.mode === 'AUTONOMOUS'
+        ? 'Saved market allowlist'
+        : this.settings.autoSelectMarket
         ? 'Auto-Select Best Market'
         : `Manual (${this.settings.symbol})`;
 
@@ -555,7 +561,7 @@ export class WarRoomController {
         17,
         'Agent 17 · Settlement Ledger',
         profit >= 0 ? 'WON' : 'LOST',
-        `Contract #${cid} on ${String(closed.symbol)} settled ${profit >= 0 ? '+' : ''}${profit.toFixed(2)}. Trade stored in the learning ledger and learned from immediately.`
+        `Contract #${cid} on ${String(closed.symbol)} settled ${profit >= 0 ? '+' : ''}${profit.toFixed(2)}. Trade stored in the learning ledger.`
       );
     }
   }
@@ -676,6 +682,22 @@ export class WarRoomController {
         activeUniverse = this.candidateMarkets;
       }
 
+      const autonomous = this.settings.mode === 'AUTONOMOUS';
+      if (autonomous) activeUniverse = getMarketPolicy().autoTradeMarkets;
+      const autoRank = autonomous || this.settings.autoSelectMarket;
+      const history = autonomous && activeUniverse.length ? getMarketRankings() : null;
+      const marketScores = new Map(history?.markets.map((row) => [row.symbol, row.score]));
+      const entriesByMarket = new Map<string, NonNullable<typeof history>['entries']>();
+      for (const row of history?.entries ?? []) {
+        if (!entriesByMarket.has(row.symbol)) entriesByMarket.set(row.symbol, []);
+        entriesByMarket.get(row.symbol)!.push(row);
+      }
+      const entryScore = (symbol: string, elapsed: number) => entriesByMarket.get(symbol)
+        ?.find((row) => row.entrySec === Math.floor(elapsed / 10) * 10)?.score ?? 0;
+      const historicalOrder = (a: string, b: string, elapsed = chrono.elapsedSec) =>
+        entryScore(b, elapsed) - entryScore(a, elapsed) ||
+        (marketScores.get(b) ?? 0) - (marketScores.get(a) ?? 0);
+
       if (!chrono.executionGateOpen && !forcePreview) {
         const reconRanks = activeUniverse
           .map((sym) => {
@@ -697,7 +719,7 @@ export class WarRoomController {
           })
           .sort((a, b) => b.score - a.score);
 
-        if (this.settings.autoSelectMarket && reconRanks.length > 0) {
+        if (autoRank && reconRanks.length > 0) {
           this.settings.symbol = reconRanks[0].symbol;
           reconRanks[0].selected = true;
         } else {
@@ -723,13 +745,13 @@ export class WarRoomController {
 
       // Quote top recon markets PLUS a rotating slice of the rest of the universe so ALL NOTOUCH markets are scanned & traded
       let symbolsToQuote: string[];
-      if (!this.settings.autoSelectMarket) {
+      if (!autoRank) {
         symbolsToQuote = [this.settings.symbol];
       } else {
         const byRecon = [...activeUniverse].sort((a, b) => {
           const ra = RECON_TRACKER.summarize(a, chrono.windowId);
           const rb = RECON_TRACKER.summarize(b, chrono.windowId);
-          return scoreReconQuality(rb) - scoreReconQuality(ra);
+          return historicalOrder(a, b) || scoreReconQuality(rb) - scoreReconQuality(ra);
         });
         const topCore = byRecon.slice(0, 4);
         const remainder = byRecon.slice(4);
@@ -793,7 +815,7 @@ export class WarRoomController {
             const isTopCore = symbolsToQuote.indexOf(candSym) < 4;
             const barriersSubset = isTopCore ? barriers : barriers.slice(0, 2);
             const durations =
-              !this.settings.autoSelectMarket && alignedSec > 125
+              !autoRank && alignedSec > 125
                 ? [
                     { duration: 2, durationUnit: 'm' },
                     { duration: alignedSec, durationUnit: 's' },
@@ -916,12 +938,12 @@ export class WarRoomController {
         const pa = verdictPriority[a.council.consensusVerdict];
         const pb = verdictPriority[b.council.consensusVerdict];
         if (pa !== pb) return pb - pa;
-        return b.topCell.score - a.topCell.score;
+        return historicalOrder(a.symbol, b.symbol) || b.topCell.score - a.topCell.score;
       });
 
       const winner = marketEvaluations[0];
       const prevSymbol = this.settings.symbol;
-      if (this.settings.autoSelectMarket && winner.symbol !== prevSymbol) {
+      if (autoRank && winner.symbol !== prevSymbol) {
         this.settings.symbol = winner.symbol;
         this.pushDebate(
           chrono.windowId,
@@ -997,7 +1019,9 @@ export class WarRoomController {
       // Strict max-open-positions fill: every council-approved executable market is
       // opened at the saved fixed stake until the saved open-position cap is reached.
       const bridge = this.bridge;
-      if (this.settings.mode === 'AUTONOMOUS' && bridge && activeAccount) {
+      const entryClock = getChronometerState();
+      if (this.settings.mode === 'AUTONOMOUS' && bridge && activeAccount &&
+          entryClock.executionGateOpen && entryClock.windowId === chrono.windowId) {
         const openPositionsNow = bridge.getSnapshot().openContracts.length;
         const strictCap = this.settings.maxOpenPositions;
         const slots = computeExecutableSlots(strictCap, openPositionsNow);
@@ -1114,7 +1138,13 @@ export class WarRoomController {
         // Fill every free slot in parallel so each candidate is bought on its own fresh quote.
         const candidates: Candidate[] = [];
         let blockedDuplicates = 0;
+        // Quotes are asynchronous: check the latest saved list, not the scan-start list.
+        const livePolicy = getMarketPolicy();
+        executable.sort((a, b) => historicalOrder(a.symbol, b.symbol, entryClock.elapsedSec) || b.topCell.score - a.topCell.score);
         for (const candidate of executable) {
+          if (!canAutoTradeMarket(candidate.topCell.symbol, livePolicy)) continue;
+          if (shouldPreferLaterEntry(entriesByMarket.get(candidate.symbol) ?? [], entryClock.elapsedSec,
+            (sec) => getChronometerState(entryClock.windowId + sec).executionGateOpen)) continue;
           if (candidates.length >= slots) break;
           if (this.hasOpenPositionFor(candidate.topCell.symbol, candidate.topCell.barrier, candidate.topCell.spot)) {
             blockedDuplicates += 1;
@@ -1166,10 +1196,10 @@ export class WarRoomController {
                 councilApprovals: candidate.council.approvals,
                 councilVetoes: candidate.council.hardVetoes,
                 windowId: chrono.windowId,
-                entryElapsedSec: chrono.elapsedSec,
+                entryElapsedSec: entryClock.elapsedSec,
                 context: {
                   windowId: chrono.windowId,
-                  entryElapsedSec: chrono.elapsedSec,
+                  entryElapsedSec: entryClock.elapsedSec,
                   volRatio: candidate.recon.volRatio,
                   hurst: candidate.recon.hurstExponent,
                   driftPerSec: candidate.recon.driftPerSec,

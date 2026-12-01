@@ -1,3 +1,4 @@
+import { canAutoTradeMarket, canLearnMarket, getMarketPolicy, getMarketRankings, saveMarketPolicy, shouldPreferLaterEntry, winConfidence } from '../server/marketPolicy.ts';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -317,5 +318,58 @@ describe('post-trade learning pipeline', () => {
     LEARNING_ORCHESTRATOR.onTradeClosed(trade);
     const after = LEARNING_ORCHESTRATOR.getStats().tradesLearned;
     assert.ok(after >= before + 1);
+  });
+});
+
+describe('strict market policy and scoped rankings', () => {
+  it('persists the selection and scopes outcomes and pending learning without discarding history', () => {
+    const original = getMarketPolicy();
+    const ids: string[] = [];
+    const db = DATA_COLLECTOR.getDb();
+    const close = (symbol: string, profit: number, elapsed: number) => {
+      const contractId = `market_test_${Math.random()}`;
+      const id = TRADE_LEDGER.recordDecision({ mode: 'shadow', symbol, stake: 10, entryElapsedSec: elapsed });
+      ids.push(id);
+      TRADE_LEDGER.attachContract(id, contractId);
+      TRADE_LEDGER.close({ mode: 'shadow', contractId, buyPrice: 10, sellPrice: 10 + profit, profit, source: 'test' });
+    };
+    try {
+      saveMarketPolicy({ autoTradeMarkets: ['TEST_A', ' TEST_A ', 'TEST_B'], learnAllMarkets: false });
+      assert.deepEqual(getMarketPolicy().autoTradeMarkets, ['TEST_A', 'TEST_B']);
+      assert.throws(() => saveMarketPolicy({ autoTradeMarkets: ['TEST_A', '*'], learnAllMarkets: true }));
+      assert.equal(canLearnMarket('TEST_C'), false);
+      assert.equal(canLearnMarket('TEST_B'), true);
+      assert.equal(canAutoTradeMarket('TEST_A'), true);
+      assert.equal(canAutoTradeMarket('TEST_C'), false);
+      close('TEST_A', 2, 149);
+      close('TEST_A', -10, 141);
+      close('TEST_C', 2, 170);
+      assert.deepEqual(getMarketRankings().entries.map(({ symbol, entrySec, trials, wins }) =>
+        ({ symbol, entrySec, trials, wins })), [{ symbol: 'TEST_A', entrySec: 140, trials: 2, wins: 1 }]);
+      assert.equal(TRADE_LEDGER.getUnlearnedClosed(1000).filter(t => ids.includes(t.id)).length, 2);
+      saveMarketPolicy({ learnAllMarkets: true });
+      assert.equal(canLearnMarket('TEST_C'), true);
+      assert.equal(canAutoTradeMarket('TEST_C'), false);
+      assert.equal(getMarketRankings().markets.some(row => row.symbol === 'TEST_C'), true);
+      assert.equal(TRADE_LEDGER.getUnlearnedClosed(1000).filter(t => ids.includes(t.id)).length, 3);
+      saveMarketPolicy({ autoTradeMarkets: [], learnAllMarkets: false });
+      assert.deepEqual(getMarketRankings(), { markets: [], entries: [] });
+      assert.equal(canAutoTradeMarket('TEST_A'), false); // A previously eligible quote is now blocked.
+    } finally {
+      for (const id of ids) db.prepare('DELETE FROM trades WHERE id = ?').run(id);
+      saveMarketPolicy(original);
+    }
+  });
+
+  it('favors well-supported wins and waits only for stronger, executable future entry buckets', () => {
+    assert.ok(winConfidence(18, 20) > winConfidence(1, 1));
+    const entries = [
+      { entrySec: 140, score: 0.3, trials: 10 },
+      { entrySec: 160, score: 0.6, trials: 12 },
+      { entrySec: 180, score: 0.8, trials: 2 },
+    ];
+    assert.equal(shouldPreferLaterEntry(entries, 145, () => true), true);
+    assert.equal(shouldPreferLaterEntry(entries, 145, () => false), false);
+    assert.equal(shouldPreferLaterEntry(entries, 160, () => true), false);
   });
 });

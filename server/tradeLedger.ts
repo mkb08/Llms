@@ -1,3 +1,4 @@
+import { learningMarketFilter } from './marketPolicy.ts';
 import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 
@@ -492,13 +493,14 @@ export class TradeLedger {
 
   /** Closed trades the learning pipeline has not consumed yet, oldest first. */
   public getUnlearnedClosed(limit = 200): TradeRow[] {
+    const { sql, params } = learningMarketFilter();
     this.init();
     return this.db
       .prepare(
-        `SELECT * FROM trades WHERE status = 'closed' AND learned_at IS NULL AND outcome IS NOT NULL
+        `SELECT * FROM trades WHERE status = 'closed' AND learned_at IS NULL AND outcome IN ('win', 'loss') ${sql}
          ORDER BY closed_at ASC LIMIT ?`
       )
-      .all(limit) as TradeRow[];
+      .all(...params, limit) as TradeRow[];
   }
 
   public getStats(): {

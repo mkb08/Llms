@@ -1,3 +1,4 @@
+import { learningMarketFilter } from './marketPolicy.ts';
 import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
@@ -267,12 +268,13 @@ export class LessonStore {
   /** Aggregate many trades into durable rules (support-weighted, no single-trade rules). */
   public buildRollingLessons(): LessonArtifact[] {
     this.init();
+    const { sql, params } = learningMarketFilter();
     const rows = DATA_COLLECTOR.getDb()
       .prepare(
         `SELECT symbol, direction, break_even, profit, stake, context_json, outcome
-         FROM trades WHERE status = 'closed' AND outcome IN ('win','loss') ORDER BY closed_at DESC LIMIT 400`
+         FROM trades WHERE status = 'closed' AND outcome IN ('win','loss') ${sql} ORDER BY closed_at DESC LIMIT 400`
       )
-      .all() as {
+      .all(...params) as {
       symbol: string;
       direction: string | null;
       break_even: number | null;

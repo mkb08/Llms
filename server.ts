@@ -1,3 +1,4 @@
+import { getMarketPolicy, saveMarketPolicy, getMarketRankings } from './server/marketPolicy.ts';
 import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import http from 'node:http';
@@ -442,6 +443,18 @@ async function startServer() {
     }
   });
 
+  app.get('/api/learning/markets', (_req, res) => {
+    res.json({ ...getMarketPolicy(), ...getMarketRankings() });
+  });
+
+  app.post('/api/learning/markets', (req, res) => {
+    try {
+      res.json(saveMarketPolicy({ learnAllMarkets: req.body?.learnAllMarkets }));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid learning scope.' });
+    }
+  });
+
   app.get('/api/learning/state', (_req: Request, res: Response) => {
     const base = LEARNING_ENGINE.getStateSummary();
     res.json({
@@ -514,6 +527,7 @@ async function startServer() {
     }
     const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
     try {
+      if (req.body?.autoTradeMarkets !== undefined) saveMarketPolicy({ autoTradeMarkets: req.body.autoTradeMarkets });
       const next = ctrl.updateSettings(req.body ?? {});
       res.json(next);
     } catch (err) {

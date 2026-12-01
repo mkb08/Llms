@@ -1,3 +1,4 @@
+import { canLearnMarket } from './marketPolicy.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 
 export interface BetaPosterior {
@@ -220,7 +221,7 @@ export class SelfLearningEngine {
   }
 
   public async runCounterfactualReplayAsync(windowId: number, symbol: string) {
-    await DATA_COLLECTOR.syncWindowFromPostgres(windowId, symbol);
+    if (canLearnMarket(symbol)) await DATA_COLLECTOR.syncWindowFromPostgres(windowId, symbol);
     return this.runCounterfactualReplay(windowId, symbol);
   }
 
@@ -232,6 +233,9 @@ export class SelfLearningEngine {
     bestCell: string | null;
     lesson: string;
   } {
+    if (!canLearnMarket(symbol)) {
+      return { windowId, symbol, evaluated: 0, wins: 0, bestCell: null, lesson: 'Market excluded by learning settings.' };
+    }
     const ticks = DATA_COLLECTOR.getTicksForWindow(windowId, symbol);
     const snapshots = DATA_COLLECTOR.getMatrixSnapshots(windowId, symbol);
 

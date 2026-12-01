@@ -1067,14 +1067,14 @@ export class DerivSessionBridge {
     await this.subscribeMultipleTicks([symbol]);
   }
 
-  public async subscribeMultipleTicks(symbols: string[]): Promise<void> {
+  public async subscribeMultipleTicks(symbols: string[], limit = 35): Promise<void> {
     const cleanSymbols = Array.from(
       new Set(
         symbols
           .map((s) => s.trim())
           .filter((s) => /^[A-Za-z0-9_.-]{2,32}$/.test(s))
       )
-    ).slice(0, 35);
+    ).slice(0, limit);
 
     if (cleanSymbols.length === 0) return;
 

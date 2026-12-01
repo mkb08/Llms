@@ -1,3 +1,4 @@
+import { canLearnMarket } from './marketPolicy.ts';
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
 import { LEARNING_AGENT } from './learningAgent.ts';
 import { MATRIX_LAB } from './matrixLab.ts';
@@ -154,7 +155,7 @@ class LearningOrchestrator {
   }
 
   private learnStrictly(trade: TradeRow): void {
-    if (!trade || trade.status !== 'closed') return;
+    if (!trade || !canLearnMarket(trade.symbol) || trade.status !== 'closed') return;
     if (trade.outcome !== 'win' && trade.outcome !== 'loss') return;
 
     const won = trade.outcome === 'win';
@@ -221,6 +222,7 @@ class LearningOrchestrator {
 
   /** Fan-out at window close for the background labs. */
   public onWindowClosed(windowId: number, symbol: string): void {
+    if (!canLearnMarket(symbol)) return;
     MATRIX_LAB.enqueueWindowClose(windowId, symbol);
     const deep = MATRIX_LAB.getDeepSymbols().includes(symbol);
     if (!deep) return;

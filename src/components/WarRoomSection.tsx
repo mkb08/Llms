@@ -1,3 +1,4 @@
+import MarketPolicyControls from './MarketPolicyControls';
 import { useEffect, useRef, useState } from 'react';
 import { Activity, Play, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Square } from 'lucide-react';
 import {
@@ -337,6 +338,7 @@ export function WarRoomSection({
 
   return (
     <div className="space-y-8">
+      <MarketPolicyControls sessionId={sessionId} />
       {/* Start / Stop Auto-Trading & Fixed Stake Command Console */}
       <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
@@ -528,7 +530,7 @@ export function WarRoomSection({
                 }`}
               >
                 <Sparkles className="w-3 h-3" />
-                {autoSelectMarket ? 'AUTO ALL' : 'MANUAL'}
+                {autoSelectMarket ? 'AUTO PREVIEW' : 'MANUAL PREVIEW'}
               </button>
             </div>
             <input
