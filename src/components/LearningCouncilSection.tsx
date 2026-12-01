@@ -2,11 +2,11 @@ import { Check, Minus } from 'lucide-react';
 import { LEARNING_COUNCIL_METHODS } from '../data/learningCouncilData';
 import { LearningEngineSection } from './LearningEngineSection';
 
-export function LearningCouncilSection() {
+export function LearningCouncilSection({ sessionId }: { sessionId?: string | null }) {
   return (
     <div className="space-y-8">
       {/* Live learning stack: ledger, matrix lab, universal agent (Request #2) */}
-      <LearningEngineSection />
+      <LearningEngineSection sessionId={sessionId} />
 
       {/* Header Summary */}
       <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 md:p-8 space-y-4">

@@ -1,4 +1,5 @@
 import MarketPolicyControls from './MarketPolicyControls';
+import { OpenPositionTimer } from './OpenPositionTimer';
 import { useEffect, useRef, useState } from 'react';
 import { Activity, Play, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Square } from 'lucide-react';
 import {
@@ -41,6 +42,7 @@ export function WarRoomSection({
   const [sellingCid, setSellingCid] = useState<number | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [pendingRealConfirm, setPendingRealConfirm] = useState(false);
   const configSeqRef = useRef(0);
   // Untouched inputs are hydrated from the saved strict settings; user edits are never clobbered by polling.
   const inputsDirtyRef = useRef(false);
@@ -127,7 +129,8 @@ export function WarRoomSection({
   const pushConfig = async (
     mode: WarRoomMode,
     overrideAuto?: boolean,
-    overrideSymbol?: string
+    overrideSymbol?: string,
+    confirmedReal = false
   ) => {
     const parsedStake = Number(stake);
     if (Number.isNaN(parsedStake) || parsedStake < 0.35 || parsedStake > 50000) {
@@ -151,12 +154,14 @@ export function WarRoomSection({
       mode === 'AUTONOMOUS' &&
       derivSnapshot?.activeAccount &&
       !derivSnapshot.activeAccount.isVirtual &&
-      !window.confirm(
-        `Start LIVE REAL-MONEY Auto-Trading on ${derivSnapshot.activeAccount.loginid} with fixed stake ${parsedStake.toFixed(2)} ${derivSnapshot.activeAccount.currency}?`
-      )
+      !confirmedReal &&
+      !isRunning
     ) {
+      setErrMsg(null);
+      setPendingRealConfirm(true);
       return;
     }
+    setPendingRealConfirm(false);
 
     const nextAuto = overrideAuto ?? autoSelectMarket;
     const allowedMarkets = state?.autoTradeMarkets ?? [];
@@ -455,6 +460,33 @@ export function WarRoomSection({
           </div>
         </div>
 
+        {pendingRealConfirm && activeAcc && !activeAcc.isVirtual && (
+          <div className="rounded-lg border border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <span className="text-amber-900 dark:text-amber-100 font-medium">
+              Confirm LIVE REAL-MONEY Auto-Trading on <span className="font-mono font-semibold">{activeAcc.loginid}</span> with fixed stake{' '}
+              <span className="font-mono font-semibold">{displayStake} {currency}</span>?
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void pushConfig('AUTONOMOUS', undefined, undefined, true)}
+                className="px-3 py-1.5 font-semibold rounded-md bg-amber-600 hover:bg-amber-700 text-white cursor-pointer"
+              >
+                Confirm Start Live
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setPendingRealConfirm(false)}
+                className="px-3 py-1.5 font-semibold rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Selected Account, Fixed Stake & Auto-Market Parameters */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8 gap-3 text-xs items-end">
           <div className="space-y-1">
@@ -741,8 +773,8 @@ export function WarRoomSection({
                 const profit = Number(c.profit ?? 0);
                 const isValidSell = Number(c.is_valid_to_sell ?? 0) === 1;
                 return (
-                  <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
-                    <div className="space-y-1 min-w-0">
+                  <div key={cid} className="p-4 flex items-start sm:items-center justify-between gap-4 text-xs">
+                    <div className="space-y-1 min-w-0 flex-1">
                       <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
                         #{cid} · {String(c.underlying_symbol || c.underlying || c.symbol || '')} ·{' '}
                         {String(c.contract_type || 'NOTOUCH')}
@@ -756,6 +788,11 @@ export function WarRoomSection({
                           {String(c.longcode)}
                         </div>
                       )}
+                      <OpenPositionTimer
+                        contract={c}
+                        serverTs={derivSnapshot?.serverTs ?? state?.serverTs}
+                        profit={profit}
+                      />
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
                       <span

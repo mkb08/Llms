@@ -1,6 +1,6 @@
 import { getMarketPolicy, saveMarketPolicy, getMarketRankings } from './server/marketPolicy.ts';
 import 'dotenv/config';
-import express, { Request, Response, NextFunction } from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -9,11 +9,11 @@ import {
   parseDerivFallbackInput,
   SESSION_MANAGER,
 } from './server/derivService.ts';
-import { BRAIN_ROUTER, Last3MinEvaluationInput } from './server/brainRouter.ts';
+import { BRAIN_ROUTER, type Last3MinEvaluationInput } from './server/brainRouter.ts';
 import {
   evaluateMatrixCell,
   getChronometerState,
-  MatrixCellEvaluation,
+  type MatrixCellEvaluation,
   RECON_TRACKER,
 } from './server/windowMatrix.ts';
 import { DATA_COLLECTOR } from './server/dataCollector.ts';
@@ -31,7 +31,18 @@ import { LESSON_STORE } from './server/lessonStore.ts';
 import { ACCOUNT_MEMORY } from './server/accountMemory.ts';
 import { SYSTEM_SCOPE, isValidLoginid, runWithAccount } from './server/accountScope.ts';
 
-const PORT = Number(process.env.PORT || 3000);
+function parseCliFlag(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx >= 0 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  const eq = process.argv.find((a) => a.startsWith(`${flag}=`));
+  return eq ? eq.slice(flag.length + 1) : undefined;
+}
+
+const cliPort = Number(parseCliFlag('--port'));
+const PORT = Number.isFinite(cliPort) && cliPort > 0 ? cliPort : Number(process.env.PORT || 3000);
+const HOST = parseCliFlag('--host') || '0.0.0.0';
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 process.on('unhandledRejection', (reason) => {
@@ -107,16 +118,28 @@ async function activateAccountMemory(bridge: ReturnType<typeof SESSION_MANAGER.c
 }
 
 async function startServer() {
-  // 1) Per-account memory: local schema migration, cloud migration, full restore
-  //    of every learned row (trades, arms, priors, lessons, patterns, RL,
-  //    strategies, agent model) from Neon into the local cache, reload learners.
-  await ACCOUNT_MEMORY.init();
-  await ACCOUNT_MEMORY.initPostgres();
+  // 1) Initialize fast synchronous local SQLite schema before accepting HTTP traffic
+  //    so pre-warming & health checks respond immediately (<1s).
+  ACCOUNT_MEMORY.initLocal();
   await LEARNING_ENGINE.init();
-  // Saved stake / max-open-positions may have been hydrated from the cloud DB during init.
   WAR_ROOM_MANAGER.reloadPersistedStrictSettings();
-  // Trade ledger, matrix lab, patterns, RL, strategy search, lessons, learning agent.
-  await LEARNING_ORCHESTRATOR.init();
+
+  // 2) Hydrate cloud Neon PostgreSQL memory + orchestrator recovery in background
+  //    so large cloud tables never stall server port readiness.
+  const bootstrapCloudAndLearning = async () => {
+    try {
+      await ACCOUNT_MEMORY.init();
+      await ACCOUNT_MEMORY.initPostgres();
+      await LEARNING_ENGINE.init();
+      WAR_ROOM_MANAGER.reloadPersistedStrictSettings();
+      await LEARNING_ORCHESTRATOR.init();
+    } catch (err) {
+      console.error(
+        '[Bootstrap] Cloud memory / learning init error:',
+        err instanceof Error ? err.stack || err.message : err
+      );
+    }
+  };
 
   const app = express();
   app.set('trust proxy', true);
@@ -657,7 +680,9 @@ async function startServer() {
       return;
     }
     const config = LEARNING_AGENT.setEnabled(enabled);
-    res.json({ config, diagnostics: LEARNING_AGENT.getDiagnostics() });
+    const diagnostics = LEARNING_AGENT.getDiagnostics();
+    WAR_ROOM_MANAGER.notifyAccountState(diagnostics.account);
+    res.json({ config, diagnostics });
   });
 
   app.get('/api/learning/ledger', (req: Request, res: Response) => {
@@ -745,9 +770,17 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    if (!process.env.DISABLE_HMR) {
+      process.env.DISABLE_HMR = 'true';
+    }
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: null,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -827,9 +860,18 @@ async function startServer() {
     });
   });
 
-  server.listen(PORT, '0.0.0.0', () => {
+  server.on('error', (err) => {
+    console.error('[HTTP Server] Listen error:', err instanceof Error ? err.stack || err.message : err);
+  });
+
+  server.listen(PORT, HOST, () => {
     console.log(`NOTOUCH Syndicate Full System (Phases 1-4) listening on port ${PORT}`);
   });
+
+  void bootstrapCloudAndLearning();
 }
 
-void startServer();
+void startServer().catch((err) => {
+  console.error('[Startup Fatal]', err instanceof Error ? err.stack || err.message : err);
+  process.exit(1);
+});

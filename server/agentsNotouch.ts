@@ -1,5 +1,5 @@
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
-import { ChronometerState, MatrixCellEvaluation, ReconSummary } from './windowMatrix.ts';
+import type { ChronometerState, MatrixCellEvaluation, ReconSummary } from './windowMatrix.ts';
 
 export interface AgentVote {
   agentId: number;

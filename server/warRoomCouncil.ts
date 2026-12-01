@@ -2,9 +2,9 @@ import { canAutoTradeMarket, getMarketPolicy, getMarketRankings, getSelectedMark
 import { DerivSessionBridge } from './derivService.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
-import { evaluateAll20Agents, AgentVote } from './agentsNotouch.ts';
-import { AgentDecision, LEARNING_AGENT } from './learningAgent.ts';
-import { MATRIX_LAB } from './matrixLab.ts';
+import { evaluateAll20Agents, type AgentVote } from './agentsNotouch.ts';
+import { type AgentDecision, LEARNING_AGENT } from './learningAgent.ts';
+import { MATRIX_LAB, type ActiveShadowTarget } from './matrixLab.ts';
 import { TRADE_LEDGER } from './tradeLedger.ts';
 import { LEARNING_ORCHESTRATOR } from './learningOrchestrator.ts';
 import { runWithAccount } from './accountScope.ts';
@@ -16,12 +16,12 @@ import {
   parseMaxOpenPositions,
 } from './positionLimits.ts';
 import {
-  ChronometerState,
+  type ChronometerState,
   evaluateMatrixCell,
   getChronometerState,
-  MatrixCellEvaluation,
+  type MatrixCellEvaluation,
   RECON_TRACKER,
-  ReconSummary,
+  type ReconSummary,
 } from './windowMatrix.ts';
 
 export type WarRoomMode = 'STANDBY' | 'SHADOW' | 'AUTONOMOUS';
@@ -143,6 +143,234 @@ function scoreReconQuality(recon: ReconSummary): number {
   return Number(score.toFixed(2));
 }
 
+export interface ScoredProfitMetrics {
+  pCalibrated: number;
+  expectedNetProfit: number;
+  expectedEv: number;
+  probEdge: number;
+  profitUtility: number;
+}
+
+export function scoreSignalProfitability(params: {
+  cell: MatrixCellEvaluation;
+  weightedSurvivalProb: number;
+  approvals: number;
+  agentPWin?: number;
+  armWinRate?: number;
+  armTrials?: number;
+  armPnl?: number;
+  patternScore?: number;
+  linucbScore?: number;
+  entryHistScore?: number;
+  marketHistScore?: number;
+}): ScoredProfitMetrics {
+  const {
+    cell,
+    weightedSurvivalProb,
+    approvals,
+    agentPWin,
+    armWinRate,
+    armTrials = 0,
+    armPnl = 0,
+    patternScore = 0,
+    linucbScore = 0,
+    entryHistScore = 0,
+    marketHistScore = 0,
+  } = params;
+
+  const armWeight = armWinRate !== undefined && armTrials >= 5 ? Math.min(0.16, armTrials / 90) : 0;
+  const agentWeight = agentPWin !== undefined && Number.isFinite(agentPWin) ? 0.14 : 0;
+  const baseScale = 1 - armWeight - agentWeight;
+
+  const baseBlend =
+    0.42 * cell.fptSurvivalProb +
+    0.34 * weightedSurvivalProb +
+    0.24 * cell.posteriorSurvivalProb;
+
+  const rawCalibrated =
+    baseScale * baseBlend +
+    agentWeight * (agentPWin ?? cell.blendedSurvivalProb) +
+    armWeight * (armWinRate ?? cell.blendedSurvivalProb);
+
+  const pCalibrated = Number(Math.max(0.05, Math.min(0.995, rawCalibrated)).toFixed(6));
+  const expectedNetProfit = Number((pCalibrated * cell.payout - cell.askPrice).toFixed(4));
+  const expectedEv = cell.askPrice > 0 ? Number((expectedNetProfit / cell.askPrice).toFixed(5)) : 0;
+  const probEdge = Number((pCalibrated - cell.breakEvenWinProb).toFixed(5));
+
+  const capitalVelocity = expectedEv * (120 / Math.max(45, cell.durationSecEquiv));
+  const riskAdjEdge = probEdge * 65 + cell.kellyFraction * 400;
+  const consensusBoost = Math.max(0, approvals - 14) * 1.25;
+  const histBoost = entryHistScore * 12 + marketHistScore * 6;
+  const microBoost = Math.max(-3, Math.min(4, patternScore * 4 + linucbScore * 2));
+  const realizedArmBoost = Math.max(-4, Math.min(8, armPnl * 0.4));
+
+  const profitUtility = Number(
+    (
+      expectedEv * 100 +
+      capitalVelocity * 45 +
+      riskAdjEdge +
+      consensusBoost +
+      histBoost +
+      microBoost +
+      realizedArmBoost
+    ).toFixed(4)
+  );
+
+  return {
+    pCalibrated,
+    expectedNetProfit,
+    expectedEv,
+    probEdge,
+    profitUtility,
+  };
+}
+
+export interface ExistingOpenContractRef {
+  symbol: string;
+  barrierLevel: number | null;
+  direction?: 'UPPER' | 'LOWER' | null;
+  durationSec?: number | null;
+}
+
+export interface PortfolioCandidate {
+  symbol: string;
+  cell: MatrixCellEvaluation;
+  profitUtility: number;
+  expectedEv: number;
+  probEdge: number;
+}
+
+export function resolveBarrierLevel(barrier: string, spot: number): number | null {
+  const offset = Number(barrier);
+  if (!Number.isFinite(offset)) return null;
+  const level = barrier.startsWith('+') || barrier.startsWith('-') ? spot + offset : offset;
+  return Number.isFinite(level) ? level : null;
+}
+
+export function isDuplicateSignalForPortfolio(
+  candidate: PortfolioCandidate,
+  existingOpen: ExistingOpenContractRef[],
+  selectedInCycle: PortfolioCandidate[]
+): boolean {
+  const candLevel = resolveBarrierLevel(candidate.cell.barrier, candidate.cell.spot);
+  if (candLevel === null) return false;
+  const candDur = candidate.cell.durationSecEquiv;
+  const levelTolerance = Math.max(
+    0.005,
+    Math.abs(candLevel) * 1e-6,
+    candidate.cell.barrierDistance * 0.12
+  );
+
+  for (const prev of selectedInCycle) {
+    if (prev.symbol !== candidate.symbol) continue;
+    if (prev.cell.direction !== candidate.cell.direction) continue;
+    const prevLevel = resolveBarrierLevel(prev.cell.barrier, prev.cell.spot);
+    if (prevLevel !== null && Math.abs(prevLevel - candLevel) <= levelTolerance && Math.abs(prev.cell.durationSecEquiv - candDur) <= 20) {
+      return true;
+    }
+    if (
+      prev.cell.barrier === candidate.cell.barrier &&
+      Math.abs(prev.cell.durationSecEquiv - candDur) <= 20
+    ) {
+      return true;
+    }
+  }
+
+  for (const ref of existingOpen) {
+    if (ref.symbol !== candidate.symbol) continue;
+    if (ref.direction && ref.direction !== candidate.cell.direction) continue;
+    if (ref.barrierLevel === null || !Number.isFinite(ref.barrierLevel)) continue;
+    const sameBarrier = Math.abs(ref.barrierLevel - candLevel) <= levelTolerance;
+    if (!sameBarrier) continue;
+    if (ref.durationSec && ref.durationSec > 0) {
+      if (Math.abs(ref.durationSec - candDur) <= 20) return true;
+    } else {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function selectOptimalProfitPortfolio<T extends PortfolioCandidate>(params: {
+  executable: T[];
+  slots: number;
+  existingOpen: ExistingOpenContractRef[];
+  allowMarket: (symbol: string) => boolean;
+  shouldDeferMarginal?: (candidate: T) => boolean;
+}): { selected: T[]; blockedDuplicates: number } {
+  const { executable, slots, existingOpen, allowMarket, shouldDeferMarginal } = params;
+  const selected: T[] = [];
+  if (slots <= 0 || executable.length === 0) {
+    return { selected, blockedDuplicates: 0 };
+  }
+
+  let pool = executable.filter((c) => c.expectedEv > 0 && c.probEdge > 0 && allowMarket(c.symbol));
+  if (shouldDeferMarginal) {
+    pool = pool.filter((c) => !shouldDeferMarginal(c));
+  }
+
+  let blockedDuplicates = 0;
+  const seenBlocked = new Set<T>();
+
+  while (selected.length < slots && pool.length > 0) {
+    let bestIdx = -1;
+    let bestAdjustedUtility = -Infinity;
+    const nextPool: T[] = [];
+
+    for (let i = 0; i < pool.length; i++) {
+      const c = pool[i];
+      if (isDuplicateSignalForPortfolio(c, existingOpen, selected)) {
+        if (!seenBlocked.has(c)) {
+          seenBlocked.add(c);
+          blockedDuplicates += 1;
+        }
+        continue;
+      }
+      nextPool.push(c);
+    }
+
+    if (nextPool.length === 0) break;
+
+    for (let i = 0; i < nextPool.length; i++) {
+      const c = nextPool[i];
+      let sameDirCount = 0;
+      let oppDirCount = 0;
+
+      for (const ref of existingOpen) {
+        if (ref.symbol !== c.symbol) continue;
+        if (!ref.direction || ref.direction === c.cell.direction) sameDirCount += 1;
+        else oppDirCount += 1;
+      }
+      for (const s of selected) {
+        if (s.symbol !== c.symbol) continue;
+        if (s.cell.direction === c.cell.direction) sameDirCount += 1;
+        else oppDirCount += 1;
+      }
+
+      let multiplier = 1.0;
+      if (sameDirCount > 0) {
+        multiplier = Math.pow(0.76, sameDirCount);
+      } else if (oppDirCount > 0) {
+        multiplier = 1.08;
+      }
+
+      const adjusted = Math.max(0.0001, c.profitUtility) * multiplier;
+      if (adjusted > bestAdjustedUtility) {
+        bestAdjustedUtility = adjusted;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx === -1) break;
+    const chosen = nextPool.splice(bestIdx, 1)[0];
+    selected.push(chosen);
+    pool = nextPool;
+  }
+
+  return { selected, blockedDuplicates };
+}
+
 export class WarRoomController {
   private readonly bridge: DerivSessionBridge | null;
   private settings: WarRoomSettings = {
@@ -171,8 +399,12 @@ export class WarRoomController {
   private cachedBarriers = new Map<string, { barriers: string[]; minSec: number; fetchedAt: number }>();
   private subscribers = new Set<(state: WarRoomStateSnapshot) => void>();
 
-  constructor(bridge: DerivSessionBridge | null) {
+  private lastLoadedScope: string | null = null;
+  private onRunStarted?: () => void;
+
+  constructor(bridge: DerivSessionBridge | null, onRunStarted?: () => void) {
     this.bridge = bridge;
+    this.onRunStarted = onRunStarted;
     if (this.bridge) {
       ensureBridgeTickIngestion(this.bridge);
       this.bridge.subscribeListener((ev) => {
@@ -191,16 +423,25 @@ export class WarRoomController {
           typeof ev.data === 'object' &&
           (ev.data as { connected?: boolean }).connected === true
         ) {
+          this.reloadStrictSettingsIfScopeChanged();
           if (this.settings.mode !== 'STANDBY') {
             void this.ensureMarketStreams().catch(() => undefined);
           }
           this.emitState();
         } else if (ev.type === 'snapshot') {
+          this.reloadStrictSettingsIfScopeChanged();
           this.emitState();
         }
       });
     }
-    this.loadPersistedStrictSettings();
+    this.reloadStrictSettings();
+  }
+
+  private reloadStrictSettingsIfScopeChanged(): void {
+    const scope = this.scopeAccount() ?? '__system__';
+    if (scope !== this.lastLoadedScope) {
+      this.reloadStrictSettings();
+    }
   }
 
   /** Restores the last saved strict inputs (stake + max open positions) from the database. */
@@ -231,9 +472,11 @@ export class WarRoomController {
     });
   }
 
-  /** Re-reads saved strict settings (used after cloud DB hydration on server boot). */
+  /** Re-reads saved strict settings (used after cloud DB hydration on server boot or account switch). */
   public reloadStrictSettings(): void {
-    runWithAccount(this.scopeAccount(), () => this.loadPersistedStrictSettings());
+    const scope = this.scopeAccount();
+    this.lastLoadedScope = scope ?? '__system__';
+    runWithAccount(scope, () => this.loadPersistedStrictSettings());
   }
 
   /** The Deriv account this controller trades for (null → shared system scope). */
@@ -334,8 +577,14 @@ export class WarRoomController {
   private async ensureMarketStreams(): Promise<string[]> {
     const selectedMarkets = this.getActiveMarketUniverse();
     if (this.bridge) {
-      // This also forgets every old stream when the saved selection changes or becomes empty.
-      await this.bridge.subscribeMultipleTicks(selectedMarkets, 70).catch(() => undefined);
+      // Keep every War Room selected market streaming while running so background
+      // shadow matrix learning always has live ticks across chosen markets.
+      const streamMarkets =
+        this.settings.mode !== 'STANDBY'
+          ? Array.from(new Set([...selectedMarkets, ...getMarketPolicy().autoTradeMarkets]))
+          : selectedMarkets;
+      // Also forgets old streams when the saved selection changes or becomes empty.
+      await this.bridge.subscribeMultipleTicks(streamMarkets, 70).catch(() => undefined);
     }
     return selectedMarkets;
   }
@@ -363,7 +612,7 @@ export class WarRoomController {
     const prevSymbol = this.settings.symbol;
     const prevAuto = this.settings.autoSelectMarket;
     const prevMode = this.settings.mode;
-    let strictInputsChanged = false;
+    let strictInputsTouched = false;
 
     if (typeof next.symbol === 'string' && /^[A-Za-z0-9_.-]{2,32}$/.test(next.symbol.trim())) {
       this.settings.symbol = next.symbol.trim();
@@ -373,22 +622,22 @@ export class WarRoomController {
     }
     if (typeof next.stake === 'number' && !Number.isNaN(next.stake) && next.stake >= 0.35 && next.stake <= 50000) {
       const normalizedStake = Number(next.stake.toFixed(2));
-      if (normalizedStake !== this.settings.stake) strictInputsChanged = true;
       this.settings.stake = normalizedStake;
+      strictInputsTouched = true;
     }
     if (next.maxOpenPositions !== undefined) {
       const parsedMax = parseMaxOpenPositions(next.maxOpenPositions);
       if (parsedMax === null) {
         throw new Error(`Max open positions must be a whole number between 1 and 20 (received: ${String(next.maxOpenPositions)}).`);
       }
-      if (parsedMax !== this.settings.maxOpenPositions) strictInputsChanged = true;
       this.settings.maxOpenPositions = parsedMax;
       this.settings.maxTradesPerWindow = parsedMax;
+      strictInputsTouched = true;
     }
     if (next.mode === 'STANDBY' || next.mode === 'SHADOW' || next.mode === 'AUTONOMOUS') {
       this.settings.mode = next.mode;
     }
-    if (strictInputsChanged) {
+    if (strictInputsTouched || (this.settings.mode !== 'STANDBY' && this.strictSettingsSavedAt === null)) {
       this.persistStrictSettings();
     }
     if (typeof next.takeProfitRatio === 'number' && next.takeProfitRatio >= 0.03 && next.takeProfitRatio <= 0.95) {
@@ -441,7 +690,15 @@ export class WarRoomController {
         ensureBridgeTickIngestion(this.bridge);
         void this.ensureMarketStreams().catch(() => undefined);
       }
+      this.onRunStarted?.();
       this.startLoop();
+      if (prevMode === 'STANDBY') {
+        const acct = this.scopeAccount();
+        const kickoff = setTimeout(() => {
+          runWithAccount(acct, () => MATRIX_LAB.runShadowCycle());
+        }, 50);
+        kickoff.unref();
+      }
     }
     this.emitState();
     return this.getSnapshot();
@@ -489,7 +746,7 @@ export class WarRoomController {
       return { barriers: cached.barriers, minSec: cached.minSec };
     }
 
-    let barriers = ['+0.60', '-0.60', '+1.10', '-1.10'];
+    let barriers = ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'];
     let minSec = 120;
 
     if (this.bridge) {
@@ -507,12 +764,15 @@ export class WarRoomController {
             const decMatch = rawStr.split('.')[1];
             const decimals = decMatch ? Math.min(4, decMatch.length) : 2;
             const b1 = num;
-            const b2 = Number((num * 1.45).toFixed(decimals));
+            const b2 = Number((num * 1.40).toFixed(decimals));
+            const b3 = Number((num * 1.90).toFixed(decimals));
             barriers = [
               formatBarrierOffset(b1, decimals),
               formatBarrierOffset(-b1, decimals),
               formatBarrierOffset(b2, decimals),
               formatBarrierOffset(-b2, decimals),
+              formatBarrierOffset(b3, decimals),
+              formatBarrierOffset(-b3, decimals),
             ];
           }
           const minDur = String(intradayNotouch.min_contract_duration || '2m');
@@ -669,21 +929,70 @@ export class WarRoomController {
     }
   }
 
-  /** True when this market/barrier level is already held, so a slot is never wasted on a duplicate. */
-  private hasOpenPositionFor(symbol: string, barrier: string, spot: number): boolean {
-    if (!this.bridge) return false;
-    const offset = Number(barrier);
-    if (!Number.isFinite(offset)) return false;
-    const level = barrier.startsWith('+') || barrier.startsWith('-') ? spot + offset : offset;
-    if (!Number.isFinite(level)) return false;
-    const tolerance = Math.max(0.005, Math.abs(level) * 1e-6);
-    return this.bridge.getSnapshot().openContracts.some((c) => {
-      if (String(c.underlying_symbol || c.underlying || c.symbol || '') !== symbol) return false;
+  private getOpenContractRefs(): ExistingOpenContractRef[] {
+    if (!this.bridge) return [];
+    return this.bridge.getSnapshot().openContracts.map((c) => {
+      const symbol = String(c.underlying_symbol || c.underlying || c.symbol || '');
       const rawBarrier = c.barrier;
-      if (rawBarrier === undefined || rawBarrier === null || rawBarrier === '') return false;
-      const openLevel = Number(rawBarrier);
-      return Number.isFinite(openLevel) && Math.abs(openLevel - level) <= tolerance;
+      const barrierLevel =
+        rawBarrier !== undefined && rawBarrier !== null && rawBarrier !== '' && Number.isFinite(Number(rawBarrier))
+          ? Number(rawBarrier)
+          : null;
+      const spot = Number(c.entry_spot ?? c.current_spot ?? 0);
+      let direction: 'UPPER' | 'LOWER' | null = null;
+      if (barrierLevel !== null && spot > 0) {
+        direction = barrierLevel >= spot ? 'UPPER' : 'LOWER';
+      } else if (typeof c.longcode === 'string') {
+        const lc = c.longcode.toLowerCase();
+        if (lc.includes('higher') || lc.includes('above')) direction = 'UPPER';
+        else if (lc.includes('lower') || lc.includes('below')) direction = 'LOWER';
+      }
+      const startSec = Number(c.date_start ?? c.purchase_time ?? 0);
+      const endSec = Number(c.date_expiry ?? c.expiry_time ?? 0);
+      const durationSec = startSec > 0 && endSec > startSec ? Math.round(endSec - startSec) : null;
+      return { symbol, barrierLevel, direction, durationSec };
     });
+  }
+
+  public getShadowTarget(): ActiveShadowTarget {
+    return runWithAccount(this.scopeAccount(), () => {
+      const saved = DATA_COLLECTOR.loadSystemSetting<{ stake?: unknown; savedAt?: unknown }>(STRICT_SETTINGS_KEY);
+      const savedAt = Number(saved?.savedAt ?? 0);
+      const savedStake = Number(saved?.stake);
+      if (
+        Number.isFinite(savedStake) &&
+        savedStake >= 0.35 &&
+        savedStake <= 50000 &&
+        savedAt > (this.strictSettingsSavedAt ?? 0)
+      ) {
+        this.settings.stake = Number(savedStake.toFixed(2));
+        this.strictSettingsSavedAt = savedAt;
+      }
+      return {
+        account: this.scopeAccount(),
+        stake: this.settings.stake,
+        savedAt: this.strictSettingsSavedAt,
+        maxOpenPositions: this.settings.maxOpenPositions,
+        selectedMarkets: [...getMarketPolicy().autoTradeMarkets],
+        running: this.settings.mode !== 'STANDBY',
+      };
+    });
+  }
+
+  public stopFromManager(): void {
+    if (this.settings.mode !== 'STANDBY') {
+      this.settings.mode = 'STANDBY';
+      this.stopLoop();
+      this.emitState();
+    }
+  }
+
+  public broadcastState(): void {
+    this.emitState();
+  }
+
+  public isScopeMatch(account: string): boolean {
+    return (this.scopeAccount() ?? '__system__') === account;
   }
 
   public async runSingleCycle(forcePreview = false): Promise<WarRoomStateSnapshot> {
@@ -774,6 +1083,9 @@ export class WarRoomController {
             `Min 0–2 Reconnaissance active across ${activeUniverse.length} selected Deriv NOTOUCH market${activeUniverse.length === 1 ? '' : 's'}. Execution gate opens at t=120s (${Math.max(0, Math.round(120 - chrono.elapsedSec))}s remaining).`
           );
         }
+        if (this.settings.mode !== 'STANDBY') {
+          MATRIX_LAB.runShadowCycle();
+        }
         this.emitState();
         return this.getSnapshot();
       }
@@ -801,61 +1113,53 @@ export class WarRoomController {
         symbolsToQuote = Array.from(new Set([...topCore, ...rotating]));
       }
 
+      type QuotedCell = {
+        proposalId: string;
+        barrier: string;
+        duration: number;
+        durationUnit: string;
+        spot: number;
+        askPrice: number;
+        payout: number;
+        quotedAt?: number;
+      };
+
+      type CellEvalEntry = {
+        cell: MatrixCellEvaluation;
+        quote: QuotedCell;
+        council: ReturnType<typeof evaluateAll20Agents>;
+        utilityHint: number;
+      };
+
       type MarketEvalResult = {
         symbol: string;
         recon: ReconSummary;
-        evaluated: {
-          cell: MatrixCellEvaluation;
-          quote: {
-            proposalId: string;
-            barrier: string;
-            duration: number;
-            durationUnit: string;
-            spot: number;
-            askPrice: number;
-            payout: number;
-          };
-        }[];
+        evaluated: CellEvalEntry[];
         topCell: MatrixCellEvaluation;
-        topQuote: {
-          proposalId: string;
-          barrier: string;
-          duration: number;
-          durationUnit: string;
-          spot: number;
-          askPrice: number;
-          payout: number;
-          quotedAt?: number;
-        };
+        topQuote: QuotedCell;
         council: ReturnType<typeof evaluateAll20Agents>;
       };
 
       const evalResults = await Promise.allSettled(
         symbolsToQuote.map(async (candSym): Promise<MarketEvalResult | null> => {
           const candRecon = RECON_TRACKER.summarize(candSym, chrono.windowId);
-          let rawQuotes: {
-            proposalId: string;
-            barrier: string;
-            duration: number;
-            durationUnit: string;
-            spot: number;
-            askPrice: number;
-            payout: number;
-            quotedAt?: number;
-          }[] = [];
+          let rawQuotes: QuotedCell[] = [];
 
           if (this.bridge && connectedReady) {
             const { barriers, minSec } = await this.resolveAdaptiveBarriers(candSym);
-            const alignedSec = Math.max(minSec, Math.min(180, Math.floor(chrono.remainingSec)));
+            const alignedSec = Math.max(minSec, Math.min(240, Math.floor(chrono.remainingSec)));
             const isTopCore = symbolsToQuote.indexOf(candSym) < 4;
-            const barriersSubset = isTopCore ? barriers : barriers.slice(0, 2);
-            const durations =
-              !autoRank && alignedSec > 125
-                ? [
-                    { duration: 2, durationUnit: 'm' },
-                    { duration: alignedSec, durationUnit: 's' },
-                  ]
-                : [{ duration: Math.max(2, Math.ceil(minSec / 60)), durationUnit: 'm' }];
+            const barriersSubset = isTopCore ? barriers : barriers.slice(0, 4);
+
+            const baseMinDur = Math.max(2, Math.ceil(minSec / 60));
+            const durations: { duration: number; durationUnit: string }[] = [
+              { duration: baseMinDur, durationUnit: 'm' },
+            ];
+            if (alignedSec >= minSec + 8 && Math.abs(alignedSec - baseMinDur * 60) >= 12) {
+              durations.push({ duration: alignedSec, durationUnit: 's' });
+            } else if (isTopCore && chrono.remainingSec >= 180 && baseMinDur < 3) {
+              durations.push({ duration: 3, durationUnit: 'm' });
+            }
 
             const quotes = await this.bridge.priceProposalMatrix({
               symbol: candSym,
@@ -890,7 +1194,7 @@ export class WarRoomController {
 
           if (rawQuotes.length === 0) return null;
 
-          const evaluated = rawQuotes
+          const cellEvaluations: CellEvalEntry[] = rawQuotes
             .map((q) => {
               const direction = q.barrier.startsWith('+') ? 'UPPER' : 'LOWER';
               const bucket = LEARNING_ENGINE.buildBucketKey(candSym, chrono.elapsedSec, direction, candRecon.volRatio);
@@ -930,28 +1234,39 @@ export class WarRoomController {
                   yieldNorm: cell.yieldPct / 100,
                 },
               });
-              return { cell, quote: q };
+              const council = evaluateAll20Agents({
+                chrono,
+                recon: candRecon,
+                cell,
+                wsPingMs: snap?.latencyMs ?? 45,
+                oauthValid: connectedReady,
+                accountBalance: activeAccount?.balance ?? 0,
+                stake: this.settings.stake,
+              });
+              const scored = scoreSignalProfitability({
+                cell,
+                weightedSurvivalProb: council.weightedSurvivalProb,
+                approvals: council.approvals,
+                entryHistScore: entryScore(candSym, chrono.elapsedSec),
+                marketHistScore: marketScores.get(candSym) ?? 0,
+              });
+              return { cell, quote: q, council, utilityHint: scored.profitUtility };
             })
-            .sort((a, b) => b.cell.score - a.cell.score);
+            .sort((a, b) => {
+              const aExec = a.council.consensusVerdict === 'EXECUTE' ? 1 : 0;
+              const bExec = b.council.consensusVerdict === 'EXECUTE' ? 1 : 0;
+              if (aExec !== bExec) return bExec - aExec;
+              return b.utilityHint - a.utilityHint || b.cell.score - a.cell.score;
+            });
 
-          const top = evaluated[0];
-          const council = evaluateAll20Agents({
-            chrono,
-            recon: candRecon,
-            cell: top.cell,
-            wsPingMs: snap?.latencyMs ?? 45,
-            oauthValid: connectedReady,
-            accountBalance: activeAccount?.balance ?? 0,
-            stake: this.settings.stake,
-          });
-
+          const top = cellEvaluations[0];
           return {
             symbol: candSym,
             recon: candRecon,
-            evaluated,
+            evaluated: cellEvaluations,
             topCell: top.cell,
             topQuote: top.quote,
-            council,
+            council: top.council,
           };
         })
       );
@@ -965,6 +1280,9 @@ export class WarRoomController {
       }
 
       if (marketEvaluations.length === 0) {
+        if (this.settings.mode !== 'STANDBY') {
+          MATRIX_LAB.runShadowCycle();
+        }
         this.emitState();
         return this.getSnapshot();
       }
@@ -974,7 +1292,8 @@ export class WarRoomController {
         const pa = verdictPriority[a.council.consensusVerdict];
         const pb = verdictPriority[b.council.consensusVerdict];
         if (pa !== pb) return pb - pa;
-        return historicalOrder(a.symbol, b.symbol) || b.topCell.score - a.topCell.score;
+        return (b.evaluated[0]?.utilityHint ?? b.topCell.score) - (a.evaluated[0]?.utilityHint ?? a.topCell.score) ||
+          historicalOrder(a.symbol, b.symbol);
       });
 
       const winner = marketEvaluations[0];
@@ -1051,114 +1370,181 @@ export class WarRoomController {
       }
 
       let tradedCount = this.tradesInWindow.get(chrono.windowId) || 0;
-
-      // Strict max-open-positions fill: every council-approved executable market is
-      // opened at the saved fixed stake until the saved open-position cap is reached.
       const bridge = this.bridge;
       const entryClock = getChronometerState();
-      if (this.settings.mode === 'AUTONOMOUS' && bridge && activeAccount &&
-          entryClock.executionGateOpen && entryClock.windowId === chrono.windowId) {
-        const openPositionsNow = bridge.getSnapshot().openContracts.length;
-        const strictCap = this.settings.maxOpenPositions;
-        const slots = computeExecutableSlots(strictCap, openPositionsNow);
-        const acctTag = `${activeAccount.isVirtual ? 'Demo' : 'Real'} ${activeAccount.loginid}`;
-        const isFreshQuote = (quotedAt?: number) =>
-          Boolean(quotedAt) && Date.now() - Number(quotedAt) <= 8000;
+      const agentEnabled = LEARNING_AGENT.isEnabled();
+      const isFreshQuote = (quotedAt?: number) =>
+        Boolean(quotedAt) && Date.now() - Number(quotedAt) <= 9500;
 
-        // The universal learning agent is the FINAL arbiter for every live signal
-        // whenever its guard toggle is ON. When OFF it is bypassed entirely.
-        type Candidate = MarketEvalResult & {
-          agentDecision: AgentDecision | null;
-          patternScore: number;
-          digitEdge: number;
-          armWinRate?: number;
-          armTrials?: number;
-          linucbScore: number;
-        };
-        const agentEnabled = LEARNING_AGENT.isEnabled();
-        const executable: Candidate[] = [];
-        for (const m of marketEvaluations) {
-          const arbiter = m.council.votes[m.council.votes.length - 1];
-          if (
-            m.council.consensusVerdict !== 'EXECUTE' ||
-            arbiter?.verdict !== 'APPROVE' ||
-            !m.topQuote.proposalId ||
-            !isFreshQuote(m.topQuote.quotedAt)
-          ) {
+      // Build all distinct executable signals across EVERY quoted cell of EVERY market
+      // so a single market with multiple profitable barrier/duration/direction/entry signals
+      // can fill multiple slots as long as open-position allowance remains.
+      type Candidate = {
+        symbol: string;
+        recon: ReconSummary;
+        cell: MatrixCellEvaluation;
+        quote: QuotedCell;
+        council: ReturnType<typeof evaluateAll20Agents>;
+        agentDecision: AgentDecision | null;
+        patternScore: number;
+        digitEdge: number;
+        armWinRate?: number;
+        armTrials?: number;
+        armPnl?: number;
+        linucbScore: number;
+        pCalibrated: number;
+        expectedNetProfit: number;
+        expectedEv: number;
+        probEdge: number;
+        profitUtility: number;
+      };
+
+      const executable: Candidate[] = [];
+      const armBucket = Math.floor(chrono.elapsedSec / 10) * 10;
+
+      for (const m of marketEvaluations) {
+        let symbolArms: ReturnType<typeof MATRIX_LAB.getArmStats> = [];
+        try {
+          symbolArms = MATRIX_LAB.getArmStats(m.symbol, 60);
+        } catch {
+          symbolArms = [];
+        }
+
+        for (const entry of m.evaluated) {
+          const arbiter = entry.council.votes[entry.council.votes.length - 1];
+          const hasLiveQuote = Boolean(entry.quote.proposalId) && isFreshQuote(entry.quote.quotedAt);
+          if (entry.council.consensusVerdict !== 'EXECUTE' || arbiter?.verdict !== 'APPROVE') {
             continue;
           }
-          const patternScore = PATTERN_LAB.getPatternScore(m.symbol, m.topCell.direction);
-          const digitEdge = PATTERN_LAB.getDigitEdge(m.symbol);
-          const armBucket = Math.floor(chrono.elapsedSec / 10) * 10;
-          let topArm: ReturnType<typeof MATRIX_LAB.selectArms>[number] | undefined;
-          try {
-            topArm = MATRIX_LAB.selectArms(m.symbol, armBucket, 1)[0];
-          } catch {
-            topArm = undefined;
+          if (this.settings.mode === 'AUTONOMOUS' && !hasLiveQuote) {
+            continue;
           }
+
+          const patternScore = PATTERN_LAB.getPatternScore(m.symbol, entry.cell.direction);
+          const digitEdge = PATTERN_LAB.getDigitEdge(m.symbol);
+          const matchedArm =
+            symbolArms.find(
+              (a) =>
+                a.entryBucket === armBucket &&
+                a.direction === entry.cell.direction &&
+                a.durationSec === entry.cell.durationSecEquiv
+            ) ??
+            symbolArms.find(
+              (a) => a.direction === entry.cell.direction && a.durationSec === entry.cell.durationSecEquiv
+            ) ??
+            symbolArms[0];
+
           const linucbScore = LEARNING_ENGINE.scoreLinUCB(
-            `${m.symbol}:${m.topCell.durationVal}${m.topCell.durationUnit}:${m.topCell.direction}`,
+            `${m.symbol}:${entry.cell.durationVal}${entry.cell.durationUnit}:${entry.cell.direction}`,
             {
               elapsedSec: chrono.elapsedSec,
               volRatio: m.recon.volRatio,
               hurst: m.recon.hurstExponent,
-              fptProb: m.topCell.fptSurvivalProb,
-              yieldNorm: m.topCell.yieldPct / 100,
+              fptProb: entry.cell.fptSurvivalProb,
+              yieldNorm: entry.cell.yieldPct / 100,
             }
           );
-          let agentDecision: AgentDecision | null = null;
-          if (agentEnabled) {
-            agentDecision = LEARNING_AGENT.decide({
-              symbol: m.symbol,
-              direction: m.topCell.direction,
-              barrier: m.topCell.barrier,
-              durationSec: m.topCell.durationSecEquiv,
-              stake: this.settings.stake,
-              ask: m.topCell.askPrice,
-              payout: m.topCell.payout,
-              breakEven: m.topCell.breakEvenWinProb,
-              fptProb: m.topCell.fptSurvivalProb,
-              posteriorProb: m.topCell.posteriorSurvivalProb,
-              blendedProb: m.topCell.blendedSurvivalProb,
-              ev: m.topCell.expectedValuePerDollar,
-              kelly: m.topCell.kellyFraction,
-              elapsedSec: chrono.elapsedSec,
-              volRatio: m.recon.volRatio,
-              hurst: m.recon.hurstExponent,
-              driftPerSec: m.recon.driftPerSec,
-              tickVelocity: m.recon.tickVelocity,
-              approvals: m.council.approvals,
-              hardVetoes: m.council.hardVetoes,
-              weightedSurvivalProb: m.council.weightedSurvivalProb,
-              linucbScore,
-              councilVerdict: m.council.consensusVerdict,
-              armWinRate: topArm?.meanWinRate,
-              armTrials: topArm ? topArm.cfTrials + topArm.ptTrials : 0,
-              patternScore,
-              digitEdge,
-            });
-            if (!agentDecision.approve) {
-              this.pushDebate(
-                chrono.windowId,
-                chrono.elapsedSec,
-                21,
-                'Universal Learning Agent · Final Arbiter',
-                'VETO',
-                `[${m.symbol} ${m.topCell.barrier}] ${agentDecision.rationale}`
-              );
-              continue;
-            }
+
+          // Always evaluate with LearningAgent so Last Decision stays populated and
+          // expert context is recorded; only enforce its veto when Guard is ON.
+          const agentDecision = LEARNING_AGENT.decide({
+            symbol: m.symbol,
+            direction: entry.cell.direction,
+            barrier: entry.cell.barrier,
+            durationSec: entry.cell.durationSecEquiv,
+            stake: this.settings.stake,
+            ask: entry.cell.askPrice,
+            payout: entry.cell.payout,
+            breakEven: entry.cell.breakEvenWinProb,
+            fptProb: entry.cell.fptSurvivalProb,
+            posteriorProb: entry.cell.posteriorSurvivalProb,
+            blendedProb: entry.cell.blendedSurvivalProb,
+            ev: entry.cell.expectedValuePerDollar,
+            kelly: entry.cell.kellyFraction,
+            elapsedSec: chrono.elapsedSec,
+            volRatio: m.recon.volRatio,
+            hurst: m.recon.hurstExponent,
+            driftPerSec: m.recon.driftPerSec,
+            tickVelocity: m.recon.tickVelocity,
+            approvals: entry.council.approvals,
+            hardVetoes: entry.council.hardVetoes,
+            weightedSurvivalProb: entry.council.weightedSurvivalProb,
+            linucbScore,
+            councilVerdict: entry.council.consensusVerdict,
+            armWinRate: matchedArm?.meanWinRate,
+            armTrials: matchedArm ? matchedArm.cfTrials + matchedArm.ptTrials : 0,
+            patternScore,
+            digitEdge,
+          });
+
+          if (agentEnabled && !agentDecision.approve) {
+            this.pushDebate(
+              chrono.windowId,
+              chrono.elapsedSec,
+              21,
+              'Universal Learning Agent · Final Arbiter',
+              'VETO',
+              `[${m.symbol} ${entry.cell.barrier} ${entry.cell.durationVal}${entry.cell.durationUnit}] ${agentDecision.rationale}`
+            );
+            continue;
           }
+
+          const scored = scoreSignalProfitability({
+            cell: entry.cell,
+            weightedSurvivalProb: entry.council.weightedSurvivalProb,
+            approvals: entry.council.approvals,
+            agentPWin: agentDecision.pWin,
+            armWinRate: matchedArm?.meanWinRate,
+            armTrials: matchedArm ? matchedArm.cfTrials + matchedArm.ptTrials : 0,
+            armPnl: matchedArm?.pnl ?? 0,
+            patternScore,
+            linucbScore,
+            entryHistScore: entryScore(m.symbol, entryClock.elapsedSec),
+            marketHistScore: marketScores.get(m.symbol) ?? 0,
+          });
+
+          if (scored.expectedNetProfit <= 0 || scored.probEdge <= 0) {
+            continue;
+          }
+
           executable.push({
-            ...m,
+            symbol: m.symbol,
+            recon: m.recon,
+            cell: entry.cell,
+            quote: entry.quote,
+            council: entry.council,
             agentDecision,
             patternScore,
             digitEdge,
-            armWinRate: topArm?.meanWinRate,
-            armTrials: topArm ? topArm.cfTrials + topArm.ptTrials : 0,
+            armWinRate: matchedArm?.meanWinRate,
+            armTrials: matchedArm ? matchedArm.cfTrials + matchedArm.ptTrials : 0,
+            armPnl: matchedArm?.pnl ?? 0,
             linucbScore,
+            pCalibrated: scored.pCalibrated,
+            expectedNetProfit: scored.expectedNetProfit,
+            expectedEv: scored.expectedEv,
+            probEdge: scored.probEdge,
+            profitUtility: scored.profitUtility,
           });
         }
+      }
+
+      // Keep continuous background matrix shadow testing active whenever War Room is running
+      if (this.settings.mode !== 'STANDBY') {
+        MATRIX_LAB.runShadowCycle();
+      }
+
+      if (
+        this.settings.mode === 'AUTONOMOUS' &&
+        bridge &&
+        activeAccount &&
+        entryClock.executionGateOpen &&
+        entryClock.windowId === chrono.windowId
+      ) {
+        const openPositionsNow = bridge.getSnapshot().openContracts.length;
+        const strictCap = this.settings.maxOpenPositions;
+        const slots = computeExecutableSlots(strictCap, openPositionsNow);
+        const acctTag = `${activeAccount.isVirtual ? 'Demo' : 'Real'} ${activeAccount.loginid}`;
 
         if (executable.length > 0 && slots === 0) {
           this.pushDebate(
@@ -1167,32 +1553,38 @@ export class WarRoomController {
             20,
             'Agent 20 · Position Limit Guard',
             'HOLD',
-            `[${acctTag}] ${executable.length} executable position(s) blocked: ${openPositionsNow}/${strictCap} open positions already at the saved strict cap.`
+            `[${acctTag}] ${executable.length} executable signal(s) queued: ${openPositionsNow}/${strictCap} open positions already at the saved strict cap.`
           );
         }
 
-        // Fill every free slot in parallel so each candidate is bought on its own fresh quote.
-        const candidates: Candidate[] = [];
-        let blockedDuplicates = 0;
-        // Quotes are asynchronous: check the latest saved list, not the scan-start list.
         const livePolicy = getMarketPolicy();
-        executable.sort((a, b) => historicalOrder(a.symbol, b.symbol, entryClock.elapsedSec) || b.topCell.score - a.topCell.score);
-        for (const candidate of executable) {
-          if (!canAutoTradeMarket(candidate.topCell.symbol, livePolicy)) continue;
-          if (shouldPreferLaterEntry(entriesByMarket.get(candidate.symbol) ?? [], entryClock.elapsedSec,
-            (sec) => getChronometerState(entryClock.windowId + sec).executionGateOpen)) continue;
-          if (candidates.length >= slots) break;
-          if (this.hasOpenPositionFor(candidate.topCell.symbol, candidate.topCell.barrier, candidate.topCell.spot)) {
-            blockedDuplicates += 1;
-            continue;
-          }
-          candidates.push(candidate);
-        }
+        const existingOpenRefs = this.getOpenContractRefs();
+        const { selected: candidates, blockedDuplicates } = selectOptimalProfitPortfolio({
+          executable,
+          slots,
+          existingOpen: existingOpenRefs,
+          allowMarket: (sym) => canAutoTradeMarket(sym, livePolicy),
+          shouldDeferMarginal: (c) =>
+            c.expectedEv < 0.08 &&
+            shouldPreferLaterEntry(
+              entriesByMarket.get(c.symbol) ?? [],
+              entryClock.elapsedSec,
+              (sec) => getChronometerState(entryClock.windowId + sec).executionGateOpen
+            ),
+        });
 
         let executed = 0;
         const settlements = await Promise.allSettled(
-          candidates.map((candidate) => bridge.buyContract(candidate.topQuote.proposalId, candidate.topQuote.askPrice))
+          candidates.map((candidate) =>
+            bridge.buyContract(candidate.quote.proposalId, candidate.quote.askPrice, {
+              symbol: candidate.cell.symbol,
+              barrier: candidate.cell.barrier,
+              durationSec: candidate.cell.durationSecEquiv,
+              spot: candidate.cell.spot,
+            })
+          )
         );
+
         settlements.forEach((settlement, idx) => {
           const candidate = candidates[idx];
           if (settlement.status === 'fulfilled') {
@@ -1210,24 +1602,24 @@ export class WarRoomController {
                 mode: 'live',
                 account: activeAccount.loginid,
                 contractId: contractId || null,
-                symbol: candidate.topCell.symbol,
-                direction: candidate.topCell.direction,
-                barrier: candidate.topCell.barrier,
+                symbol: candidate.cell.symbol,
+                direction: candidate.cell.direction,
+                barrier: candidate.cell.barrier,
                 barrierLevel:
-                  candidate.topCell.direction === 'UPPER'
-                    ? candidate.topCell.spot + candidate.topCell.barrierDistance
-                    : candidate.topCell.spot - candidate.topCell.barrierDistance,
-                durationSec: candidate.topCell.durationSecEquiv,
+                  candidate.cell.direction === 'UPPER'
+                    ? candidate.cell.spot + candidate.cell.barrierDistance
+                    : candidate.cell.spot - candidate.cell.barrierDistance,
+                durationSec: candidate.cell.durationSecEquiv,
                 stake: this.settings.stake,
-                ask: candidate.topCell.askPrice,
-                payout: candidate.topCell.payout,
-                yieldPct: candidate.topCell.yieldPct,
-                breakEven: candidate.topCell.breakEvenWinProb,
-                fptProb: candidate.topCell.fptSurvivalProb,
-                posteriorProb: candidate.topCell.posteriorSurvivalProb,
-                blendedProb: candidate.topCell.blendedSurvivalProb,
-                ev: candidate.topCell.expectedValuePerDollar,
-                kelly: candidate.topCell.kellyFraction,
+                ask: candidate.cell.askPrice,
+                payout: candidate.cell.payout,
+                yieldPct: candidate.cell.yieldPct,
+                breakEven: candidate.cell.breakEvenWinProb,
+                fptProb: candidate.cell.fptSurvivalProb,
+                posteriorProb: candidate.cell.posteriorSurvivalProb,
+                blendedProb: candidate.pCalibrated,
+                ev: candidate.expectedEv,
+                kelly: candidate.cell.kellyFraction,
                 councilVerdict: candidate.council.consensusVerdict,
                 councilApprovals: candidate.council.approvals,
                 councilVetoes: candidate.council.hardVetoes,
@@ -1251,6 +1643,10 @@ export class WarRoomController {
                   patternScore: candidate.patternScore,
                   digitEdge: candidate.digitEdge,
                   agentVotes,
+                  extra: {
+                    profitUtility: candidate.profitUtility,
+                    expectedNetProfit: candidate.expectedNetProfit,
+                  },
                   agent: candidate.agentDecision
                     ? {
                         verdict: candidate.agentDecision.verdict,
@@ -1275,7 +1671,7 @@ export class WarRoomController {
               20,
               'Agent 20 · Live Deriv Execution',
               'EXECUTED',
-              `[${acctTag}] Bought NOTOUCH #${String(bought.contract_id)} on ${candidate.topCell.symbol} (${candidate.topCell.barrier} ${candidate.topCell.durationVal}${candidate.topCell.durationUnit}) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} (buy @ ${String(bought.buy_price)}) · position ${Math.min(openPositionsNow + executed, strictCap)}/${strictCap}.`
+              `[${acctTag}] Bought NOTOUCH #${String(bought.contract_id)} on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, E[Profit]=+${candidate.expectedNetProfit.toFixed(2)} ${activeAccount.currency} / +${(candidate.expectedEv * 100).toFixed(1)}%, P_win=${(candidate.pCalibrated * 100).toFixed(1)}%) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} · position ${Math.min(openPositionsNow + executed, strictCap)}/${strictCap}.`
             );
           } else {
             this.pushDebate(
@@ -1284,7 +1680,7 @@ export class WarRoomController {
               20,
               'Agent 20 · Execution Rejected',
               'VETO',
-              `[${acctTag}] Deriv rejected buy for ${candidate.topCell.symbol} (${candidate.topCell.barrier}): ${
+              `[${acctTag}] Deriv rejected buy for ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}): ${
                 settlement.reason instanceof Error ? settlement.reason.message : 'Unknown execution error'
               }`
             );
@@ -1298,7 +1694,7 @@ export class WarRoomController {
             20,
             'Agent 20 · Position Fill Summary',
             'EXECUTED',
-            `[${acctTag}] Opened ${executed} position(s) at ${this.settings.stake.toFixed(2)} ${activeAccount.currency} each (strict cap ${this.settings.maxOpenPositions})${blockedDuplicates > 0 ? ` · ${blockedDuplicates} duplicate market/barrier entr${blockedDuplicates === 1 ? 'y' : 'ies'} skipped` : ''}.`
+            `[${acctTag}] Opened ${executed} profit-prioritized position(s) at ${this.settings.stake.toFixed(2)} ${activeAccount.currency} each (strict cap ${this.settings.maxOpenPositions})${blockedDuplicates > 0 ? ` · ${blockedDuplicates} redundant position(s) skipped` : ''}.`
           );
         }
       }
@@ -1327,22 +1723,58 @@ class WarRoomManager {
   private controllers = new Map<string, WarRoomController>();
   private previewController = new WarRoomController(null);
 
+  constructor() {
+    MATRIX_LAB.setActiveTargetsProvider(() => this.getActiveShadowTargets());
+  }
+
   public getController(sessionId?: string | null, bridge?: DerivSessionBridge): WarRoomController {
     if (!sessionId || !bridge) {
       return this.previewController;
     }
     let ctrl = this.controllers.get(sessionId);
     if (!ctrl) {
-      ctrl = new WarRoomController(bridge);
+      ctrl = new WarRoomController(bridge, () => {
+        // Once an authenticated session starts running, halt any leftover preview loop.
+        this.previewController.stopFromManager();
+      });
       this.controllers.set(sessionId, ctrl);
     }
     return ctrl;
+  }
+
+  public getActiveShadowTargets(): ActiveShadowTarget[] {
+    const byAccount = new Map<string, ActiveShadowTarget>();
+    for (const ctrl of this.controllers.values()) {
+      const t = ctrl.getShadowTarget();
+      if (!t.running) continue;
+      const key = t.account ?? '__system__';
+      const existing = byAccount.get(key);
+      if (!existing || (t.savedAt ?? 0) >= (existing.savedAt ?? 0)) {
+        byAccount.set(key, t);
+      }
+    }
+    if (byAccount.size > 0) {
+      return Array.from(byAccount.values());
+    }
+    const previewTarget = this.previewController.getShadowTarget();
+    return previewTarget.running ? [previewTarget] : [];
   }
 
   public reloadPersistedStrictSettings(): void {
     this.previewController.reloadStrictSettings();
     for (const ctrl of this.controllers.values()) {
       ctrl.reloadStrictSettings();
+    }
+  }
+
+  public notifyAccountState(account: string): void {
+    if (account === '__system__') {
+      this.previewController.broadcastState();
+    }
+    for (const ctrl of this.controllers.values()) {
+      if (ctrl.isScopeMatch(account)) {
+        ctrl.broadcastState();
+      }
     }
   }
 }

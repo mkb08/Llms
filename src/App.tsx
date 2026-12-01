@@ -508,7 +508,7 @@ export default function App() {
                 </button>
               </div>
 
-              {councilSubTab === 'council' ? <LearningCouncilSection /> : <BrainRouterSection />}
+              {councilSubTab === 'council' ? <LearningCouncilSection sessionId={sessionId} /> : <BrainRouterSection />}
             </div>
           )}
 

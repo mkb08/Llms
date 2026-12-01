@@ -47,7 +47,9 @@ export default function MarketPolicyControls({
     let active = true;
     const load = async () => {
       try {
-        const res = await fetch('/api/learning/markets');
+        const headers: Record<string, string> = {};
+        if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+        const res = await fetch('/api/learning/markets', { headers });
         if (!res.ok) throw new Error('Could not load market settings.');
         const result = await res.json() as MarketData;
         if (active) setData(result);
@@ -58,7 +60,7 @@ export default function MarketPolicyControls({
     void load();
     const timer = window.setInterval(load, 15_000);
     return () => { active = false; window.clearInterval(timer); };
-  }, []);
+  }, [sessionId]);
 
   useEffect(() => {
     if (learning || !sessionId) {
@@ -117,7 +119,9 @@ export default function MarketPolicyControls({
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Market settings could not be saved.');
-      const refresh = await fetch('/api/learning/markets');
+      const refreshHeaders: Record<string, string> = {};
+      if (sessionId) refreshHeaders.Authorization = `Bearer ${sessionId}`;
+      const refresh = await fetch('/api/learning/markets', { headers: refreshHeaders });
       if (!refresh.ok) throw new Error('Saved, but could not refresh market settings.');
       const refreshed = await refresh.json() as MarketData;
       setData(refreshed);

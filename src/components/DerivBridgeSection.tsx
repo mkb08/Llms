@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react';
+import { OpenPositionTimer } from './OpenPositionTimer';
 import {
   ArrowLeftRight,
   ExternalLink,
@@ -33,9 +34,28 @@ export function DerivBridgeSection({
   onSnapshotUpdate,
   onMemoryUpdate,
 }: DerivBridgeSectionProps) {
+  const SAVED_APP_ID_KEY = 'notouch_deriv_app_id';
   const [backfillBusy, setBackfillBusy] = useState(false);
   const [backfillMsg, setBackfillMsg] = useState<string | null>(null);
-  const [appId, setAppId] = useState('');
+  const [appId, setAppIdState] = useState(() => {
+    try {
+      return localStorage.getItem(SAVED_APP_ID_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const setAppId = (val: string) => {
+    setAppIdState(val);
+    try {
+      if (val.trim()) {
+        localStorage.setItem(SAVED_APP_ID_KEY, val.trim());
+      } else {
+        localStorage.removeItem(SAVED_APP_ID_KEY);
+      }
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  };
   const [oauthScope, setOauthScope] = useState('trade');
   const [fallbackInput, setFallbackInput] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
@@ -99,6 +119,11 @@ export function DerivBridgeSection({
   const handleFallbackSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    const trimmedInput = fallbackInput.trim();
+    if (/^(Bearer\s+)?pat_/i.test(trimmedInput) && !appId.trim()) {
+      setAuthError('Enter your registered Deriv App ID (from developers.deriv.com) above before connecting a pat_ Personal Access Token.');
+      return;
+    }
     setAuthBusy(true);
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -383,9 +408,22 @@ export function DerivBridgeSection({
               Personal Access Token (pat_...) or Redirect URL Fallback
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Enter your Deriv App ID on the left, then paste a Personal Access Token (pat_...) from developers.deriv.com or a redirected OAuth callback URL (?code=...&amp;state=...). All Demo &amp; Real Options accounts are discovered automatically.
+              Enter your registered Deriv App ID from developers.deriv.com, then paste your Personal Access Token (pat_...) or redirected OAuth callback URL (?code=...&amp;state=...). All Demo &amp; Real Options accounts are discovered automatically.
             </p>
           </div>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              Deriv App ID (Required for pat_ tokens)
+            </span>
+            <input
+              type="text"
+              value={appId}
+              onChange={(e) => setAppId(e.target.value)}
+              placeholder="e.g. 356mjf4UaNxdoqMSlxm3D"
+              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-300"
+            />
+          </label>
 
           <textarea
             rows={3}
@@ -735,8 +773,8 @@ export function DerivBridgeSection({
                   const profit = Number(c.profit ?? 0);
                   const isValidSell = Number(c.is_valid_to_sell ?? 0) === 1;
                   return (
-                    <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
-                      <div className="space-y-1 min-w-0">
+                    <div key={cid} className="p-4 flex items-start sm:items-center justify-between gap-4 text-xs">
+                      <div className="space-y-1 min-w-0 flex-1">
                         <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
                           #{cid} · {String(c.underlying_symbol || c.underlying || c.symbol || '')} · {String(c.contract_type || 'NOTOUCH')}
                         </div>
@@ -744,6 +782,11 @@ export function DerivBridgeSection({
                           Barrier: {String(c.barrier || '-')} · Buy: {Number(c.buy_price ?? 0).toFixed(2)} · Bid:{' '}
                           {Number(c.bid_price ?? 0).toFixed(2)}
                         </div>
+                        <OpenPositionTimer
+                          contract={c}
+                          serverTs={snapshot?.serverTs}
+                          profit={profit}
+                        />
                       </div>
                       <div className="flex items-center gap-3 shrink-0">
                         <span

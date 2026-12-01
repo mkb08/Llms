@@ -89,6 +89,7 @@ interface LabResponse {
   summary: {
     arms: number;
     deepSymbols: string[];
+    selectedMarkets?: string[];
     lastReplay: { windowId: number; symbol: string; arms: number; survived: number; at: number } | null;
     queueDepth: number;
     shadowOpen: number;
@@ -171,7 +172,16 @@ function fmtTime(sec: number | null | undefined): string {
   }
 }
 
-export function LearningEngineSection() {
+function readStoredSessionId(): string | null {
+  try {
+    return localStorage.getItem('notouch_deriv_session_id');
+  } catch {
+    return null;
+  }
+}
+
+export function LearningEngineSection({ sessionId }: { sessionId?: string | null }) {
+  const effectiveSessionId = sessionId ?? readStoredSessionId();
   const [agent, setAgent] = useState<AgentDiagnostics | null>(null);
   const [ledger, setLedger] = useState<LedgerResponse | null>(null);
   const [lab, setLab] = useState<LabResponse | null>(null);
@@ -186,19 +196,31 @@ export function LearningEngineSection() {
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const authHeaders = useCallback((json = false): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    if (json) headers['Content-Type'] = 'application/json';
+    if (effectiveSessionId) headers.Authorization = `Bearer ${effectiveSessionId}`;
+    return headers;
+  }, [effectiveSessionId]);
+
   const fetchAll = useCallback(async () => {
     try {
+      const headers = authHeaders(false);
       const [agentRes, ledgerRes, labRes, lessonsRes, patternRes, stratRes, researchRes, rlRes] = await Promise.all([
-        fetch('/api/learning/agent'),
-        fetch('/api/learning/ledger?limit=40'),
-        fetch('/api/learning/lab'),
-        fetch('/api/learning/lessons?limit=12'),
-        fetch('/api/learning/patterns'),
-        fetch('/api/learning/strategies'),
-        fetch('/api/learning/research'),
-        fetch('/api/learning/rl'),
+        fetch('/api/learning/agent', { headers }),
+        fetch('/api/learning/ledger?limit=40', { headers }),
+        fetch('/api/learning/lab', { headers }),
+        fetch('/api/learning/lessons?limit=12', { headers }),
+        fetch('/api/learning/patterns', { headers }),
+        fetch('/api/learning/strategies', { headers }),
+        fetch('/api/learning/research', { headers }),
+        fetch('/api/learning/rl', { headers }),
       ]);
-      if (agentRes.ok) setAgent((await agentRes.json()) as AgentDiagnostics);
+      if (agentRes.ok) {
+        setAgent((await agentRes.json()) as AgentDiagnostics);
+      } else {
+        setErrMsg(`Unable to load Universal Learning Agent status (${agentRes.status}).`);
+      }
       if (ledgerRes.ok) setLedger((await ledgerRes.json()) as LedgerResponse);
       if (labRes.ok) setLab((await labRes.json()) as LabResponse);
       if (lessonsRes.ok) {
@@ -216,7 +238,7 @@ export function LearningEngineSection() {
     } catch {
       // Poll again on the next tick
     }
-  }, []);
+  }, [authHeaders]);
 
   useEffect(() => {
     void fetchAll();
@@ -227,28 +249,36 @@ export function LearningEngineSection() {
   }, [fetchAll]);
 
   const toggleAgent = async () => {
-    if (!agent) return;
-    const next = !agent.config.enabled;
-    if (
-      next &&
-      !window.confirm(
-        'Enable the Universal Learning Agent as FINAL ARBITER?\n\nEvery live signal will require its approval, and it can veto council-approved trades immediately. Hard safety rules (balance, latency, session, strict max positions) still cannot be overridden.'
-      )
-    ) {
-      return;
-    }
+    if (busy) return;
     setBusy(true);
     setErrMsg(null);
+    setNotice(null);
     try {
+      let currentAgent = agent;
+      if (!currentAgent) {
+        const probeRes = await fetch('/api/learning/agent', { headers: authHeaders(false) });
+        if (!probeRes.ok) throw new Error('Could not reach the Universal Learning Agent endpoint.');
+        currentAgent = (await probeRes.json()) as AgentDiagnostics;
+        setAgent(currentAgent);
+      }
+      const next = !currentAgent.config.enabled;
       const res = await fetch('/api/learning/agent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({ enabled: next }),
       });
-      const data = (await res.json()) as { diagnostics?: AgentDiagnostics; error?: string };
+      const data = (await res.json()) as { config?: AgentDiagnostics['config']; diagnostics?: AgentDiagnostics; error?: string };
       if (!res.ok) throw new Error(data.error || 'Failed to update the learning agent.');
-      if (data.diagnostics) setAgent(data.diagnostics);
-      setNotice(next ? 'Learned agent is now the FINAL ARBITER for every live signal.' : 'Learning agent bypassed — council decides alone.');
+      if (data.diagnostics) {
+        setAgent(data.diagnostics);
+      } else if (data.config) {
+        setAgent({ ...currentAgent, config: data.config });
+      }
+      setNotice(
+        next
+          ? 'Guard ON: Learned agent is now the FINAL ARBITER for every live signal (hard risk rules remain enforced).'
+          : 'Guard OFF: Learning agent bypassed — 20-agent council decides alone.'
+      );
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Agent update failed.');
     } finally {
@@ -264,7 +294,7 @@ export function LearningEngineSection() {
     try {
       const res = await fetch('/api/learning/research', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({ url: researchUrl.trim() }),
       });
       const data = (await res.json()) as { source?: ResearchSource; error?: string };
@@ -283,7 +313,7 @@ export function LearningEngineSection() {
 
   return (
     <div className="space-y-6">
-      <MarketPolicyControls learning />
+      <MarketPolicyControls learning sessionId={effectiveSessionId} />
       {/* Guard toggle + agent summary */}
       <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
@@ -300,14 +330,14 @@ export function LearningEngineSection() {
           </div>
           <button
             type="button"
-            disabled={busy || !agent}
+            disabled={busy}
             onClick={() => void toggleAgent()}
             className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg text-white disabled:opacity-60 cursor-pointer whitespace-nowrap ${
               enabled ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'
             }`}
           >
             <ShieldCheck className="w-4 h-4" />
-            {enabled ? 'Guard ON · Final Arbiter' : 'Guard OFF · Bypassed'}
+            {busy ? 'Updating Guard…' : enabled ? 'Guard ON · Final Arbiter' : 'Guard OFF · Bypassed'}
           </button>
         </div>
 
@@ -457,7 +487,8 @@ export function LearningEngineSection() {
               <FlaskConical className="w-4 h-4 text-emerald-500" /> Background Matrix Lab
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Every config tried behind the scenes · saved stake only · deep markets: {(lab?.summary.deepSymbols ?? []).join(', ')}
+              Every config tried behind the scenes · saved stake only · War Room markets:{' '}
+              {(lab?.summary.selectedMarkets ?? lab?.summary.deepSymbols ?? []).join(', ') || 'None selected'}
             </p>
           </div>
           <div className="grid grid-cols-2 gap-2 text-xs font-mono">

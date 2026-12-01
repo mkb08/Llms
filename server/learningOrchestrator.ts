@@ -7,7 +7,7 @@ import { PAYOUT_MODEL } from './shadowBroker.ts';
 import { RL_POLICY } from './rlPolicy.ts';
 import { STRATEGY_DISCOVERY } from './strategyDiscovery.ts';
 import { LESSON_STORE } from './lessonStore.ts';
-import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
+import { TRADE_LEDGER, type TradeRow } from './tradeLedger.ts';
 import { SYSTEM_SCOPE, isValidLoginid, runWithAccount, runWithStickyAccount, writeAccount } from './accountScope.ts';
 import { ACCOUNT_MEMORY } from './accountMemory.ts';
 
@@ -109,8 +109,8 @@ class LearningOrchestrator {
     // 1) Learn strictly after every closed trade (live + shadow)
     this.every(5_000, () => this.processClosedTrades());
 
-    // 2) Shadow swarm: paper-trade the best arms at the saved stake
-    this.every(15_000, () => MATRIX_LAB.runShadowCycle());
+    // 2) Shadow swarm: continuously paper-test every implied config matrix while War Room is active (always settles open)
+    this.every(5_000, () => MATRIX_LAB.runShadowCycle());
 
     // 3) Window-close replay fan-out (bounded slice per tick)
     this.every(10_000, () => MATRIX_LAB.processReplayQueue(2));

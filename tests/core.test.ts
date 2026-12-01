@@ -4,23 +4,40 @@ import assert from 'node:assert/strict';
 import {
   firstPassageSurvivalProb,
   getChronometerState,
+  RECON_TRACKER,
   ReconTracker,
+  type MatrixCellEvaluation,
 } from '../server/windowMatrix.ts';
 import {
+  DerivSessionBridge,
   isValidDerivAppId,
   parseDerivFallbackInput,
 } from '../server/derivService.ts';
 import {
   computeExecutableSlots,
   parseMaxOpenPositions,
+  STRICT_SETTINGS_KEY,
 } from '../server/positionLimits.ts';
+import { runWithAccount, SYSTEM_SCOPE } from '../server/accountScope.ts';
 import { DATA_COLLECTOR } from '../server/dataCollector.ts';
 import { TRADE_LEDGER, TradeRow } from '../server/tradeLedger.ts';
 import { MATRIX_LAB } from '../server/matrixLab.ts';
-import { PAYOUT_MODEL } from '../server/shadowBroker.ts';
+import { PAPER_BROKER, PAYOUT_MODEL } from '../server/shadowBroker.ts';
 import { UniversalLearningAgent } from '../server/learningAgent.ts';
 import { chiSquarePValue, runsTestPValue } from '../server/patternLab.ts';
 import { LEARNING_ORCHESTRATOR } from '../server/learningOrchestrator.ts';
+import {
+  scoreSignalProfitability,
+  selectOptimalProfitPortfolio,
+  WAR_ROOM_MANAGER,
+  type PortfolioCandidate,
+} from '../server/warRoomCouncil.ts';
+import {
+  computeContractTimerState,
+  formatCountdownSeconds,
+  parseLongcodeDurationSec,
+  parseShortcodeTiming,
+} from '../src/utils/contractTimer.ts';
 
 function sampleClosedTrade(overrides: Record<string, unknown> = {}): TradeRow {
   return {
@@ -122,9 +139,15 @@ describe('derivService input validation', () => {
     assert.equal(isValidDerivAppId('bad id!'), false);
   });
 
-  it('parses bearer token and OAuth code URLs', () => {
+  it('parses bearer token and OAuth code URLs', async () => {
     const bearer = parseDerivFallbackInput('pat_test_token_123456');
     assert.equal(bearer.kind, 'bearer');
+
+    const wrappedPat = parseDerivFallbackInput('Bearer pat_abc123\n  def456');
+    assert.equal(wrappedPat.kind, 'bearer');
+    if (wrappedPat.kind === 'bearer') {
+      assert.equal(wrappedPat.token, 'pat_abc123def456');
+    }
 
     const oauth = parseDerivFallbackInput('https://example.com/auth/callback?code=abc123&state=xyz');
     assert.equal(oauth.kind, 'oauth_code');
@@ -132,6 +155,12 @@ describe('derivService input validation', () => {
       assert.equal(oauth.code, 'abc123');
       assert.equal(oauth.state, 'xyz');
     }
+
+    const bridge = new DerivSessionBridge('test-sid');
+    await assert.rejects(
+      () => bridge.authorizeBearerToken('pat_2f90d9671c7ecf2d539e0526f91aface'),
+      /Deriv App ID required/i
+    );
   });
 });
 
@@ -381,3 +410,328 @@ describe('strict market policy and scoped rankings', () => {
     assert.equal(shouldPreferLaterEntry(entries, 160, () => true), false);
   });
 });
+
+describe('background shadow matrix execution scoping and gating', () => {
+  it('stays halted when War Room is STANDBY and runs strictly on selected markets at saved stake when active', () => {
+    const testAcct = 'DOT99998888';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const db = DATA_COLLECTOR.getDb();
+
+    // Feed live ticks for one selected market and one unselected market
+    for (let i = 0; i < 6; i++) {
+      const ts = nowSec - (5 - i);
+      RECON_TRACKER.ingestTick('TEST_SHD_SEL', 100 + i * 0.03, ts);
+      RECON_TRACKER.ingestTick('TEST_SHD_UNSEL', 200 + i * 0.04, ts);
+    }
+
+    try {
+      // With War Room controllers in STANDBY, normal runShadowCycle must open 0 contracts
+      assert.equal(WAR_ROOM_MANAGER.getActiveShadowTargets().length, 0);
+      const standbyRun = MATRIX_LAB.runShadowCycle();
+      assert.equal(standbyRun.opened, 0);
+
+      // When active on selectedMarkets = ['TEST_SHD_SEL'] with saved stake 3.75:
+      // even without pre-seeded shadow_arms, it synthesizes & opens across config matrix
+      // strictly on TEST_SHD_SEL at stake 3.75, and never on TEST_SHD_UNSEL.
+      const activeRun = MATRIX_LAB.runShadowCycle({
+        force: true,
+        account: testAcct,
+        stake: 3.75,
+        maxOpenPositions: 1,
+        selectedMarkets: ['TEST_SHD_SEL'],
+      });
+      assert.ok(activeRun.opened >= 1, 'active shadow cycle must open matrix trades on selected market');
+
+      const opened = PAPER_BROKER.getOpenContracts().filter((c) => c.account === testAcct);
+      assert.ok(opened.length >= 1);
+      for (const c of opened) {
+        assert.equal(c.symbol, 'TEST_SHD_SEL');
+        assert.equal(c.stake, 3.75);
+      }
+      assert.equal(opened.some((c) => c.symbol === 'TEST_SHD_UNSEL'), false);
+
+      // Empty selectedMarkets fails closed
+      const emptyRun = MATRIX_LAB.runShadowCycle({
+        force: true,
+        account: testAcct,
+        stake: 3.75,
+        selectedMarkets: [],
+      });
+      assert.equal(emptyRun.opened, 0);
+    } finally {
+      for (const c of PAPER_BROKER.getOpenContracts().filter((x) => x.account === testAcct)) {
+        PAPER_BROKER.discard(c);
+      }
+      db.prepare('DELETE FROM trades WHERE account = ?').run(testAcct);
+    }
+  });
+});
+
+describe('multi-signal per market and profit prioritization', () => {
+  function makeCell(overrides: Partial<MatrixCellEvaluation> = {}): MatrixCellEvaluation {
+    return {
+      windowId: 1000,
+      elapsedSec: 150,
+      phase: 'SNIPER_EARLY_120_180',
+      symbol: 'R_100',
+      durationVal: 120,
+      durationUnit: 's',
+      durationSecEquiv: 120,
+      barrier: '+0.60',
+      direction: 'UPPER',
+      barrierDistance: 0.6,
+      spot: 100,
+      askPrice: 10,
+      payout: 14.5,
+      yieldPct: 45,
+      breakEvenWinProb: 10 / 14.5,
+      fptSurvivalProb: 0.84,
+      posteriorSurvivalProb: 0.82,
+      blendedSurvivalProb: 0.83,
+      expectedValuePerDollar: 0.2,
+      kellyFraction: 0.02,
+      archetypeTag: 'BALANCED',
+      score: 18,
+      ...overrides,
+    };
+  }
+
+  it('allows multiple distinct signals on the same market up to slots and ranks by profitability', () => {
+    const makeCandidate = (
+      symbol: string,
+      barrier: string,
+      direction: 'UPPER' | 'LOWER',
+      durationSecEquiv: number,
+      payout: number,
+      fptSurvivalProb: number
+    ): PortfolioCandidate => {
+      const cell = makeCell({
+        symbol,
+        barrier,
+        direction,
+        durationSecEquiv,
+        durationVal: durationSecEquiv,
+        payout,
+        askPrice: 10,
+        yieldPct: Number((((payout - 10) / 10) * 100).toFixed(2)),
+        breakEvenWinProb: 10 / payout,
+        fptSurvivalProb,
+        posteriorSurvivalProb: fptSurvivalProb,
+        blendedSurvivalProb: fptSurvivalProb,
+      });
+      const scored = scoreSignalProfitability({
+        cell,
+        weightedSurvivalProb: fptSurvivalProb,
+        approvals: 18,
+      });
+      return {
+        symbol,
+        cell,
+        profitUtility: scored.profitUtility,
+        expectedEv: scored.expectedEv,
+        probEdge: scored.probEdge,
+      };
+    };
+
+    const sig1HighProfitUpper = makeCandidate('RDBEAR', '+0.60', 'UPPER', 120, 15.2, 0.86);
+    const sig2OppDirHedge = makeCandidate('RDBEAR', '-0.60', 'LOWER', 120, 14.8, 0.85);
+    const sig3NearDupUpper = makeCandidate('RDBEAR', '+0.62', 'UPPER', 125, 14.1, 0.81);
+    const sig4WiderBarrier = makeCandidate('RDBEAR', '+1.10', 'UPPER', 180, 13.8, 0.88);
+    const sig5LowerEvOtherMkt = makeCandidate('R_75', '+0.80', 'UPPER', 180, 12.6, 0.84);
+
+    const { selected, blockedDuplicates } = selectOptimalProfitPortfolio({
+      executable: [sig3NearDupUpper, sig5LowerEvOtherMkt, sig4WiderBarrier, sig2OppDirHedge, sig1HighProfitUpper],
+      slots: 3,
+      existingOpen: [],
+      allowMarket: () => true,
+    });
+
+    assert.equal(selected.length, 3);
+    // Top profit signal first, then opposite-direction hedge bonus on RDBEAR, then distinct tier/market
+    assert.equal(selected[0].cell.barrier, '+0.60');
+    assert.equal(selected[1].cell.barrier, '-0.60');
+    assert.equal(selected[1].symbol, 'RDBEAR');
+    // Near duplicate (+0.62 UPPER ~125s vs +0.60 UPPER ~120s) must be skipped
+    assert.ok(blockedDuplicates >= 1);
+    assert.equal(selected.some((s) => s.cell.barrier === '+0.62'), false);
+  });
+
+  it('respects existing open contracts on the same market when filtering duplicates', () => {
+    const cell = makeCell({ symbol: 'RDBEAR', spot: 890, barrier: '891.0', direction: 'UPPER', durationSecEquiv: 120 });
+    const cand: PortfolioCandidate = {
+      symbol: 'RDBEAR',
+      cell,
+      profitUtility: 25,
+      expectedEv: 0.25,
+      probEdge: 0.15,
+    };
+
+    const { selected, blockedDuplicates } = selectOptimalProfitPortfolio({
+      executable: [cand],
+      slots: 2,
+      existingOpen: [{ symbol: 'RDBEAR', barrierLevel: 891.01, direction: 'UPPER', durationSec: 120 }],
+      allowMarket: () => true,
+    });
+    assert.equal(selected.length, 0);
+    assert.equal(blockedDuplicates, 1);
+  });
+});
+
+describe('open-position intelligent countdown timer', () => {
+  it('parses shortcode epochs, longcode durations, and computes countdown state accurately', () => {
+    assert.deepEqual(parseShortcodeTiming('NOTOUCH_R_100_10_1764631200_1764631320_S0P_0'), {
+      startSec: 1764631200,
+      expirySec: 1764631320,
+    });
+    assert.equal(parseLongcodeDurationSec('Win payout if Bear Market Index does not touch 887.16 at any time during the next 2 minutes.'), 120);
+    assert.equal(formatCountdownSeconds(75), '01:15');
+    assert.equal(formatCountdownSeconds(3661), '1:01:01');
+
+    // Server clock offset of +5000ms means contract started 90s ago and has 30s left of 120s
+    const startSec = 1764631200;
+    const expirySec = 1764631320;
+    const clientNowMs = (startSec + 85) * 1000;
+    const state = computeContractTimerState(
+      {
+        date_start: startSec,
+        date_expiry: expirySec,
+        buy_price: 10,
+        profit: 2.5,
+        current_spot: 889.0,
+        entry_spot: 889.2,
+        barrier: 887.1,
+      },
+      clientNowMs,
+      5000,
+      2.5
+    );
+    assert.equal(state.totalDurationSec, 120);
+    assert.equal(state.remainingSec, 30);
+    assert.equal(state.progressPct, 75);
+    assert.equal(state.countdownText, '00:30');
+    assert.equal(state.phase, 'THETA_LOCK');
+
+    // Near barrier + negative P/L flags AT_RISK
+    const riskState = computeContractTimerState(
+      {
+        date_start: startSec,
+        date_expiry: expirySec,
+        buy_price: 10,
+        profit: -4.0,
+        current_spot: 887.3,
+        entry_spot: 889.2,
+        barrier: 887.1,
+      },
+      (startSec + 60) * 1000,
+      0
+    );
+    assert.equal(riskState.phase, 'AT_RISK');
+
+    // Expired triggers SETTLING
+    const settlingState = computeContractTimerState(
+      { date_start: startSec, date_expiry: expirySec },
+      (expirySec + 3) * 1000,
+      0
+    );
+    assert.equal(settlingState.phase, 'SETTLING');
+    assert.equal(settlingState.countdownText, '00:00');
+  });
+});
+
+describe('universal learning agent guard toggle and strict shadow stake enforcement', () => {
+  it('toggles Guard ON and OFF cleanly with FINAL_ARBITER / OFF authority and persists across reload', () => {
+    const scope = 'VRT_GUARD_TEST';
+    const agent = new UniversalLearningAgent();
+    agent.init();
+    try {
+      runWithAccount(scope, () => {
+        const onCfg = agent.setEnabled(true);
+        assert.equal(onCfg.enabled, true);
+        assert.equal(onCfg.authority, 'FINAL_ARBITER');
+        assert.equal(agent.isEnabled(), true);
+
+        agent.reload();
+        assert.equal(agent.isEnabled(), true);
+        assert.equal(agent.getDiagnostics().config.authority, 'FINAL_ARBITER');
+
+        const offCfg = agent.setEnabled(false);
+        assert.equal(offCfg.enabled, false);
+        assert.equal(offCfg.authority, 'OFF');
+        assert.equal(agent.isEnabled(), false);
+
+        agent.reload();
+        assert.equal(agent.isEnabled(), false);
+        assert.equal(agent.getDiagnostics().config.authority, 'OFF');
+      });
+    } finally {
+      DATA_COLLECTOR.getDb().prepare("DELETE FROM system_settings WHERE account = ?").run(scope);
+    }
+  });
+
+  it('strictly enforces the saved War Room stake on every shadow trade and updates immediately when changed', () => {
+    const prevPolicy = getMarketPolicy();
+    const ctrl = WAR_ROOM_MANAGER.getController(null, undefined);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const db = DATA_COLLECTOR.getDb();
+
+    for (let i = 0; i < 6; i++) {
+      RECON_TRACKER.ingestTick('TEST_STRICT_STK', 100 + i * 0.02, nowSec - (5 - i));
+    }
+
+    try {
+      saveMarketPolicy({ autoTradeMarkets: ['TEST_STRICT_STK'] });
+      ctrl.reloadMarketPolicy();
+
+      // Save stake = 0.75 in War Room and run in SHADOW mode
+      ctrl.updateSettings({ stake: 0.75, maxOpenPositions: 5, mode: 'SHADOW' });
+      const activeTargets = WAR_ROOM_MANAGER.getActiveShadowTargets();
+      assert.equal(activeTargets.length, 1);
+      assert.equal(activeTargets[0].stake, 0.75);
+
+      const firstRun = MATRIX_LAB.runShadowCycle();
+      const openedFirst = PAPER_BROKER.getOpenContracts().filter(
+        (c) => c.account === SYSTEM_SCOPE && c.symbol === 'TEST_STRICT_STK'
+      );
+      assert.ok(
+        firstRun.opened >= 1 || openedFirst.length >= 1,
+        'shadow cycle must open trades when War Room is active'
+      );
+      for (const c of openedFirst) {
+        assert.equal(c.stake, 0.75);
+      }
+
+      // Now update War Room stake to 1.85 and verify strictSaved override works immediately
+      DATA_COLLECTOR.saveSystemSetting(STRICT_SETTINGS_KEY, {
+        stake: 1.85,
+        maxOpenPositions: 5,
+        savedAt: Date.now() + 1000,
+      });
+      // Reset cooldown for second immediate test check by running active target cycle via force=false after clearing contracts
+      for (const c of openedFirst) {
+        PAPER_BROKER.discard(c);
+      }
+      const secondRun = MATRIX_LAB.runShadowCycle({
+        force: true,
+        account: SYSTEM_SCOPE,
+        selectedMarkets: ['TEST_STRICT_STK'],
+      });
+      assert.ok(secondRun.opened >= 1);
+      const openedSecond = PAPER_BROKER.getOpenContracts().filter(
+        (c) => c.account === SYSTEM_SCOPE && c.symbol === 'TEST_STRICT_STK'
+      );
+      assert.ok(openedSecond.length >= 1);
+      for (const c of openedSecond) {
+        assert.equal(c.stake, 1.85);
+      }
+    } finally {
+      ctrl.updateSettings({ mode: 'STANDBY' });
+      for (const c of PAPER_BROKER.getOpenContracts().filter((x) => x.symbol === 'TEST_STRICT_STK')) {
+        PAPER_BROKER.discard(c);
+      }
+      saveMarketPolicy({ autoTradeMarkets: prevPolicy.autoTradeMarkets, learnAllMarkets: prevPolicy.learnAllMarkets });
+      db.prepare("DELETE FROM trades WHERE symbol = 'TEST_STRICT_STK'").run();
+    }
+  });
+});
+
+

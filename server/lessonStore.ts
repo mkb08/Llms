@@ -1,7 +1,7 @@
 import { learningMarketFilter } from './marketPolicy.ts';
 import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
-import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
+import { TRADE_LEDGER, type TradeRow } from './tradeLedger.ts';
 import { sqliteScope, writeAccount } from './accountScope.ts';
 
 /**

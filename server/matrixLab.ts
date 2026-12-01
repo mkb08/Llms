@@ -1,10 +1,11 @@
 import { canLearnMarket, getMarketPolicy } from './marketPolicy.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
-import { PAPER_BROKER, PAYOUT_MODEL, ShadowContract } from './shadowBroker.ts';
-import { RECON_TRACKER, getChronometerState } from './windowMatrix.ts';
-import { STRICT_SETTINGS_KEY, parseMaxOpenPositions } from './positionLimits.ts';
-import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
+import { PAPER_BROKER, PAYOUT_MODEL, type ShadowContract } from './shadowBroker.ts';
+import { firstPassageSurvivalProb, RECON_TRACKER, getChronometerState } from './windowMatrix.ts';
+import { STRICT_SETTINGS_KEY } from './positionLimits.ts';
+import { TRADE_LEDGER, type TradeRow } from './tradeLedger.ts';
+import { PATTERN_LAB } from './patternLab.ts';
 import { runWithAccount, sqliteScope, writeAccount } from './accountScope.ts';
 
 /**
@@ -69,16 +70,38 @@ export interface ScopedArmRow {
 }
 
 const DEEP_SYMBOLS = ['R_100', '1HZ100V', 'R_75', '1HZ75V', 'R_50', '1HZ50V'];
-const ENTRY_BUCKETS_DEEP = [120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240, 250, 260, 270, 280, 290];
+const ENTRY_BUCKETS_DEEP = [
+  0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240, 250,
+  260, 270, 280, 290,
+];
 const ENTRY_BUCKETS_LIGHT = [120, 150, 180, 210, 240, 270];
-const BARRIER_PCTS_DEEP = [0.0008, 0.0015, 0.0025, 0.004, 0.006, 0.009];
+const BARRIER_PCTS_DEEP = [0.0005, 0.0008, 0.0012, 0.0015, 0.0022, 0.003, 0.004, 0.006, 0.009];
 const BARRIER_PCTS_LIGHT = [0.0015, 0.0025, 0.004];
-const DURATIONS_DEEP = [60, 120, 180, 240];
+const DURATIONS_DEEP = [30, 60, 90, 120, 180, 240];
 const DURATIONS_LIGHT = [120, 240];
 const CF_WEIGHT = 0.35;
 const PT_WEIGHT = 1.0;
-const MAX_SHADOW_OPEN = 40;
-const MAX_SHADOW_PER_SYMBOL = 6;
+const MAX_SHADOW_OPEN = 96;
+const MAX_SHADOW_PER_SYMBOL = 16;
+const MAX_SHADOW_OPEN_PER_SYMBOL_CYCLE = 3;
+const SHADOW_CYCLE_COOLDOWN_MS = 3500;
+
+export interface ActiveShadowTarget {
+  account: string | null;
+  stake: number;
+  savedAt?: number | null;
+  maxOpenPositions: number;
+  selectedMarkets: string[];
+  running: boolean;
+}
+
+export interface RunShadowCycleOptions {
+  force?: boolean;
+  account?: string | null;
+  stake?: number;
+  maxOpenPositions?: number;
+  selectedMarkets?: string[];
+}
 
 export function armKeyOf(cfg: ArmConfig): string {
   return `${cfg.symbol}|${cfg.entryBucket}|${cfg.barrierPct}|${cfg.durationSec}|${cfg.direction}`;
@@ -127,10 +150,13 @@ export function loadMergedArmRows(symbol?: string): ScopedArmRow[] {
 export class MatrixLab {
   private initialized = false;
   private closeHandler: ((trade: TradeRow) => void) | null = null;
+  private activeTargetsProvider: (() => ActiveShadowTarget[]) | null = null;
   private lastCycleAt = 0;
+  private lastAccountCycleAt = new Map<string, number>();
   private lastReplay: { windowId: number; symbol: string; arms: number; survived: number; at: number } | null = null;
   private replayQueue: { windowId: number; symbol: string }[] = [];
   private openTradeIds = new Map<string, string>();
+  private matrixCursor = new Map<string, number>();
 
   public init(): void {
     if (this.initialized) return;
@@ -185,6 +211,10 @@ export class MatrixLab {
     this.closeHandler = fn;
   }
 
+  public setActiveTargetsProvider(fn: () => ActiveShadowTarget[]): void {
+    this.activeTargetsProvider = fn;
+  }
+
   public getDeepSymbols(): string[] {
     return [...DEEP_SYMBOLS];
   }
@@ -210,10 +240,11 @@ export class MatrixLab {
   public processReplayQueue(budget = 3): number {
     this.init();
     let processed = 0;
+    const selected = getMarketPolicy().autoTradeMarkets;
     while (processed < budget && this.replayQueue.length > 0) {
       const next = this.replayQueue.shift();
       if (!next) break;
-      const deep = DEEP_SYMBOLS.includes(next.symbol);
+      const deep = DEEP_SYMBOLS.includes(next.symbol) || selected.includes(next.symbol);
       this.evaluateWindow(next.windowId, next.symbol, deep);
       processed += 1;
     }
@@ -461,84 +492,306 @@ export class MatrixLab {
   }
 
   /**
-   * Live paper swarm: opens best-arm shadow contracts while the execution gate
-   * is open, at the user's saved stake only (every other dimension is free).
-   * Contracts and their ledger rows are tagged with the active account scope.
+   * Live paper swarm: continuously tests every implied configuration matrix
+   * (every entry point × barrier × duration × direction) strictly at the user's
+   * saved stake, ONLY on the markets chosen to trade from the War Room, and ONLY
+   * while Start is pressed (stops new opens when War Room stops, while always
+   * settling existing open contracts).
    */
-  public runShadowCycle(): { opened: number; settled: number } {
+  public runShadowCycle(options: RunShadowCycleOptions = {}): { opened: number; settled: number } {
     this.init();
-    const chrono = getChronometerState();
-    if (!chrono.executionGateOpen) {
-      return { opened: 0, settled: this.settleShadowContracts() };
+    const settled = this.settleShadowContracts();
+    PAPER_BROKER.prune();
+
+    let targets: ActiveShadowTarget[] = [];
+    if (options.force) {
+      const settings = DATA_COLLECTOR.loadSystemSetting<{ stake?: unknown; maxOpenPositions?: unknown; savedAt?: unknown }>(
+        STRICT_SETTINGS_KEY
+      );
+      const savedStake = Math.max(0.35, Number(options.stake ?? settings?.stake ?? 10));
+      targets = [
+        {
+          account: options.account ?? writeAccount(),
+          stake: Number.isFinite(savedStake) ? Number(savedStake.toFixed(2)) : 10,
+          savedAt: options.stake !== undefined ? Date.now() : Number(settings?.savedAt ?? 0),
+          maxOpenPositions: Math.max(1, Number(options.maxOpenPositions ?? settings?.maxOpenPositions ?? 1)),
+          selectedMarkets: Array.from(
+            new Set((options.selectedMarkets ?? getMarketPolicy().autoTradeMarkets).map((s) => s.trim()).filter(Boolean))
+          ),
+          running: true,
+        },
+      ];
+    } else if (this.activeTargetsProvider) {
+      targets = this.activeTargetsProvider().filter((t) => t.running);
     }
-    const settings = DATA_COLLECTOR.loadSystemSetting<{ stake?: unknown; maxOpenPositions?: unknown }>(
-      STRICT_SETTINGS_KEY
-    );
-    const stake = Math.max(0.35, Number(settings?.stake ?? 10));
-    const savedMax = parseMaxOpenPositions(settings?.maxOpenPositions) ?? 1;
-    const perSymbolCap = Math.max(1, Math.min(MAX_SHADOW_PER_SYMBOL, savedMax + 2));
+
+    if (targets.length === 0) {
+      this.lastCycleAt = Date.now();
+      return { opened: 0, settled };
+    }
+
+    let totalOpened = 0;
+    for (const target of targets) {
+      totalOpened += runWithAccount(target.account, () => this.runShadowTargetCycle(target, Boolean(options.force)));
+    }
+    this.lastCycleAt = Date.now();
+    return { opened: totalOpened, settled };
+  }
+
+  private runShadowTargetCycle(target: ActiveShadowTarget, bypassCooldown: boolean): number {
     const account = writeAccount();
+    const nowMs = Date.now();
+    if (!bypassCooldown) {
+      const prevAt = this.lastAccountCycleAt.get(account) ?? 0;
+      if (nowMs - prevAt < SHADOW_CYCLE_COOLDOWN_MS) return 0;
+    }
+    this.lastAccountCycleAt.set(account, nowMs);
 
-    const bucket = Math.floor(chrono.elapsedSec / 10) * 10;
+    const chrono = getChronometerState();
+    const selectedMarkets = Array.from(
+      new Set(target.selectedMarkets.map((s) => s.trim()).filter(Boolean))
+    );
+    if (selectedMarkets.length === 0) return 0;
+
+    // Strictly enforce the user's saved War Room stake: newer persisted strict settings
+    // always override any stale in-memory target value.
+    const strictSaved = DATA_COLLECTOR.loadSystemSetting<{ stake?: unknown; savedAt?: unknown }>(STRICT_SETTINGS_KEY);
+    const strictSavedStake = Number(strictSaved?.stake);
+    const strictSavedAt = Number(strictSaved?.savedAt ?? 0);
+    const targetSavedAt = Number(target.savedAt ?? 0);
+    const hasValidSaved =
+      Number.isFinite(strictSavedStake) && strictSavedStake >= 0.35 && strictSavedStake <= 50000;
+    const hasValidTarget = Number.isFinite(target.stake) && target.stake >= 0.35 && target.stake <= 50000;
+    const useSaved = hasValidSaved && (strictSavedAt >= targetSavedAt || !hasValidTarget);
+    const rawStake = useSaved ? strictSavedStake : hasValidTarget ? target.stake : 10;
+    const stake = Number(rawStake.toFixed(2));
+
+    const entryBucket = Math.min(290, Math.max(0, Math.floor(chrono.elapsedSec / 10) * 10));
+    const openContractsNow = PAPER_BROKER.getOpenContracts().filter((c) => c.account === account);
+    let openForAccount = openContractsNow.length;
+    if (openForAccount >= MAX_SHADOW_OPEN) return 0;
+
+    const alignedWindowDur = Math.max(30, Math.min(300, Math.round(Math.max(30, chrono.remainingSec) / 10) * 10));
+    const durations = Array.from(new Set([...DURATIONS_DEEP, alignedWindowDur]));
     let opened = 0;
-    const policy = getMarketPolicy();
-    for (const symbol of policy.learnAllMarkets ? [...new Set([...DEEP_SYMBOLS, ...policy.autoTradeMarkets])] : policy.autoTradeMarkets) {
-      const openForAccount = PAPER_BROKER.getOpenContracts().filter((c) => c.account === account).length;
-      if (openForAccount >= MAX_SHADOW_OPEN) break;
-      const recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
-      if (recon.tickCount < 6 || recon.currentPrice <= 0) continue;
-      const openForSymbol = PAPER_BROKER.getOpenContracts().filter(
-        (c) => c.symbol === symbol && c.account === account
-      ).length;
-      if (openForSymbol >= perSymbolCap) continue;
 
-      const candidates = this.selectArms(symbol, bucket, perSymbolCap - openForSymbol);
-      for (const arm of candidates) {
-        if (PAPER_BROKER.getOpenContracts().filter((c) => c.account === account).length >= MAX_SHADOW_OPEN) break;
-        const alreadyOpen = PAPER_BROKER.getOpenContracts().some(
-          (c) => c.armKey === arm.armKey && c.windowId === chrono.windowId && c.account === account
+    for (const symbol of selectedMarkets) {
+      if (openForAccount >= MAX_SHADOW_OPEN) break;
+
+      let recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
+      let spot = recon.currentPrice;
+      let sigma = Math.max(recon.last3mSigmaPerSqrtS, recon.reconSigmaPerSqrtS * 0.75, 0);
+
+      // Carry continuity smoothly across 5-minute window boundaries or brief tick gaps
+      if (recon.tickCount < 4 || spot <= 0 || sigma <= 0) {
+        const prevRecon = RECON_TRACKER.summarize(symbol, chrono.windowId - 300);
+        if (spot <= 0 && prevRecon.currentPrice > 0) {
+          spot = prevRecon.currentPrice;
+          recon = { ...prevRecon, windowId: chrono.windowId, currentPrice: spot };
+        }
+        if (sigma <= 0) {
+          sigma = Math.max(prevRecon.last3mSigmaPerSqrtS, prevRecon.reconSigmaPerSqrtS * 0.75, 0);
+        }
+      }
+      if (spot <= 0) {
+        const recentDbTicks = DATA_COLLECTOR.getTicksInRange(symbol, chrono.nowTs - 120, chrono.nowTs);
+        if (recentDbTicks.length > 0) {
+          spot = recentDbTicks[recentDbTicks.length - 1].quote;
+        }
+      }
+      if (spot <= 0) continue;
+      if (sigma <= 0) {
+        sigma = Math.max(0.01, spot * 0.00018);
+      }
+
+      const openForSymbolList = openContractsNow.filter((c) => c.symbol === symbol);
+      let openForSymbol = openForSymbolList.length;
+      if (openForSymbol >= MAX_SHADOW_PER_SYMBOL) continue;
+
+      const existingStatsByKey = new Map<string, ArmStats>();
+      for (const row of loadMergedArmRows(symbol)) {
+        const st = this.toStats(row);
+        existingStatsByKey.set(st.armKey, st);
+      }
+
+      type MatrixShadowCandidate = {
+        armKey: string;
+        barrierPct: number;
+        durationSec: number;
+        direction: 'UPPER' | 'LOWER';
+        distance: number;
+        level: number;
+        yieldPct: number;
+        fptProb: number;
+        posteriorProb: number;
+        blendedProb: number;
+        ev: number;
+        ptTrials: number;
+        totalTrials: number;
+        meanWinRate: number;
+        ucb: number;
+        lcb: number;
+        score: number;
+      };
+
+      const candidates: MatrixShadowCandidate[] = [];
+      for (const barrierPct of BARRIER_PCTS_DEEP) {
+        const distance = spot * barrierPct;
+        for (const durationSec of durations) {
+          const yieldPct = PAYOUT_MODEL.predictYield({
+            distance,
+            sigmaPerSqrtSec: sigma,
+            durationSec,
+          });
+          if (yieldPct < 0.03) continue;
+
+          for (const direction of ['UPPER', 'LOWER'] as const) {
+            const cfg: ArmConfig = {
+              symbol,
+              entryBucket,
+              barrierPct,
+              durationSec,
+              direction,
+            };
+            const key = armKeyOf(cfg);
+            const alreadyOpenExact = openForSymbolList.some(
+              (c) =>
+                (c.armKey === key && c.windowId === chrono.windowId) ||
+                (c.direction === direction &&
+                  Math.abs(c.barrierPct - barrierPct) < 1e-6 &&
+                  c.durationSec === durationSec)
+            );
+            if (alreadyOpenExact) continue;
+
+            const driftAway = direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec;
+            const fptProb = firstPassageSurvivalProb(distance, driftAway, sigma, durationSec);
+            const bucket = LEARNING_ENGINE.buildBucketKey(symbol, chrono.elapsedSec, direction, recon.volRatio);
+            const posteriorProb = LEARNING_ENGINE.getPosterior(bucket).mean;
+            const stats = existingStatsByKey.get(key);
+            const ptTrials = stats?.ptTrials ?? 0;
+            const totalTrials = (stats?.cfTrials ?? 0) + ptTrials;
+            const meanWinRate = stats ? stats.meanWinRate : 0.5 * fptProb + 0.5 * posteriorProb;
+            const ucb = stats ? stats.ucb : Math.min(0.99, fptProb + 0.08);
+            const lcb = stats ? stats.lcb : Math.max(0.05, fptProb - 0.12);
+            const blendedProb = Number((0.55 * fptProb + 0.45 * (stats ? meanWinRate : posteriorProb)).toFixed(6));
+
+            const ev = blendedProb * (1 + yieldPct) - 1;
+            const ucbEv = ucb * (1 + yieldPct) - 1;
+            // Skip mathematically hopeless ultra-close suicidal configurations unless under-tested at sane survival
+            if (fptProb < 0.25 && totalTrials > 2) continue;
+
+            const exploreBonus = ptTrials === 0 ? 0.52 : 0.28 / Math.sqrt(1 + ptTrials);
+            const score = 0.55 * ev + 0.45 * ucbEv + exploreBonus;
+            const level = direction === 'UPPER' ? spot + distance : spot - distance;
+
+            candidates.push({
+              armKey: key,
+              barrierPct,
+              durationSec,
+              direction,
+              distance,
+              level,
+              yieldPct,
+              fptProb,
+              posteriorProb,
+              blendedProb,
+              ev,
+              ptTrials,
+              totalTrials,
+              meanWinRate,
+              ucb,
+              lcb,
+              score,
+            });
+          }
+        }
+      }
+
+      if (candidates.length === 0) continue;
+      candidates.sort((a, b) => b.score - a.score);
+
+      const picks: MatrixShadowCandidate[] = [];
+      const symSlotBudget = Math.min(MAX_SHADOW_OPEN_PER_SYMBOL_CYCLE, MAX_SHADOW_PER_SYMBOL - openForSymbol);
+
+      // Slot 1: Best overall (EV + UCB + exploration frontier)
+      picks.push(candidates[0]);
+
+      // Slot 2+: Rotate systematically through orthogonal directions / untested matrix cells
+      const cursor = this.matrixCursor.get(symbol) ?? 0;
+      const untestedOrDiffDir = candidates.filter(
+        (c) =>
+          c.armKey !== candidates[0].armKey &&
+          (c.direction !== candidates[0].direction || c.ptTrials === 0 || c.durationSec !== candidates[0].durationSec)
+      );
+      if (untestedOrDiffDir.length > 0 && picks.length < symSlotBudget) {
+        const idx = cursor % Math.min(untestedOrDiffDir.length, 6);
+        const pick2 = untestedOrDiffDir[idx];
+        picks.push(pick2);
+      }
+      if (picks.length < symSlotBudget) {
+        const pick3 = candidates.find(
+          (c) =>
+            !picks.some((p) => p.armKey === c.armKey) &&
+            !picks.some((p) => p.durationSec === c.durationSec && p.barrierPct === c.barrierPct)
         );
-        if (alreadyOpen) continue;
-        const spot = recon.currentPrice;
-        const distance = spot * arm.barrierPct;
-        const level = arm.direction === 'UPPER' ? spot + distance : spot - distance;
-        const yieldPct = PAYOUT_MODEL.predictYield({
-          distance,
-          sigmaPerSqrtSec: Math.max(recon.last3mSigmaPerSqrtS, recon.reconSigmaPerSqrtS * 0.75, 0.01),
-          durationSec: arm.durationSec,
-        });
-        if (yieldPct <= 0.05) continue;
+        if (pick3) picks.push(pick3);
+      }
+      this.matrixCursor.set(symbol, cursor + 1);
+
+      for (const cand of picks) {
+        if (openForAccount >= MAX_SHADOW_OPEN || openForSymbol >= MAX_SHADOW_PER_SYMBOL) break;
         const contract = PAPER_BROKER.open({
           symbol,
-          direction: arm.direction,
-          barrierLevel: level,
-          barrierLabel: `${arm.direction === 'UPPER' ? '+' : '-'}${(arm.barrierPct * 100).toFixed(2)}%`,
-          barrierPct: arm.barrierPct,
+          direction: cand.direction,
+          barrierLevel: cand.level,
+          barrierLabel: `${cand.direction === 'UPPER' ? '+' : '-'}${(cand.barrierPct * 100).toFixed(2)}%`,
+          barrierPct: cand.barrierPct,
           stake,
-          yieldPct,
-          durationSec: arm.durationSec,
+          yieldPct: cand.yieldPct,
+          durationSec: cand.durationSec,
           windowId: chrono.windowId,
           entryElapsedSec: chrono.elapsedSec,
-          armKey: arm.armKey,
+          armKey: cand.armKey,
           nowSec: chrono.nowTs,
           account,
         });
+        const patternScore = PATTERN_LAB.getPatternScore(symbol, cand.direction);
+        const linucbScore = LEARNING_ENGINE.scoreLinUCB(
+          `${symbol}:${cand.durationSec}s:${cand.direction}`,
+          {
+            elapsedSec: chrono.elapsedSec,
+            volRatio: recon.volRatio,
+            hurst: recon.hurstExponent,
+            fptProb: cand.fptProb,
+            yieldNorm: cand.yieldPct,
+          }
+        );
+        const breakEven = Number((1 / (1 + cand.yieldPct)).toFixed(4));
+        const bOdds = cand.yieldPct;
+        const rawKelly = bOdds > 0 ? Math.max(0, Math.min(0.025, ((cand.blendedProb * (1 + bOdds) - 1) / bOdds) * 0.25)) : 0;
         const tradeId = TRADE_LEDGER.recordDecision({
           mode: 'shadow',
           account,
           contractId: contract.id,
           symbol,
-          direction: arm.direction,
+          direction: cand.direction,
           barrier: contract.barrierLabel,
-          barrierLevel: level,
+          barrierLevel: cand.level,
           durationSec: contract.durationSec,
           stake,
           ask: stake,
           payout: contract.payout,
-          yieldPct: yieldPct * 100,
-          breakEven: Number((1 / (1 + yieldPct)).toFixed(4)),
-          armKey: arm.armKey,
+          yieldPct: Number((cand.yieldPct * 100).toFixed(2)),
+          breakEven,
+          fptProb: cand.fptProb,
+          posteriorProb: cand.posteriorProb,
+          blendedProb: cand.blendedProb,
+          ev: Number(cand.ev.toFixed(4)),
+          kelly: Number(rawKelly.toFixed(5)),
+          armKey: cand.armKey,
           councilVerdict: 'SHADOW_LAB',
+          windowId: chrono.windowId,
+          entryElapsedSec: chrono.elapsedSec,
           context: {
             windowId: chrono.windowId,
             entryElapsedSec: chrono.elapsedSec,
@@ -548,19 +801,36 @@ export class MatrixLab {
             driftPerSec: recon.driftPerSec,
             reconHigh: recon.reconHigh,
             reconLow: recon.reconLow,
-            armWinRate: arm.meanWinRate,
-            armTrials: arm.ptTrials + arm.cfTrials,
-            extra: { source: 'matrix-lab-swarm', ucb: arm.ucb, lcb: arm.lcb },
+            linucbScore,
+            patternScore,
+            armWinRate: cand.meanWinRate,
+            armTrials: cand.totalTrials,
+            agent: {
+              verdict: cand.ev >= 0 ? 'APPROVE' : 'HOLD',
+              pWin: cand.blendedProb,
+              confidence: Number(Math.max(0.05, Math.min(0.95, Math.abs(cand.blendedProb - breakEven) * 3)).toFixed(4)),
+              modelVersion: 'matrix-swarm-v2',
+              rationale: `Matrix swarm cell ${cand.armKey}`,
+              experts: {
+                council: cand.blendedProb,
+                fpt: cand.fptProb,
+                bandit: cand.meanWinRate,
+                linucb: Math.max(0.01, Math.min(0.99, 0.5 + linucbScore * 0.05)),
+                pattern: Math.max(0.01, Math.min(0.99, cand.blendedProb + patternScore * 0.05)),
+              },
+            },
+            extra: { source: 'matrix-lab-swarm', ucb: cand.ucb, lcb: cand.lcb },
           },
         });
         this.openTradeIds.set(contract.id, tradeId);
+        openForSymbolList.push(contract);
+        openForSymbol += 1;
+        openForAccount += 1;
         opened += 1;
       }
     }
-    const settled = this.settleShadowContracts();
-    PAPER_BROKER.prune();
-    this.lastCycleAt = Date.now();
-    return { opened, settled };
+
+    return opened;
   }
 
   /**
@@ -700,23 +970,48 @@ export class MatrixLab {
     let settled = 0;
     let voided = 0;
     const now = Date.now() / 1000;
+
+    // Group contracts missing local ticks by symbol so cloud hydration issues at most 1 query per symbol.
+    const missingRangesBySymbol = new Map<string, { from: number; to: number }>();
+    const cachedTicksById = new Map<string, { epoch: number; quote: number }[]>();
+
     for (const contract of restored) {
-      const expired = now >= contract.expiresAt;
+      const toEpoch = Math.min(now, contract.expiresAt);
       const liveTicks: { epoch: number; quote: number }[] = [
         ...RECON_TRACKER.getTicks(contract.windowId - 300, contract.symbol),
         ...RECON_TRACKER.getTicks(contract.windowId, contract.symbol),
       ];
-      if (liveTicks.length === 0) {
-        await DATA_COLLECTOR.hydrateTicksInRangeFromPostgres(
-          contract.symbol,
-          contract.openedAt,
-          Math.min(now, contract.expiresAt)
-        );
+      if (liveTicks.length > 0) {
+        cachedTicksById.set(contract.id, liveTicks);
+        continue;
       }
+      const localTicks = DATA_COLLECTOR.getTicksInRange(contract.symbol, contract.openedAt, toEpoch);
+      if (localTicks.length > 0) {
+        cachedTicksById.set(contract.id, localTicks);
+        continue;
+      }
+      const prev = missingRangesBySymbol.get(contract.symbol);
+      if (prev) {
+        prev.from = Math.min(prev.from, contract.openedAt);
+        prev.to = Math.max(prev.to, toEpoch);
+      } else {
+        missingRangesBySymbol.set(contract.symbol, { from: contract.openedAt, to: toEpoch });
+      }
+    }
+
+    if (missingRangesBySymbol.size > 0) {
+      await Promise.all(
+        Array.from(missingRangesBySymbol.entries()).map(([symbol, range]) =>
+          DATA_COLLECTOR.hydrateTicksInRangeFromPostgres(symbol, range.from, range.to).catch(() => 0)
+        )
+      );
+    }
+
+    for (const contract of restored) {
+      const expired = now >= contract.expiresAt;
       const ticks =
-        liveTicks.length > 0
-          ? liveTicks
-          : DATA_COLLECTOR.getTicksInRange(contract.symbol, contract.openedAt, Math.min(now, contract.expiresAt));
+        cachedTicksById.get(contract.id) ??
+        DATA_COLLECTOR.getTicksInRange(contract.symbol, contract.openedAt, Math.min(now, contract.expiresAt));
       if (expired && ticks.length === 0) {
         // No evidence left (local archive gone, cloud archive pruned): never guess.
         runWithAccount(contract.account, () =>
@@ -739,6 +1034,7 @@ export class MatrixLab {
     account: string;
     arms: number;
     deepSymbols: string[];
+    selectedMarkets: string[];
     lastReplay: { windowId: number; symbol: string; arms: number; survived: number; at: number } | null;
     queueDepth: number;
     shadowOpen: number;
@@ -758,10 +1054,12 @@ export class MatrixLab {
           num(b.cf_trials) + num(b.pt_trials) - (num(a.cf_trials) + num(a.pt_trials))
       )
       .slice(0, 12);
+    const selectedMarkets = [...getMarketPolicy().autoTradeMarkets];
     return {
       account,
       arms: merged.length,
-      deepSymbols: [...DEEP_SYMBOLS],
+      deepSymbols: selectedMarkets,
+      selectedMarkets,
       lastReplay: this.lastReplay,
       queueDepth: this.replayQueue.length,
       shadowOpen: PAPER_BROKER.getOpenContracts().filter((c) => c.account === account).length,

@@ -1,5 +1,5 @@
 import { DATA_COLLECTOR } from './dataCollector.ts';
-import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
+import { TRADE_LEDGER, type TradeRow } from './tradeLedger.ts';
 import { currentAccount } from './accountScope.ts';
 
 /**
@@ -207,10 +207,11 @@ export class UniversalLearningAgent {
   public setEnabled(enabled: boolean): LearningAgentConfig {
     const { config } = this.state();
     const account = currentAccount();
+    const isOn = Boolean(enabled);
     const next: LearningAgentConfig = {
       ...config,
-      enabled: Boolean(enabled),
-      authority: 'FINAL_ARBITER',
+      enabled: isOn,
+      authority: isOn ? 'FINAL_ARBITER' : 'OFF',
       updatedAt: Date.now(),
     };
     this.configs.set(account, next);

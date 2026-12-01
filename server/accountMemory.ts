@@ -10,7 +10,7 @@ import { LEARNING_ENGINE } from './selfLearningEngine.ts';
 import { RL_POLICY } from './rlPolicy.ts';
 import { LEARNING_AGENT } from './learningAgent.ts';
 import { STRATEGY_DISCOVERY } from './strategyDiscovery.ts';
-import { TRADE_LEDGER, ExternalSettlementInput } from './tradeLedger.ts';
+import { TRADE_LEDGER, type ExternalSettlementInput } from './tradeLedger.ts';
 import { PATTERN_LAB } from './patternLab.ts';
 import { MATRIX_LAB } from './matrixLab.ts';
 import { LESSON_STORE } from './lessonStore.ts';
@@ -105,15 +105,17 @@ const BACKFILL_PAGE_SIZE = 100;
 const BACKFILL_MAX_PAGES = 25;
 
 class AccountMemory {
+  private localReady = false;
   private ready = false;
+  private initPromise: Promise<void> | null = null;
   private schemaReady = false;
   private backfillInFlight = new Set<string>();
   private lastBackfillFinishedAt = new Map<string, number>();
   private lastBootRestore: MemoryDiagnostics['lastBootRestore'] = null;
 
-  /** Boot sequence: local schema → cloud migration → full restore → reload learners. */
-  public async init(): Promise<void> {
-    if (this.ready) return;
+  /** Fast synchronous local SQLite schema setup so routes are safe before cloud hydration completes. */
+  public initLocal(): void {
+    if (this.localReady) return;
     TRADE_LEDGER.init();
     MATRIX_LAB.init();
     PATTERN_LAB.init();
@@ -123,21 +125,31 @@ class AccountMemory {
     LEARNING_AGENT.init();
     this.ensureProfileSchema();
     migrateSqliteLearningSchema();
+    this.localReady = true;
+  }
 
-    await DATA_COLLECTOR.init();
+  /** Boot sequence: local schema → cloud migration → full restore → reload learners. */
+  public async init(): Promise<void> {
+    if (this.ready) return;
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = (async () => {
+      this.initLocal();
+      await DATA_COLLECTOR.init();
 
-    if (DATA_COLLECTOR.getPgPoolIfReady()) {
-      // The collector already performed migration + restore; record what landed.
-      const results = DATA_COLLECTOR.getLastRestoreResults();
-      this.lastBootRestore = {
-        at: Date.now(),
-        tables: results ? results.filter((r) => r.rows > 0).length : 0,
-        rows: results ? results.reduce((sum, r) => sum + r.rows, 0) : 0,
-      };
-    }
+      if (DATA_COLLECTOR.getPgPoolIfReady()) {
+        // The collector already performed migration + restore; record what landed.
+        const results = DATA_COLLECTOR.getLastRestoreResults();
+        this.lastBootRestore = {
+          at: Date.now(),
+          tables: results ? results.filter((r) => r.rows > 0).length : 0,
+          rows: results ? results.reduce((sum, r) => sum + r.rows, 0) : 0,
+        };
+      }
 
-    this.reloadLearners();
-    this.ready = true;
+      this.reloadLearners();
+      this.ready = true;
+    })();
+    return this.initPromise;
   }
 
   /** Make sure every lazily-cached learner re-reads the (possibly restored) rows. */

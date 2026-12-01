@@ -159,10 +159,14 @@ export function parseDerivFallbackInput(rawInput: string): ParsedDerivFallback {
   }
 
   // Direct Personal Access Token (pat_...) or OAuth Bearer token / JWT
-  if (!/^[A-Za-z0-9._-]{10,4096}$/.test(cleaned)) {
+  const strippedBearer = cleaned.replace(/^Bearer\s+/i, '').trim();
+  const normalizedToken = /^pat_/i.test(strippedBearer)
+    ? strippedBearer.replace(/\s+/g, '')
+    : strippedBearer;
+  if (!/^[A-Za-z0-9._-]{10,4096}$/.test(normalizedToken)) {
     throw new Error('Unrecognized Deriv token or redirect URL format.');
   }
-  return { kind: 'bearer', token: cleaned };
+  return { kind: 'bearer', token: normalizedToken };
 }
 
 async function extractDerivRestError(res: Response): Promise<string> {
@@ -217,9 +221,15 @@ export class DerivSessionBridge {
   private connectInFlight: Promise<void> | null = null;
   private lastPortfolioSyncAt = 0;
 
+  private appIdExplicit = false;
+
   constructor(sessionId: string, appId?: string) {
     this.sessionId = sessionId;
-    this.appId = (appId || process.env.DERIV_APP_ID || '1089').trim();
+    const envAppId = (process.env.DERIV_APP_ID || '').trim();
+    const cleanPassed = (appId || '').trim();
+    const explicit = cleanPassed || (envAppId && envAppId !== '1089' ? envAppId : '');
+    this.appIdExplicit = Boolean(explicit);
+    this.appId = (explicit || envAppId || '1089').trim();
   }
 
   public getAppId(): string {
@@ -229,6 +239,7 @@ export class DerivSessionBridge {
   public setAppId(appId?: string): void {
     if (appId && appId.trim() && isValidDerivAppId(appId)) {
       this.appId = appId.trim();
+      this.appIdExplicit = this.appId !== '1089';
     }
   }
 
@@ -295,12 +306,12 @@ export class DerivSessionBridge {
     };
   }
 
-  private buildDerivHeaders(token: string): Record<string, string> {
+  private buildDerivHeaders(token: string, includeAppId = true): Record<string, string> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
       Accept: 'application/json',
     };
-    if (this.appId) {
+    if (includeAppId && this.appId) {
       headers['Deriv-App-ID'] = this.appId;
     }
     return headers;
@@ -308,18 +319,38 @@ export class DerivSessionBridge {
 
   public async authorizeBearerToken(bearerToken: string, appId?: string): Promise<DerivSessionSnapshot> {
     if (appId) this.setAppId(appId);
-    const token = bearerToken.trim();
+    const token = bearerToken.trim().replace(/^Bearer\s+/i, '').trim();
     if (!token) {
       throw new Error('Bearer / Personal Access Token is required.');
     }
 
-    const res = await fetch(`${DERIV_API_REST_BASE}/trading/v1/options/accounts`, {
+    const isPat = token.startsWith('pat_');
+    if (isPat && !this.appIdExplicit) {
+      throw new Error(
+        'Deriv App ID required for Personal Access Token (pat_...). Enter your registered App ID from developers.deriv.com before connecting.'
+      );
+    }
+
+    let res = await fetch(`${DERIV_API_REST_BASE}/trading/v1/options/accounts`, {
       method: 'GET',
-      headers: this.buildDerivHeaders(token),
+      headers: this.buildDerivHeaders(token, isPat || this.appIdExplicit),
     });
+
+    // OAuth 2.0 tokens already carry their client_id; retry without Deriv-App-ID if a header mismatch occurred.
+    if (!res.ok && !isPat && res.status === 401 && this.appIdExplicit) {
+      res = await fetch(`${DERIV_API_REST_BASE}/trading/v1/options/accounts`, {
+        method: 'GET',
+        headers: this.buildDerivHeaders(token, false),
+      });
+    }
 
     if (!res.ok) {
       const msg = await extractDerivRestError(res);
+      if (isPat && /invalid application/i.test(msg)) {
+        throw new Error(
+          `Deriv rejected App ID "${this.appId}" (401: Invalid application). Check that "${this.appId}" is your registered Application ID on developers.deriv.com for this Personal Access Token.`
+        );
+      }
       throw new Error(`Deriv authentication rejected (${res.status}): ${msg}`);
     }
 
@@ -442,7 +473,16 @@ export class DerivSessionBridge {
           liveIds.add(cid);
           const alreadyTracked = this.openContracts.has(cid);
           const existing = this.openContracts.get(cid);
-          this.openContracts.set(cid, existing ? { ...c, ...existing } : c);
+          const merged = existing
+            ? {
+                ...c,
+                ...existing,
+                date_expiry: existing.date_expiry ?? c.expiry_time ?? c.date_expiry,
+                expiry_time: existing.expiry_time ?? c.expiry_time ?? c.date_expiry,
+                date_start: existing.date_start ?? c.date_start ?? existing.purchase_time ?? c.purchase_time,
+              }
+            : c;
+          this.openContracts.set(cid, merged);
           if (!alreadyTracked) {
             await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }, 5000).catch(
               () => undefined
@@ -1124,20 +1164,55 @@ export class DerivSessionBridge {
     return results;
   }
 
-  public async buyContract(proposalId: string, maxPrice: number): Promise<Record<string, unknown>> {
+  public async buyContract(
+    proposalId: string,
+    maxPrice: number,
+    meta?: { symbol?: string; barrier?: string; durationSec?: number; spot?: number }
+  ): Promise<Record<string, unknown>> {
     // Allow up to 1% positive slippage on max_price so micro-tick ask movements don't reject valid instant fills
     const guardedMaxPrice = Number((maxPrice * 1.01).toFixed(2));
     const res = await this.request({ buy: proposalId, price: guardedMaxPrice }, 6000);
     const bought = res.buy as Record<string, unknown>;
     const cid = Number(bought.contract_id);
     if (!Number.isNaN(cid) && cid > 0) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const purchaseTime = Number(bought.purchase_time ?? nowSec) || nowSec;
+      const dateStart = Number(bought.start_time ?? bought.date_start ?? purchaseTime) || purchaseTime;
+      let dateExpiry = Number(bought.date_expiry ?? bought.expiry_time ?? 0) || undefined;
+      if (!dateExpiry && typeof bought.shortcode === 'string') {
+        const epochs = bought.shortcode
+          .split('_')
+          .map((t) => Number(t))
+          .filter((n) => Number.isInteger(n) && n >= 1_500_000_000 && n <= 3_000_000_000);
+        if (epochs.length >= 2 && epochs[epochs.length - 1] > epochs[epochs.length - 2]) {
+          dateExpiry = epochs[epochs.length - 1];
+        }
+      }
+      if (!dateExpiry && meta?.durationSec && meta.durationSec > 0) {
+        dateExpiry = Math.round(dateStart + meta.durationSec);
+      }
+      const spotNum = Number(bought.spot ?? meta?.spot ?? 0);
+      let resolvedBarrier: string | undefined = meta?.barrier;
+      if (resolvedBarrier && (resolvedBarrier.startsWith('+') || resolvedBarrier.startsWith('-')) && spotNum > 0) {
+        const offset = Number(resolvedBarrier);
+        if (Number.isFinite(offset)) {
+          resolvedBarrier = String(Number((spotNum + offset).toFixed(4)));
+        }
+      }
+
       this.openContracts.set(cid, {
         contract_id: cid,
+        underlying_symbol: bought.underlying_symbol ?? meta?.symbol,
+        contract_type: bought.contract_type ?? 'NOTOUCH',
+        barrier: bought.barrier ?? resolvedBarrier,
         buy_price: Number(bought.buy_price ?? maxPrice),
         payout: Number(bought.payout ?? 0),
         longcode: bought.longcode,
         shortcode: bought.shortcode,
-        purchase_time: bought.purchase_time,
+        purchase_time: purchaseTime,
+        date_start: dateStart,
+        date_expiry: dateExpiry,
+        expiry_time: dateExpiry,
         status: 'open',
       });
       // Fire-and-forget subscription so buyContract returns immediately
