@@ -17,10 +17,12 @@ export interface DerivSessionSnapshot {
   activeAccount: DerivAccountPublic | null;
   accounts: DerivAccountPublic[];
   openContracts: Record<string, unknown>[];
-  closedContracts?: Record<string, unknown>[];
+  closedContracts: Record<string, unknown>[];
   transactions: Record<string, unknown>[];
   email?: string;
   fullname?: string;
+  /** Server timestamp (ms) when snapshot was generated — for data-age display. */
+  serverTs?: number;
 }
 
 export interface NotouchContractSpec {
@@ -53,6 +55,16 @@ export interface ProposalQuote {
   spot: number;
   longcode: string;
   error?: string;
+  /** Server timestamp (ms) when quote was priced — for staleness checks. */
+  quotedAt?: number;
+}
+
+/** Lightweight tick frame pushed over WS — the instant-tick path. */
+export interface TickFrame {
+  symbol: string;
+  quote: number;
+  epoch: number;
+  id?: string;
 }
 
 export interface BrainDiagnostics {
@@ -108,6 +120,10 @@ export interface ReconSummary {
   reconHigh: number;
   reconLow: number;
   reconRange: number;
+  last3mHigh: number;
+  last3mLow: number;
+  reconSigmaPerSqrtS: number;
+  last3mSigmaPerSqrtS: number;
   volRatio: number;
   tickVelocity: number;
   tickAcceleration: number;
@@ -224,6 +240,8 @@ export interface WarRoomStateSnapshot {
   debateLog: DebateMessage[];
   tradesInCurrentWindow: number;
   sessionExpired?: boolean;
+  /** Server timestamp (ms) when snapshot was generated. */
+  serverTs?: number;
 }
 
 export type WorkspaceTab = 'overview' | 'warroom' | 'deriv' | 'matrix' | 'council' | 'deploy';

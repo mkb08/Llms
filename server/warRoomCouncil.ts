@@ -58,6 +58,7 @@ export interface WarRoomStateSnapshot {
   marketRankings: MarketCandidateRank[];
   debateLog: DebateMessage[];
   tradesInCurrentWindow: number;
+  serverTs?: number;
 }
 
 const DEFAULT_CANDIDATE_MARKETS = [
@@ -193,6 +194,7 @@ export class WarRoomController {
       marketRankings: this.marketRankings,
       debateLog: this.debateLog.slice(0, 60),
       tradesInCurrentWindow: this.tradesInWindow.get(chrono.windowId) || 0,
+      serverTs: Date.now(),
     };
   }
 
@@ -538,14 +540,13 @@ export class WarRoomController {
           spot: number;
           askPrice: number;
           payout: number;
+          quotedAt?: number;
         };
         council: ReturnType<typeof evaluateAll20Agents>;
       };
 
-      const marketEvaluations: MarketEvalResult[] = [];
-
-      for (const candSym of symbolsToQuote) {
-        try {
+      const evalResults = await Promise.allSettled(
+        symbolsToQuote.map(async (candSym): Promise<MarketEvalResult | null> => {
           const candRecon = RECON_TRACKER.summarize(candSym, chrono.windowId);
           let rawQuotes: {
             proposalId: string;
@@ -555,6 +556,7 @@ export class WarRoomController {
             spot: number;
             askPrice: number;
             payout: number;
+            quotedAt?: number;
           }[] = [];
 
           if (this.bridge && connectedReady) {
@@ -586,6 +588,7 @@ export class WarRoomController {
                 spot: q.spot,
                 askPrice: q.askPrice,
                 payout: q.payout,
+                quotedAt: q.quotedAt,
               }));
           }
 
@@ -600,7 +603,7 @@ export class WarRoomController {
             ];
           }
 
-          if (rawQuotes.length === 0) continue;
+          if (rawQuotes.length === 0) return null;
 
           const evaluated = rawQuotes
             .map((q) => {
@@ -657,16 +660,21 @@ export class WarRoomController {
             stake: this.settings.stake,
           });
 
-          marketEvaluations.push({
+          return {
             symbol: candSym,
             recon: candRecon,
             evaluated,
             topCell: top.cell,
             topQuote: top.quote,
             council,
-          });
-        } catch {
-          // Skip transient error on individual symbol and continue scanning the rest
+          };
+        })
+      );
+
+      const marketEvaluations: MarketEvalResult[] = [];
+      for (const res of evalResults) {
+        if (res.status === 'fulfilled' && res.value) {
+          marketEvaluations.push(res.value);
         }
       }
 
@@ -758,12 +766,14 @@ export class WarRoomController {
       }
 
       const tradedCount = this.tradesInWindow.get(chrono.windowId) || 0;
+      const quoteAgeMs = winner.topQuote.quotedAt ? Date.now() - winner.topQuote.quotedAt : 0;
       if (
         this.settings.mode === 'AUTONOMOUS' &&
         this.bridge &&
         activeAccount &&
         arbiter.verdict === 'APPROVE' &&
         winner.topQuote.proposalId &&
+        quoteAgeMs <= 8000 &&
         tradedCount < this.settings.maxTradesPerWindow
       ) {
         const acctTag = `${activeAccount.isVirtual ? 'Demo' : 'Real'} ${activeAccount.loginid}`;

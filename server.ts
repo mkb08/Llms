@@ -124,6 +124,7 @@ async function startServer() {
       }
 
       const oneTimeCode = SESSION_MANAGER.issueOneTimeCode(bridge.sessionId);
+      const targetOrigin = JSON.stringify(resolveAppBaseUrl(req));
       const postPayload = JSON.stringify({
         type: 'DERIV_OAUTH_SUCCESS',
         sessionId: bridge.sessionId,
@@ -137,7 +138,7 @@ async function startServer() {
     <p>Deriv authorization verified (${escapeHtml(snapshot.activeLoginid || '')}). Completing handshake...</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage(${postPayload}, '*');
+        window.opener.postMessage(${postPayload}, ${targetOrigin});
         window.close();
       } else {
         window.location.href = '/?oauth_code=${encodeURIComponent(oneTimeCode)}';
@@ -147,6 +148,7 @@ async function startServer() {
 </html>`);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'OAuth callback error';
+      const targetOrigin = JSON.stringify(resolveAppBaseUrl(req));
       const errPayload = JSON.stringify({
         type: 'DERIV_OAUTH_ERROR',
         error: message,
@@ -158,7 +160,7 @@ async function startServer() {
     <p>Deriv OAuth Error: ${escapeHtml(message)}</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage(${errPayload}, '*');
+        window.opener.postMessage(${errPayload}, ${targetOrigin});
         setTimeout(() => window.close(), 1200);
       } else {
         window.location.href = '/?oauth_error=' + encodeURIComponent(${JSON.stringify(message)});
@@ -547,9 +549,32 @@ async function startServer() {
   }
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
+
+  const heartbeatInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      const ws = client as WebSocket & { isAlive?: boolean };
+      if (ws.isAlive === false) {
+        ws.terminate();
+        continue;
+      }
+      ws.isAlive = false;
+      ws.ping();
+    }
+  }, 25000);
+  heartbeatInterval.unref();
+
+  wss.on('close', () => {
+    clearInterval(heartbeatInterval);
+  });
 
   wss.on('connection', (clientWs: WebSocket, req) => {
+    const wsWithAlive = clientWs as WebSocket & { isAlive?: boolean };
+    wsWithAlive.isAlive = true;
+    clientWs.on('pong', () => {
+      wsWithAlive.isAlive = true;
+    });
+
     const reqUrl = new URL(req.url || '/ws', 'http://localhost');
     const sessionId = reqUrl.searchParams.get('sessionId') || '';
     const bridge = SESSION_MANAGER.getSession(sessionId);
@@ -565,9 +590,18 @@ async function startServer() {
     clientWs.send(JSON.stringify({ type: 'war_room_state', data: warRoomCtrl.getSnapshot() }));
 
     const unsubscribe = bridge.subscribeListener((event) => {
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify(event));
+      if (clientWs.readyState !== WebSocket.OPEN) return;
+      if (event.type === 'tick' && event.data && typeof event.data === 'object') {
+        const t = event.data as Record<string, unknown>;
+        const sym = String(t.symbol || t.underlying_symbol || '');
+        const quote = Number(t.quote ?? 0);
+        const epoch = Number(t.epoch ?? Date.now() / 1000);
+        if (sym && quote > 0) {
+          clientWs.send(JSON.stringify({ type: 'tick', data: { symbol: sym, quote, epoch } }));
+        }
+        return;
       }
+      clientWs.send(JSON.stringify(event));
     });
 
     const unsubWarRoom = warRoomCtrl.subscribe((state) => {

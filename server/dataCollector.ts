@@ -10,12 +10,36 @@ export interface DbCounts {
   postMortems: number;
 }
 
+export interface PendingTickRow {
+  windowId: number;
+  symbol: string;
+  epoch: number;
+  quote: number;
+  elapsedSec: number;
+}
+
+export interface PendingWindowSummary {
+  windowId: number;
+  symbol: string;
+  reconHigh: number;
+  reconLow: number;
+  reconRange: number;
+  reconSigmaPerSqrtS: number;
+  last3mSigmaPerSqrtS: number;
+  volRatio: number;
+  hurstExponent: number;
+}
+
 export class SyndicateDataCollector {
   private db: DatabaseSync;
   private pgPool: Pool | null = null;
   private pgReady = false;
   private initPromise: Promise<void> | null = null;
   private remoteCounts: DbCounts | null = null;
+  private pendingTicks: PendingTickRow[] = [];
+  private pendingWindows = new Map<string, PendingWindowSummary>();
+  private flushTimer: NodeJS.Timeout | null = null;
+  private retentionTimer: NodeJS.Timeout | null = null;
 
   constructor(dbPath = process.env.DATABASE_PATH || './data/notouch_syndicate.db') {
     const resolved = path.resolve(dbPath);
@@ -37,6 +61,16 @@ export class SyndicateDataCollector {
         console.error('[Neon/PG Pool] Background client error:', err.message);
       });
     }
+
+    this.flushTimer = setInterval(() => {
+      this.flushBuffers();
+    }, 1000);
+    this.flushTimer.unref();
+
+    this.retentionTimer = setInterval(() => {
+      this.pruneOldData(24 * 3600);
+    }, 30 * 60 * 1000);
+    this.retentionTimer.unref();
   }
 
   private initializeSqlite(): void {
@@ -322,97 +356,154 @@ export class SyndicateDataCollector {
   }
 
   public recordTick(windowId: number, symbol: string, epoch: number, quote: number, elapsedSec: number): void {
-    const stmt = this.db.prepare(
-      'INSERT INTO ticks (window_id, symbol, epoch, quote, elapsed_sec) VALUES (?, ?, ?, ?, ?)'
-    );
-    stmt.run(windowId, symbol, epoch, quote, elapsedSec);
-
-    if (this.pgReady) {
-      if (this.remoteCounts) this.remoteCounts.ticks += 1;
-      this.mirrorQuery(
-        'INSERT INTO ticks (window_id, symbol, epoch, quote, elapsed_sec) VALUES ($1, $2, $3, $4, $5)',
-        [windowId, symbol, epoch, quote, elapsedSec]
-      );
+    this.pendingTicks.push({ windowId, symbol, epoch, quote, elapsedSec });
+    if (this.pendingTicks.length >= 200) {
+      this.flushBuffers();
     }
   }
 
-  public upsertWindowSummary(summary: {
-    windowId: number;
-    symbol: string;
-    reconHigh: number;
-    reconLow: number;
-    reconRange: number;
-    reconSigmaPerSqrtS: number;
-    last3mSigmaPerSqrtS: number;
-    volRatio: number;
-    hurstExponent: number;
-  }): void {
-    const existed = this.db
-      .prepare('SELECT 1 FROM windows WHERE window_id = ? AND symbol = ?')
-      .get(summary.windowId, summary.symbol);
+  public upsertWindowSummary(summary: PendingWindowSummary): void {
+    this.pendingWindows.set(`${summary.windowId}:${summary.symbol}`, summary);
+  }
 
-    const stmt = this.db.prepare(`
-      INSERT INTO windows (
-        window_id, symbol, start_ts, end_ts, recon_high, recon_low,
-        recon_range, recon_sigma, last3m_sigma, vol_ratio, hurst, summary_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(window_id, symbol) DO UPDATE SET
-        recon_high = excluded.recon_high,
-        recon_low = excluded.recon_low,
-        recon_range = excluded.recon_range,
-        recon_sigma = excluded.recon_sigma,
-        last3m_sigma = excluded.last3m_sigma,
-        vol_ratio = excluded.vol_ratio,
-        hurst = excluded.hurst,
-        summary_json = excluded.summary_json
-    `);
-    const summaryJson = JSON.stringify(summary);
-    stmt.run(
-      summary.windowId,
-      summary.symbol,
-      summary.windowId,
-      summary.windowId + 300,
-      summary.reconHigh,
-      summary.reconLow,
-      summary.reconRange,
-      summary.reconSigmaPerSqrtS,
-      summary.last3mSigmaPerSqrtS,
-      summary.volRatio,
-      summary.hurstExponent,
-      summaryJson
-    );
+  public flushBuffers(): void {
+    if (this.pendingTicks.length === 0 && this.pendingWindows.size === 0) return;
 
-    if (this.pgReady) {
-      if (!existed && this.remoteCounts) this.remoteCounts.windows += 1;
-      this.mirrorQuery(
-        `INSERT INTO windows (
-          window_id, symbol, start_ts, end_ts, recon_high, recon_low,
-          recon_range, recon_sigma, last3m_sigma, vol_ratio, hurst, summary_json
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-        ON CONFLICT (window_id, symbol) DO UPDATE SET
-          recon_high = EXCLUDED.recon_high,
-          recon_low = EXCLUDED.recon_low,
-          recon_range = EXCLUDED.recon_range,
-          recon_sigma = EXCLUDED.recon_sigma,
-          last3m_sigma = EXCLUDED.last3m_sigma,
-          vol_ratio = EXCLUDED.vol_ratio,
-          hurst = EXCLUDED.hurst,
-          summary_json = EXCLUDED.summary_json`,
-        [
-          summary.windowId,
-          summary.symbol,
-          summary.windowId,
-          summary.windowId + 300,
-          summary.reconHigh,
-          summary.reconLow,
-          summary.reconRange,
-          summary.reconSigmaPerSqrtS,
-          summary.last3mSigmaPerSqrtS,
-          summary.volRatio,
-          summary.hurstExponent,
-          summaryJson,
-        ]
-      );
+    const ticksToWrite = this.pendingTicks;
+    this.pendingTicks = [];
+    const windowsToWrite = Array.from(this.pendingWindows.values());
+    this.pendingWindows.clear();
+
+    if (ticksToWrite.length > 0) {
+      try {
+        const insertTick = this.db.prepare(
+          'INSERT INTO ticks (window_id, symbol, epoch, quote, elapsed_sec) VALUES (?, ?, ?, ?, ?)'
+        );
+        this.db.exec('BEGIN');
+        for (const t of ticksToWrite) {
+          insertTick.run(t.windowId, t.symbol, t.epoch, t.quote, t.elapsedSec);
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        console.error('[DataCollector] SQLite tick batch flush failed:', err instanceof Error ? err.message : err);
+      }
+
+      if (this.pgReady && this.pgPool) {
+        if (this.remoteCounts) this.remoteCounts.ticks += ticksToWrite.length;
+        const winIds: number[] = [];
+        const syms: string[] = [];
+        const epochs: number[] = [];
+        const quotes: number[] = [];
+        const elapseds: number[] = [];
+        for (const t of ticksToWrite) {
+          winIds.push(t.windowId);
+          syms.push(t.symbol);
+          epochs.push(t.epoch);
+          quotes.push(t.quote);
+          elapseds.push(t.elapsedSec);
+        }
+        this.mirrorQuery(
+          `INSERT INTO ticks (window_id, symbol, epoch, quote, elapsed_sec)
+           SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::double precision[], $4::double precision[], $5::double precision[])`,
+          [winIds, syms, epochs, quotes, elapseds]
+        );
+      }
+    }
+
+    if (windowsToWrite.length > 0) {
+      try {
+        const stmt = this.db.prepare(`
+          INSERT INTO windows (
+            window_id, symbol, start_ts, end_ts, recon_high, recon_low,
+            recon_range, recon_sigma, last3m_sigma, vol_ratio, hurst, summary_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(window_id, symbol) DO UPDATE SET
+            recon_high = excluded.recon_high,
+            recon_low = excluded.recon_low,
+            recon_range = excluded.recon_range,
+            recon_sigma = excluded.recon_sigma,
+            last3m_sigma = excluded.last3m_sigma,
+            vol_ratio = excluded.vol_ratio,
+            hurst = excluded.hurst,
+            summary_json = excluded.summary_json
+        `);
+        this.db.exec('BEGIN');
+        for (const summary of windowsToWrite) {
+          const summaryJson = JSON.stringify(summary);
+          stmt.run(
+            summary.windowId,
+            summary.symbol,
+            summary.windowId,
+            summary.windowId + 300,
+            summary.reconHigh,
+            summary.reconLow,
+            summary.reconRange,
+            summary.reconSigmaPerSqrtS,
+            summary.last3mSigmaPerSqrtS,
+            summary.volRatio,
+            summary.hurstExponent,
+            summaryJson
+          );
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        console.error('[DataCollector] SQLite window batch flush failed:', err instanceof Error ? err.message : err);
+      }
+
+      if (this.pgReady) {
+        for (const summary of windowsToWrite) {
+          const summaryJson = JSON.stringify(summary);
+          this.mirrorQuery(
+            `INSERT INTO windows (
+              window_id, symbol, start_ts, end_ts, recon_high, recon_low,
+              recon_range, recon_sigma, last3m_sigma, vol_ratio, hurst, summary_json
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT (window_id, symbol) DO UPDATE SET
+              recon_high = EXCLUDED.recon_high,
+              recon_low = EXCLUDED.recon_low,
+              recon_range = EXCLUDED.recon_range,
+              recon_sigma = EXCLUDED.recon_sigma,
+              last3m_sigma = EXCLUDED.last3m_sigma,
+              vol_ratio = EXCLUDED.vol_ratio,
+              hurst = EXCLUDED.hurst,
+              summary_json = EXCLUDED.summary_json`,
+            [
+              summary.windowId,
+              summary.symbol,
+              summary.windowId,
+              summary.windowId + 300,
+              summary.reconHigh,
+              summary.reconLow,
+              summary.reconRange,
+              summary.reconSigmaPerSqrtS,
+              summary.last3mSigmaPerSqrtS,
+              summary.volRatio,
+              summary.hurstExponent,
+              summaryJson,
+            ]
+          );
+        }
+      }
+    }
+  }
+
+  public pruneOldData(maxAgeSec = 24 * 3600): void {
+    const cutoffWindow = Math.floor(Date.now() / 1000) - maxAgeSec;
+    try {
+      this.db.prepare('DELETE FROM ticks WHERE window_id < ?').run(cutoffWindow);
+      this.db.prepare('DELETE FROM matrix_snapshots WHERE window_id < ?').run(cutoffWindow);
+    } catch (err) {
+      console.error('[DataCollector] Retention prune failed:', err instanceof Error ? err.message : err);
     }
   }
 

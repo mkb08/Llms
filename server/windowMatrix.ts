@@ -228,7 +228,8 @@ export class ReconTracker {
   public summarize(symbol: string, windowId?: number): ReconSummary {
     const wid = windowId ?? getChronometerState().windowId;
     const buf = this.ticks.get(`${wid}:${symbol}`) || [];
-    if (buf.length === 0) {
+    const len = buf.length;
+    if (len === 0) {
       return {
         windowId: wid,
         symbol,
@@ -252,39 +253,66 @@ export class ReconTracker {
       };
     }
 
-    const recon = buf.filter((t) => t.elapsedSec < RECON_END);
-    const last3m = buf.filter((t) => t.elapsedSec >= RECON_END);
-    const reconPool = recon.length > 0 ? recon : buf;
+    // Single-pass scan for recon & last3m min/max/split (avoids .filter().map() + Math.max(...spread))
+    let reconHigh = -Infinity;
+    let reconLow = Infinity;
+    let reconCount = 0;
+    let last3mHigh = -Infinity;
+    let last3mLow = Infinity;
+    let last3mStartIdx = len;
 
-    const reconHigh = Math.max(...reconPool.map((t) => t.quote));
-    const reconLow = Math.min(...reconPool.map((t) => t.quote));
-    const last3mHigh = last3m.length > 0 ? Math.max(...last3m.map((t) => t.quote)) : reconHigh;
-    const last3mLow = last3m.length > 0 ? Math.min(...last3m.map((t) => t.quote)) : reconLow;
-
-    const sigmaRecon = this.calcSigma(recon.length >= 3 ? recon : buf);
-    const sigmaLast3m = last3m.length >= 3 ? this.calcSigma(last3m) : sigmaRecon;
-    const volRatio = sigmaRecon > 1e-12 ? sigmaLast3m / sigmaRecon : 1.0;
-
-    const recent = buf.slice(-10);
-    let velCurr = 0;
-    let accel = 0;
-    if (recent.length >= 4) {
-      const mid = Math.floor(recent.length / 2);
-      const dt1 = Math.max(0.25, recent[mid].epoch - recent[0].epoch);
-      const dt2 = Math.max(0.25, recent[recent.length - 1].epoch - recent[mid].epoch);
-      const velPrev = (recent[mid].quote - recent[0].quote) / dt1;
-      velCurr = (recent[recent.length - 1].quote - recent[mid].quote) / dt2;
-      accel = (velCurr - velPrev) / Math.max(0.25, (dt1 + dt2) * 0.5);
-    } else if (recent.length >= 2) {
-      const dt = Math.max(0.25, recent[recent.length - 1].epoch - recent[0].epoch);
-      velCurr = (recent[recent.length - 1].quote - recent[0].quote) / dt;
+    for (let i = 0; i < len; i++) {
+      const t = buf[i];
+      if (t.elapsedSec < RECON_END) {
+        reconCount++;
+        if (t.quote > reconHigh) reconHigh = t.quote;
+        if (t.quote < reconLow) reconLow = t.quote;
+      } else {
+        if (last3mStartIdx === len) last3mStartIdx = i;
+        if (t.quote > last3mHigh) last3mHigh = t.quote;
+        if (t.quote < last3mLow) last3mLow = t.quote;
+      }
     }
 
-    const totalDt = Math.max(1, buf[buf.length - 1].epoch - buf[0].epoch);
-    const drift = (buf[buf.length - 1].quote - buf[0].quote) / totalDt;
-    const hurst = this.calcHurst(buf.slice(-64).map((t) => t.quote));
+    if (reconCount === 0) {
+      reconHigh = last3mHigh;
+      reconLow = last3mLow;
+    }
+    if (last3mStartIdx === len) {
+      last3mHigh = reconHigh;
+      last3mLow = reconLow;
+    }
 
-    const spot = buf[buf.length - 1].quote;
+    const reconSlice = reconCount >= 3 ? buf.slice(0, reconCount) : buf;
+    const sigmaRecon = this.calcSigma(reconSlice);
+    const last3mLen = len - last3mStartIdx;
+    const sigmaLast3m = last3mLen >= 3 ? this.calcSigma(buf.slice(last3mStartIdx)) : sigmaRecon;
+    const volRatio = sigmaRecon > 1e-12 ? sigmaLast3m / sigmaRecon : 1.0;
+
+    const recentStart = Math.max(0, len - 10);
+    const recentLen = len - recentStart;
+    let velCurr = 0;
+    let accel = 0;
+    if (recentLen >= 4) {
+      const midIdx = recentStart + Math.floor(recentLen / 2);
+      const dt1 = Math.max(0.25, buf[midIdx].epoch - buf[recentStart].epoch);
+      const dt2 = Math.max(0.25, buf[len - 1].epoch - buf[midIdx].epoch);
+      const velPrev = (buf[midIdx].quote - buf[recentStart].quote) / dt1;
+      velCurr = (buf[len - 1].quote - buf[midIdx].quote) / dt2;
+      accel = (velCurr - velPrev) / Math.max(0.25, (dt1 + dt2) * 0.5);
+    } else if (recentLen >= 2) {
+      const dt = Math.max(0.25, buf[len - 1].epoch - buf[recentStart].epoch);
+      velCurr = (buf[len - 1].quote - buf[recentStart].quote) / dt;
+    }
+
+    const totalDt = Math.max(1, buf[len - 1].epoch - buf[0].epoch);
+    const drift = (buf[len - 1].quote - buf[0].quote) / totalDt;
+    const hurstStart = Math.max(0, len - 64);
+    const hurstPrices: number[] = [];
+    for (let i = hurstStart; i < len; i++) hurstPrices.push(buf[i].quote);
+    const hurst = this.calcHurst(hurstPrices);
+
+    const spot = buf[len - 1].quote;
     const reconRange = Math.max(0, reconHigh - reconLow);
     const sweptHigh = reconRange > 0 && last3mHigh > reconHigh && spot < reconHigh - 0.15 * reconRange && velCurr < 0;
     const sweptLow = reconRange > 0 && last3mLow < reconLow && spot > reconLow + 0.15 * reconRange && velCurr > 0;
@@ -292,7 +320,7 @@ export class ReconTracker {
     return {
       windowId: wid,
       symbol,
-      tickCount: buf.length,
+      tickCount: len,
       openPrice: buf[0].quote,
       currentPrice: spot,
       reconHigh,
