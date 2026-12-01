@@ -195,9 +195,23 @@ export default function App() {
     let reconnectAttempt = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const connectWs = () => {
+    const connectWs = async () => {
       if (cancelled) return;
-      const configuredWs = (import.meta.env.VITE_BACKEND_WS_URL || '').trim();
+      let configuredWs = (import.meta.env.VITE_BACKEND_WS_URL || '').trim();
+      if (!configuredWs) {
+        try {
+          const healthRes = await fetch('/api/health');
+          if (healthRes.ok) {
+            const health = (await healthRes.json()) as { wsOrigin?: string };
+            if (health.wsOrigin) {
+              configuredWs = health.wsOrigin.trim();
+            }
+          }
+        } catch {
+          // Fall back to current origin
+        }
+      }
+      if (cancelled) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const baseWs = configuredWs
         ? configuredWs.replace(/^http(s?):\/\//i, 'ws$1://').replace(/\/$/, '')
@@ -242,7 +256,9 @@ export default function App() {
         wsRef.current = null;
         const delayMs = Math.min(15000, 1000 * Math.pow(2, reconnectAttempt));
         reconnectAttempt += 1;
-        reconnectTimer = setTimeout(connectWs, delayMs);
+        reconnectTimer = setTimeout(() => {
+          void connectWs();
+        }, delayMs);
       };
 
       ws.onerror = () => {
@@ -250,7 +266,7 @@ export default function App() {
       };
     };
 
-    connectWs();
+    void connectWs();
 
     return () => {
       cancelled = true;
@@ -512,7 +528,7 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'deploy' && <DeploymentSection />}
+          {activeTab === 'deploy' && <DeploymentSection onNavigate={setActiveTab} />}
         </Suspense>
       </main>
     </div>

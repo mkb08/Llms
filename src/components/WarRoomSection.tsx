@@ -1,10 +1,12 @@
 import MarketPolicyControls from './MarketPolicyControls';
 import { OpenPositionTimer } from './OpenPositionTimer';
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Play, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Square } from 'lucide-react';
+import { Activity, AlertTriangle, Pause, Play, RefreshCw, ScrollText, Search, ShieldAlert, ShieldCheck, Sparkles, Square, Trash2 } from 'lucide-react';
 import {
   DerivSessionSnapshot,
   LearningStateSummary,
+  SystemLogEntry,
+  SystemLogLevel,
   TickFrame,
   WarRoomMode,
   WarRoomStateSnapshot,
@@ -43,6 +45,11 @@ export function WarRoomSection({
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [pendingRealConfirm, setPendingRealConfirm] = useState(false);
+  const [logs, setLogs] = useState<SystemLogEntry[]>(liveWarRoomState?.systemLogs ?? []);
+  const [logsPaused, setLogsPaused] = useState(false);
+  const [logFilter, setLogFilter] = useState<'ALL' | SystemLogLevel>('ALL');
+  const [logQuery, setLogQuery] = useState('');
+  const [clearingLogs, setClearingLogs] = useState(false);
   const configSeqRef = useRef(0);
   // Untouched inputs are hydrated from the saved strict settings; user edits are never clobbered by polling.
   const inputsDirtyRef = useRef(false);
@@ -57,6 +64,9 @@ export function WarRoomSection({
   useEffect(() => {
     if (liveWarRoomState) {
       setState(liveWarRoomState);
+      if (!logsPaused && Array.isArray(liveWarRoomState.systemLogs)) {
+        setLogs(liveWarRoomState.systemLogs);
+      }
       if (liveWarRoomState.settings.autoSelectMarket) {
         setSymbol(liveWarRoomState.settings.symbol);
       }
@@ -65,7 +75,7 @@ export function WarRoomSection({
         setMaxPositions(String(liveWarRoomState.settings.maxOpenPositions));
       }
     }
-  }, [liveWarRoomState]);
+  }, [liveWarRoomState, logsPaused]);
 
   useEffect(() => {
     if (!savedNotice) return;
@@ -95,6 +105,9 @@ export function WarRoomSection({
     if (wRes?.ok) {
       const wData = (await wRes.json()) as WarRoomStateSnapshot;
       setState(wData);
+      if (!logsPaused && Array.isArray(wData.systemLogs)) {
+        setLogs(wData.systemLogs);
+      }
       if (wData.settings.autoSelectMarket) {
         setSymbol(wData.settings.symbol);
       }
@@ -312,6 +325,36 @@ export function WarRoomSection({
     }
   };
 
+  const refreshLogs = async () => {
+    try {
+      const headers: Record<string, string> = {};
+      if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+      const res = await fetch('/api/war-room/logs?limit=150', { headers });
+      if (res.ok) {
+        const data = (await res.json()) as { logs?: SystemLogEntry[] };
+        if (Array.isArray(data.logs)) setLogs(data.logs);
+      }
+    } catch {
+      // Transient fetch failure
+    }
+  };
+
+  const clearLogs = async () => {
+    setClearingLogs(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+      const res = await fetch('/api/war-room/logs/clear', { method: 'POST', headers });
+      if (res.ok) {
+        setLogs([]);
+      }
+    } catch {
+      // Transient clear failure
+    } finally {
+      setClearingLogs(false);
+    }
+  };
+
   const handleSellEarly = async (contractId: number) => {
     if (!sessionId) return;
     setSellingCid(contractId);
@@ -407,15 +450,28 @@ export function WarRoomSection({
                 Start Auto-Trading ({displayStake} {currency})
               </button>
             ) : (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void pushConfig('STANDBY')}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Square className="w-4 h-4" />
-                Stop Auto-Trading
-              </button>
+              <>
+                {mode === 'SHADOW' && (
+                  <button
+                    type="button"
+                    disabled={busy || selectedMarkets.length === 0}
+                    onClick={() => void pushConfig('AUTONOMOUS')}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Play className="w-4 h-4" />
+                    Switch to Live Auto-Trading
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void pushConfig('STANDBY')}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Square className="w-4 h-4" />
+                  Stop Auto-Trading
+                </button>
+              </>
             )}
 
             <button
@@ -717,6 +773,14 @@ export function WarRoomSection({
           </div>
         )}
 
+        {mode === 'SHADOW' && (
+          <div className="border border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/30 text-sky-900 dark:text-sky-200 rounded-lg px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>Shadow Research Mode Active:</strong> Scanning signals and paper-trading in memory without sending orders to Deriv. Tap <strong>Switch to Live Auto-Trading</strong> above to execute real/demo contracts on Deriv.
+            </span>
+          </div>
+        )}
+
         {activeAcc && !activeAcc.isVirtual && (
           <div className="border border-amber-400/60 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 rounded-lg px-4 py-2.5 text-xs font-medium">
             Real Money Account Selected ({activeAcc.loginid} · {activeAcc.balance.toFixed(2)} {currency}). Starting Auto-Trading will execute real NOTOUCH orders on Deriv using your {displayStake} {currency} fixed stake.
@@ -725,7 +789,10 @@ export function WarRoomSection({
 
         {errMsg && (
           <div className="border border-rose-300 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 rounded-lg px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3">
-            <span>{errMsg}</span>
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              {errMsg}
+            </span>
             {(!activeAcc || state?.sessionExpired) && onNavigateToDeriv && (
               <button
                 type="button"
@@ -936,6 +1003,189 @@ export function WarRoomSection({
           </div>
         )}
       </section>
+
+      {/* System & Execution Logs Panel (Every Signal, Skip Reason, Order & Settlement) */}
+      {(() => {
+        const levelCounts: Record<string, number> = {
+          ALL: logs.length,
+          EXECUTION: 0,
+          SKIP: 0,
+          SIGNAL: 0,
+          SETTLEMENT: 0,
+          WARN: 0,
+          ERROR: 0,
+          INFO: 0,
+        };
+        for (const item of logs) {
+          levelCounts[item.level] = (levelCounts[item.level] || 0) + 1;
+        }
+        const query = logQuery.trim().toLowerCase();
+        const filteredLogs = logs.filter((entry) => {
+          if (logFilter !== 'ALL' && entry.level !== logFilter) return false;
+          if (!query) return true;
+          return (
+            entry.summary.toLowerCase().includes(query) ||
+            (entry.details || '').toLowerCase().includes(query) ||
+            entry.category.toLowerCase().includes(query) ||
+            (entry.symbol || '').toLowerCase().includes(query)
+          );
+        });
+        const filterButtons: ('ALL' | SystemLogLevel)[] = [
+          'ALL',
+          'EXECUTION',
+          'SKIP',
+          'SIGNAL',
+          'SETTLEMENT',
+          'WARN',
+          'ERROR',
+        ];
+        const levelStyle = (level: SystemLogLevel) => {
+          switch (level) {
+            case 'EXECUTION':
+              return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800';
+            case 'SKIP':
+              return 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800';
+            case 'SIGNAL':
+              return 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800';
+            case 'SETTLEMENT':
+              return 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800';
+            case 'WARN':
+              return 'bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/40 dark:text-orange-300 dark:border-orange-800';
+            case 'ERROR':
+              return 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800';
+            default:
+              return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
+          }
+        };
+        return (
+          <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-0.5">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-2">
+                  <ScrollText className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                  System &amp; Execution Telemetry Logs (Signals, Skips &amp; Orders)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Full trace of every market scan, agent veto, edge check, gate lock, skipped trade reason, order submission, and settlement
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setLogsPaused((p) => !p)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border cursor-pointer ${
+                    logsPaused
+                      ? 'border-amber-400 bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {logsPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                  {logsPaused ? 'Resume Feed' : 'Pause Feed'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void refreshLogs()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Refresh
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingLogs || logs.length === 0}
+                  onClick={() => void clearLogs()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            <div className="px-6 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {filterButtons.map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    onClick={() => setLogFilter(lvl)}
+                    className={`px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border transition-colors cursor-pointer ${
+                      logFilter === lvl
+                        ? 'bg-slate-900 text-white border-slate-900 dark:bg-slate-100 dark:text-slate-950 dark:border-slate-100'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {lvl} ({levelCounts[lvl] ?? 0})
+                  </button>
+                ))}
+              </div>
+              <div className="relative min-w-[200px] sm:w-64">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={logQuery}
+                  onChange={(e) => setLogQuery(e.target.value)}
+                  placeholder="Filter symbol, skip reason, order..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            {filteredLogs.length > 0 ? (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-96 overflow-y-auto">
+                {filteredLogs.map((entry) => {
+                  const timeStr = new Date(entry.timestamp).toLocaleTimeString([], {
+                    hour12: false,
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  });
+                  return (
+                    <div key={entry.id} className="px-6 py-3 text-xs space-y-1 hover:bg-slate-50/60 dark:hover:bg-slate-950/40">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold ${levelStyle(
+                              entry.level
+                            )}`}
+                          >
+                            {entry.level}
+                          </span>
+                          <span className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                            {entry.category}
+                          </span>
+                          {entry.symbol && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px] font-semibold text-slate-800 dark:text-slate-200">
+                              {entry.symbol}
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                          {timeStr} · t={entry.elapsedSec.toFixed(0)}s
+                        </span>
+                      </div>
+                      <div className="font-medium text-slate-900 dark:text-slate-100 leading-snug">
+                        {entry.summary}
+                      </div>
+                      {entry.details && (
+                        <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 break-words">
+                          {entry.details}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                {logs.length === 0
+                  ? 'No War Room events logged yet. Start Auto-Trading, enable Shadow Mode, or click Test Pulse Now to record every signal scan, skip reason, and execution.'
+                  : 'No log entries match the active level filter or search text.'}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Live Config Matrix Heatmap & Live 20-Agent Debate Stream */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">

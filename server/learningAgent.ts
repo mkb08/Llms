@@ -267,7 +267,7 @@ export class UniversalLearningAgent {
       0.01,
       0.99
     );
-    const linucbProb = clamp(0.5 + c.linucbScore * 0.05, 0.01, 0.99);
+    const linucbProb = clamp(c.blendedProb + c.linucbScore * 0.05, 0.01, 0.99);
     const patternProb = clamp(c.blendedProb + (c.patternScore ?? 0) * 0.05, 0.01, 0.99);
     return {
       council: clamp(c.weightedSurvivalProb, 0.01, 0.99),

@@ -82,6 +82,20 @@ export interface DebateMessage {
   message: string;
 }
 
+export type SystemLogLevel = 'INFO' | 'SIGNAL' | 'SKIP' | 'EXECUTION' | 'SETTLEMENT' | 'WARN' | 'ERROR';
+
+export interface SystemLogEntry {
+  id: string;
+  timestamp: number;
+  windowId: number;
+  elapsedSec: number;
+  level: SystemLogLevel;
+  category: string;
+  symbol?: string;
+  summary: string;
+  details?: string;
+}
+
 export interface WarRoomStateSnapshot {
   running: boolean;
   autoTradeMarkets: string[];
@@ -93,6 +107,7 @@ export interface WarRoomStateSnapshot {
   latestVotes: AgentVote[];
   marketRankings: MarketCandidateRank[];
   debateLog: DebateMessage[];
+  systemLogs: SystemLogEntry[];
   tradesInCurrentWindow: number;
   openPositions: number;
   learningAgent: {
@@ -190,7 +205,7 @@ export function scoreSignalProfitability(params: {
     marketHistScore = 0,
   } = params;
 
-  const armWeight = armWinRate !== undefined && armTrials >= 5 ? Math.min(0.16, armTrials / 90) : 0;
+  const armWeight = armWinRate !== undefined && armTrials >= 12 ? Math.min(0.16, armTrials / 90) : 0;
   const agentWeight = agentPWin !== undefined && Number.isFinite(agentPWin) ? 0.14 : 0;
   const baseScale = 1 - armWeight - agentWeight;
 
@@ -310,16 +325,27 @@ export function selectOptimalProfitPortfolio<T extends PortfolioCandidate>(param
   existingOpen: ExistingOpenContractRef[];
   allowMarket: (symbol: string) => boolean;
   shouldDeferMarginal?: (candidate: T) => boolean;
-}): { selected: T[]; blockedDuplicates: number } {
+}): { selected: T[]; blockedDuplicates: number; deferred: T[]; disallowed: T[] } {
   const { executable, slots, existingOpen, allowMarket, shouldDeferMarginal } = params;
   const selected: T[] = [];
+  const deferred: T[] = [];
+  const disallowed: T[] = [];
   if (slots <= 0 || executable.length === 0) {
-    return { selected, blockedDuplicates: 0 };
+    return { selected, blockedDuplicates: 0, deferred, disallowed };
   }
 
-  let pool = executable.filter((c) => c.expectedEv > 0 && c.probEdge > 0 && allowMarket(c.symbol));
-  if (shouldDeferMarginal) {
-    pool = pool.filter((c) => !shouldDeferMarginal(c));
+  let pool: T[] = [];
+  for (const c of executable) {
+    if (c.expectedEv <= 0 || c.probEdge <= 0) continue;
+    if (!allowMarket(c.symbol)) {
+      disallowed.push(c);
+      continue;
+    }
+    if (shouldDeferMarginal && shouldDeferMarginal(c)) {
+      deferred.push(c);
+      continue;
+    }
+    pool.push(c);
   }
 
   let blockedDuplicates = 0;
@@ -380,7 +406,7 @@ export function selectOptimalProfitPortfolio<T extends PortfolioCandidate>(param
     pool = nextPool;
   }
 
-  return { selected, blockedDuplicates };
+  return { selected, blockedDuplicates, deferred, disallowed };
 }
 
 export class WarRoomController {
@@ -405,6 +431,8 @@ export class WarRoomController {
   private latestVotes: AgentVote[] = [];
   private marketRankings: MarketCandidateRank[] = [];
   private debateLog: DebateMessage[] = [];
+  private systemLogs: SystemLogEntry[] = [];
+  private logCooldowns = new Map<string, number>();
   private tradesInWindow = new Map<number, number>();
   private initialDistances = new Map<number, number>();
   private sellingInFlight = new Set<number>();
@@ -558,6 +586,25 @@ export class WarRoomController {
           : 'SHADOW'
         : 'SHADOW';
       this.settings.mode = targetMode;
+      if (saved.mode === 'AUTONOMOUS' && !this.bridge) {
+        this.pushLog(
+          'WARN',
+          'RESTORE',
+          'Server restarted without an active Deriv session; restored in SHADOW mode instead of AUTONOMOUS.',
+          {
+            details: 'Connect your Deriv account in Deriv Bridge and start Auto-Trading to resume live order placement.',
+            throttleKey: 'restore-downgrade',
+            throttleMs: 30_000,
+          }
+        );
+      } else {
+        this.pushLog(
+          'INFO',
+          'RESTORE',
+          `Restored War Room in ${targetMode} mode (${this.settings.symbol}, stake ${this.settings.stake.toFixed(2)}, max ${this.settings.maxOpenPositions} pos).`,
+          { throttleKey: `restore:${targetMode}`, throttleMs: 10_000 }
+        );
+      }
       this.lastStreamedKey = '';
       if (this.bridge) {
         void this.ensureMarketStreams().catch(() => undefined);
@@ -663,6 +710,7 @@ export class WarRoomController {
       latestVotes: this.latestVotes,
       marketRankings: this.marketRankings,
       debateLog: this.debateLog.slice(0, 60),
+      systemLogs: this.systemLogs.slice(0, 150),
       tradesInCurrentWindow: this.tradesInWindow.get(chrono.windowId) || 0,
       openPositions,
       learningAgent: this.getLearningAgentSnapshot(),
@@ -711,6 +759,11 @@ export class WarRoomController {
     this.latestVotes = [];
     this.lastStreamedKey = '';
     this.cachedRankings = null;
+    this.pushLog(
+      'INFO',
+      'POLICY',
+      `Market allowlist updated (${selectedMarkets.length} market${selectedMarkets.length === 1 ? '' : 's'}: ${selectedMarkets.join(', ') || 'none'}).`
+    );
     if (this.settings.mode !== 'STANDBY') {
       void this.ensureMarketStreams().catch(() => undefined);
       this.prewarmAllSelectedBarriers();
@@ -777,6 +830,10 @@ export class WarRoomController {
           'STOPPED',
           'Auto-Trading stopped by user. Any open positions remain monitored on Deriv.'
         );
+        this.pushLog('INFO', 'MODE', 'War Room switched to STANDBY (stopped by user).', {
+          windowId: chrono.windowId,
+          elapsedSec: chrono.elapsedSec,
+        });
       }
     } else {
       this.persistRunState(false);
@@ -791,15 +848,26 @@ export class WarRoomController {
         ? 'Auto-Select Best Market'
         : `Manual (${this.settings.symbol})`;
 
-      if (prevMode === 'STANDBY') {
+      if (prevMode !== this.settings.mode) {
         const chrono = getChronometerState();
+        const startSummary = `${this.settings.mode === 'AUTONOMOUS' ? 'Live Auto-Trading' : 'Shadow Research'} started on ${accountLabel} · ${marketLabel} · Fixed stake $${this.settings.stake.toFixed(2)} · Max ${this.settings.maxOpenPositions} pos.`;
         this.pushDebate(
           chrono.windowId,
           chrono.elapsedSec,
           1,
           'System Controller',
           'STARTED',
-          `${this.settings.mode === 'AUTONOMOUS' ? 'Live Auto-Trading' : 'Shadow Research'} started on ${accountLabel} · ${marketLabel} · Fixed stake $${this.settings.stake.toFixed(2)}.`
+          startSummary
+        );
+        this.pushLog('INFO', 'MODE', startSummary, {
+          windowId: chrono.windowId,
+          elapsedSec: chrono.elapsedSec,
+        });
+      } else if (strictInputsTouched) {
+        this.pushLog(
+          'INFO',
+          'CONFIG',
+          `Updated strict limits: Stake ${this.settings.stake.toFixed(2)} · Max ${this.settings.maxOpenPositions} open positions.`
         );
       }
       if (
@@ -824,6 +892,61 @@ export class WarRoomController {
     this.onStateChanged?.();
     this.emitState();
     return this.getSnapshot();
+  }
+
+  public getSystemLogs(limit = 150): SystemLogEntry[] {
+    return this.systemLogs.slice(0, Math.max(1, Math.min(250, limit)));
+  }
+
+  public clearSystemLogs(): void {
+    this.systemLogs = [];
+    this.logCooldowns.clear();
+    this.emitState();
+  }
+
+  private pushLog(
+    level: SystemLogLevel,
+    category: string,
+    summary: string,
+    opts?: {
+      symbol?: string;
+      details?: string;
+      windowId?: number;
+      elapsedSec?: number;
+      throttleKey?: string;
+      throttleMs?: number;
+    }
+  ): void {
+    const now = Date.now();
+    if (opts?.throttleKey) {
+      const prev = this.logCooldowns.get(opts.throttleKey) ?? 0;
+      const ttl = opts.throttleMs ?? 10_000;
+      if (now - prev < ttl) return;
+      this.logCooldowns.set(opts.throttleKey, now);
+      if (this.logCooldowns.size > 300) {
+        const cutoff = now - 120_000;
+        for (const [k, t] of this.logCooldowns.entries()) {
+          if (t < cutoff) this.logCooldowns.delete(k);
+        }
+      }
+    }
+    const chrono = opts?.windowId !== undefined && opts?.elapsedSec !== undefined
+      ? { windowId: opts.windowId, elapsedSec: opts.elapsedSec }
+      : getChronometerState();
+    this.systemLogs.unshift({
+      id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
+      timestamp: now,
+      windowId: chrono.windowId,
+      elapsedSec: Number(chrono.elapsedSec.toFixed(1)),
+      level,
+      category,
+      symbol: opts?.symbol,
+      summary,
+      details: opts?.details,
+    });
+    if (this.systemLogs.length > 250) {
+      this.systemLogs = this.systemLogs.slice(0, 250);
+    }
   }
 
   private pushDebate(
@@ -1009,14 +1132,20 @@ export class WarRoomController {
     if (closed) {
       LEARNING_ORCHESTRATOR.onTradeClosed(closed);
       const chrono = getChronometerState();
+      const settledMsg = `Contract #${cid} on ${String(closed.symbol)} settled ${profit >= 0 ? '+' : ''}${profit.toFixed(2)}. Trade stored in the learning ledger.`;
       this.pushDebate(
         chrono.windowId,
         chrono.elapsedSec,
         17,
         'Agent 17 · Settlement Ledger',
         profit >= 0 ? 'WON' : 'LOST',
-        `Contract #${cid} on ${String(closed.symbol)} settled ${profit >= 0 ? '+' : ''}${profit.toFixed(2)}. Trade stored in the learning ledger.`
+        settledMsg
       );
+      this.pushLog('SETTLEMENT', profit >= 0 ? 'WON' : 'LOST', settledMsg, {
+        symbol: String(closed.symbol || ''),
+        windowId: chrono.windowId,
+        elapsedSec: chrono.elapsedSec,
+      });
     }
   }
 
@@ -1089,17 +1218,32 @@ export class WarRoomController {
     try {
       const sold = await this.bridge.sellContractEarly(cid, 0);
       const chrono = getChronometerState();
+      const sellMsg = `${reason} Sold @ ${String(sold.sold_for ?? bidPrice.toFixed(2))}.`;
       this.pushDebate(
         chrono.windowId,
         chrono.elapsedSec,
         16,
         'Agent 16 · Live Contract Guardian',
         'RESCUE_SELL',
-        `${reason} Sold @ ${String(sold.sold_for ?? bidPrice.toFixed(2))}.`
+        sellMsg
       );
+      this.pushLog('EXECUTION', 'RESCUE_SELL', sellMsg, {
+        symbol: String(poc.underlying_symbol || poc.underlying || ''),
+        windowId: chrono.windowId,
+        elapsedSec: chrono.elapsedSec,
+      });
       this.emitState();
-    } catch {
-      // Contract may have settled between tick and sell request
+    } catch (sellErr) {
+      this.pushLog(
+        'WARN',
+        'GUARD_SELL',
+        `Early sell skipped/failed for #${cid}: ${sellErr instanceof Error ? sellErr.message : 'Contract already settled'}`,
+        {
+          symbol: String(poc.underlying_symbol || poc.underlying || ''),
+          throttleKey: `guard-err:${cid}`,
+          throttleMs: 5000,
+        }
+      );
     } finally {
       this.sellingInFlight.delete(cid);
     }
@@ -1201,12 +1345,41 @@ export class WarRoomController {
         }
       }
 
+      if (this.settings.mode === 'AUTONOMOUS' && !connectedReady) {
+        this.pushLog(
+          'WARN',
+          'BRIDGE',
+          'AUTONOMOUS mode active while Deriv WebSocket/account bridge is disconnected or unauthorized — awaiting reconnect.',
+          {
+            details: `bridge=${Boolean(this.bridge)} wsConnected=${Boolean(snap?.connected)} loginid=${snap?.activeLoginid ?? 'none'}`,
+            windowId: chrono.windowId,
+            elapsedSec: chrono.elapsedSec,
+            throttleKey: 'bridge-not-ready',
+            throttleMs: 12_000,
+          }
+        );
+        if (this.bridge && !snap?.connected) {
+          void this.bridge.connect().catch(() => undefined);
+        }
+      }
+
       const autonomous = this.settings.mode === 'AUTONOMOUS';
       const autoRank = autonomous || this.settings.autoSelectMarket;
       if (activeUniverse.length === 0) {
         this.marketRankings = [];
         this.latestMatrix = [];
         this.latestVotes = [];
+        this.pushLog(
+          'SKIP',
+          'UNIVERSE',
+          'No markets in allowlist — scanning and execution paused.',
+          {
+            windowId: chrono.windowId,
+            elapsedSec: chrono.elapsedSec,
+            throttleKey: 'empty-universe',
+            throttleMs: 25_000,
+          }
+        );
         this.emitState();
         return this.getSnapshot();
       }
@@ -1268,14 +1441,25 @@ export class WarRoomController {
 
         if (this.lastReconBeatWindow !== chrono.windowId) {
           this.lastReconBeatWindow = chrono.windowId;
+          const lockLabel = chrono.elapsedSec >= 295 ? 'SETTLEMENT_LOCK' : 'RECON_LOCK';
+          const lockMsg =
+            chrono.elapsedSec >= 295
+              ? `Settlement buffer active (t=${chrono.elapsedSec.toFixed(0)}s >= 295s). New entries locked until next 5-min window.`
+              : `Min 0–2 Reconnaissance active across ${activeUniverse.length} selected Deriv NOTOUCH market${activeUniverse.length === 1 ? '' : 's'}. Execution gate opens at t=120s (${Math.max(0, Math.round(120 - chrono.elapsedSec))}s remaining).`;
           this.pushDebate(
             chrono.windowId,
             chrono.elapsedSec,
             1,
             'Agent 01 · Window Chronometrist',
-            'RECON_LOCK',
-            `Min 0–2 Reconnaissance active across ${activeUniverse.length} selected Deriv NOTOUCH market${activeUniverse.length === 1 ? '' : 's'}. Execution gate opens at t=120s (${Math.max(0, Math.round(120 - chrono.elapsedSec))}s remaining).`
+            lockLabel,
+            lockMsg
           );
+          this.pushLog('INFO', lockLabel, lockMsg, {
+            windowId: chrono.windowId,
+            elapsedSec: chrono.elapsedSec,
+            throttleKey: `gate-lock:${chrono.windowId}:${lockLabel}`,
+            throttleMs: 30_000,
+          });
         }
         if (this.settings.mode !== 'STANDBY') {
           MATRIX_LAB.runShadowCycle();
@@ -1335,6 +1519,7 @@ export class WarRoomController {
       };
 
       const deferredSnapshots: Parameters<typeof DATA_COLLECTOR.recordMatrixSnapshot>[0][] = [];
+      const quoteFailureNotes: string[] = [];
       const evalResults = await Promise.allSettled(
         symbolsToQuote.map(async (candSym): Promise<MarketEvalResult | null> => {
           const candRecon = RECON_TRACKER.summarize(candSym, chrono.windowId);
@@ -1356,6 +1541,7 @@ export class WarRoomController {
               durations.push({ duration: 3, durationUnit: 'm' });
             }
 
+            let timedOut = false;
             const quotes = await Promise.race([
               this.bridge.priceProposalMatrix({
                 symbol: candSym,
@@ -1363,7 +1549,12 @@ export class WarRoomController {
                 barriers: barriersSubset,
                 durations,
               }),
-              new Promise<never[]>((resolve) => setTimeout(() => resolve([]), 1800)),
+              new Promise<never[]>((resolve) =>
+                setTimeout(() => {
+                  timedOut = true;
+                  resolve([]);
+                }, 4200)
+              ),
             ]);
             rawQuotes = quotes
               .filter((q) => !q.error && q.askPrice > 0 && q.proposalId)
@@ -1377,6 +1568,12 @@ export class WarRoomController {
                 payout: q.payout,
                 quotedAt: q.quotedAt,
               }));
+            if (rawQuotes.length === 0) {
+              const firstErr = quotes.find((q) => q.error)?.error;
+              quoteFailureNotes.push(
+                `${candSym}: ${timedOut ? 'proposal matrix timeout (>4.2s)' : firstErr || '0 valid quotes'}`
+              );
+            }
           }
 
           if (rawQuotes.length === 0 && forcePreview && candSym === symbolsToQuote[0]) {
@@ -1478,6 +1675,20 @@ export class WarRoomController {
       }
 
       if (marketEvaluations.length === 0) {
+        this.pushLog(
+          connectedReady ? 'WARN' : 'INFO',
+          'QUOTES',
+          connectedReady
+            ? `No executable quotes returned across ${symbolsToQuote.length} scanned market(s).`
+            : `Waiting for Deriv connection to price proposals across ${symbolsToQuote.join(', ')}.`,
+          {
+            details: quoteFailureNotes.slice(0, 4).join(' | ') || undefined,
+            windowId: chrono.windowId,
+            elapsedSec: chrono.elapsedSec,
+            throttleKey: `empty-quotes:${chrono.windowId}`,
+            throttleMs: 8000,
+          }
+        );
         if (this.settings.mode !== 'STANDBY') {
           MATRIX_LAB.runShadowCycle();
         }
@@ -1553,26 +1764,30 @@ export class WarRoomController {
       this.latestMatrix = winner.evaluated.map((e) => e.cell);
       this.latestVotes = winner.council.votes;
 
-      for (const aid of [4, 8, 13, 15, 20]) {
-        const v = winner.council.votes.find((item) => item.agentId === aid);
-        if (v) {
-          this.pushDebate(
-            chrono.windowId,
-            chrono.elapsedSec,
-            v.agentId,
-            `Agent ${String(v.agentId).padStart(2, '0')} · ${v.name}`,
-            v.verdict,
-            `[${winner.symbol}] ${v.argument}`
-          );
+      const winnerVetoAgents = winner.council.votes
+        .filter((v) => v.agentId !== 20 && v.verdict === 'VETO')
+        .map((v) => `A${String(v.agentId).padStart(2, '0')}`)
+        .join(',');
+      this.pushLog(
+        'SIGNAL',
+        'SCAN',
+        `Top scan ${winner.symbol} ${winner.topCell.barrier} (${winner.topCell.durationVal}${winner.topCell.durationUnit}): ${winner.council.consensusVerdict} · EV ${(winner.topCell.expectedValuePerDollar * 100).toFixed(1)}% · FPT ${(winner.topCell.fptSurvivalProb * 100).toFixed(1)}% · ${winner.council.approvals}/19 approvals${winnerVetoAgents ? ` · Vetoes: ${winnerVetoAgents}` : ''}`,
+        {
+          symbol: winner.symbol,
+          details: `Scanned ${marketEvaluations.length}/${symbolsToQuote.length} market(s) · Mode=${this.settings.mode}${quoteFailureNotes.length ? ` · Quote misses: ${quoteFailureNotes.slice(0, 2).join('; ')}` : ''}`,
+          windowId: chrono.windowId,
+          elapsedSec: chrono.elapsedSec,
+          throttleKey: `scan:${winner.symbol}:${winner.council.consensusVerdict}`,
+          throttleMs: winner.council.consensusVerdict === 'EXECUTE' ? 4000 : 12_000,
         }
-      }
+      );
 
       let tradedCount = this.tradesInWindow.get(chrono.windowId) || 0;
       const bridge = this.bridge;
       const entryClock = getChronometerState();
       const agentEnabled = LEARNING_AGENT.isEnabled();
       const isFreshQuote = (quotedAt?: number) =>
-        Boolean(quotedAt) && Date.now() - Number(quotedAt) <= 4500;
+        Boolean(quotedAt) && Date.now() - Number(quotedAt) <= 12_000;
 
       // Build all distinct executable signals across EVERY quoted cell of EVERY market
       // so a single market with multiple profitable barrier/duration/direction/entry signals
@@ -1615,11 +1830,24 @@ export class WarRoomController {
 
         for (const entry of m.evaluated) {
           const arbiter = entry.council.votes[entry.council.votes.length - 1];
+          const quoteAgeMs = entry.quote.quotedAt ? Date.now() - entry.quote.quotedAt : null;
           const hasLiveQuote = Boolean(entry.quote.proposalId) && isFreshQuote(entry.quote.quotedAt);
           if (entry.council.consensusVerdict !== 'EXECUTE' || arbiter?.verdict !== 'APPROVE') {
             continue;
           }
           if (this.settings.mode === 'AUTONOMOUS' && !hasLiveQuote) {
+            this.pushLog(
+              'SKIP',
+              'STALE_QUOTE',
+              `Skipped ${m.symbol} ${entry.cell.barrier} ${entry.cell.durationVal}${entry.cell.durationUnit}: ${entry.quote.proposalId ? `quote age ${quoteAgeMs}ms > 12000ms` : 'missing live proposalId'}.`,
+              {
+                symbol: m.symbol,
+                windowId: chrono.windowId,
+                elapsedSec: chrono.elapsedSec,
+                throttleKey: `stale:${m.symbol}:${entry.cell.barrier}`,
+                throttleMs: 6000,
+              }
+            );
             continue;
           }
 
@@ -1629,12 +1857,13 @@ export class WarRoomController {
               (a) =>
                 a.entryBucket === armBucket &&
                 a.direction === entry.cell.direction &&
-                a.durationSec === entry.cell.durationSecEquiv
+                Math.abs(a.durationSec - entry.cell.durationSecEquiv) <= 15
             ) ??
             symbolArms.find(
-              (a) => a.direction === entry.cell.direction && a.durationSec === entry.cell.durationSecEquiv
-            ) ??
-            symbolArms[0];
+              (a) =>
+                a.direction === entry.cell.direction &&
+                Math.abs(a.durationSec - entry.cell.durationSecEquiv) <= 15
+            );
 
           const linucbScore = LEARNING_ENGINE.scoreLinUCB(
             `${m.symbol}:${entry.cell.durationVal}${entry.cell.durationUnit}:${entry.cell.direction}`,
@@ -1685,13 +1914,27 @@ export class WarRoomController {
           }
 
           if (agentEnabled && !agentDecision.approve) {
+            const vetoMsg = `[${m.symbol} ${entry.cell.barrier} ${entry.cell.durationVal}${entry.cell.durationUnit}] ${agentDecision.rationale}`;
             this.pushDebate(
               chrono.windowId,
               chrono.elapsedSec,
               21,
               'Universal Learning Agent · Final Arbiter',
               'VETO',
-              `[${m.symbol} ${entry.cell.barrier} ${entry.cell.durationVal}${entry.cell.durationUnit}] ${agentDecision.rationale}`
+              vetoMsg
+            );
+            this.pushLog(
+              'SKIP',
+              'AGENT_VETO',
+              `Learning Agent vetoed ${m.symbol} ${entry.cell.barrier} (${entry.cell.durationVal}${entry.cell.durationUnit})`,
+              {
+                symbol: m.symbol,
+                details: agentDecision.rationale,
+                windowId: chrono.windowId,
+                elapsedSec: chrono.elapsedSec,
+                throttleKey: `agent-veto:${m.symbol}:${entry.cell.barrier}`,
+                throttleMs: 6000,
+              }
             );
             continue;
           }
@@ -1711,6 +1954,19 @@ export class WarRoomController {
           });
 
           if (scored.expectedNetProfit <= 0 || scored.probEdge <= 0) {
+            this.pushLog(
+              'SKIP',
+              'CALIBRATED_EDGE',
+              `Skipped ${m.symbol} ${entry.cell.barrier} (${entry.cell.durationVal}${entry.cell.durationUnit}): calibrated P(win) ${(scored.pCalibrated * 100).toFixed(2)}% <= break-even ${(entry.cell.breakEvenWinProb * 100).toFixed(2)}% (EV ${(scored.expectedEv * 100).toFixed(2)}%).`,
+              {
+                symbol: m.symbol,
+                details: `FPT=${(entry.cell.fptSurvivalProb * 100).toFixed(1)}% · Agent=${(agentDecision.pWin * 100).toFixed(1)}% · Arm=${matchedArm ? `${(matchedArm.meanWinRate * 100).toFixed(1)}% (n=${matchedArm.cfTrials + matchedArm.ptTrials})` : 'none'}`,
+                windowId: chrono.windowId,
+                elapsedSec: chrono.elapsedSec,
+                throttleKey: `edge-skip:${m.symbol}:${entry.cell.barrier}`,
+                throttleMs: 6000,
+              }
+            );
             continue;
           }
 
@@ -1736,6 +1992,47 @@ export class WarRoomController {
         }
       }
 
+      if (executable.length > 0 && this.settings.mode !== 'AUTONOMOUS') {
+        const topExec = executable[0];
+        this.pushLog(
+          'SKIP',
+          `MODE_${this.settings.mode}`,
+          `${executable.length} EXECUTE signal(s) found (top ${topExec.symbol} ${topExec.cell.barrier} EV +${(topExec.expectedEv * 100).toFixed(1)}%), skipped live order because mode is ${this.settings.mode}.`,
+          {
+            symbol: topExec.symbol,
+            details: 'Tap "Start Auto-Trading" in War Room to enable live Deriv execution.',
+            windowId: chrono.windowId,
+            elapsedSec: chrono.elapsedSec,
+            throttleKey: `mode-skip:${this.settings.mode}:${topExec.symbol}`,
+            throttleMs: 8000,
+          }
+        );
+      } else if (executable.length > 0 && (!bridge || !activeAccount)) {
+        this.pushLog(
+          'SKIP',
+          'NO_ACCOUNT',
+          `${executable.length} EXECUTE signal(s) found, skipped live order because no Deriv account is connected.`,
+          {
+            symbol: executable[0].symbol,
+            windowId: chrono.windowId,
+            elapsedSec: chrono.elapsedSec,
+            throttleKey: 'no-acct-skip',
+            throttleMs: 8000,
+          }
+        );
+      } else if (executable.length > 0 && (!entryClock.executionGateOpen || entryClock.windowId !== chrono.windowId)) {
+        this.pushLog(
+          'SKIP',
+          'GATE_CLOSED',
+          `${executable.length} EXECUTE signal(s) skipped: gate closed or window rolled during quoting (t=${entryClock.elapsedSec.toFixed(1)}s).`,
+          {
+            symbol: executable[0].symbol,
+            windowId: chrono.windowId,
+            elapsedSec: entryClock.elapsedSec,
+          }
+        );
+      }
+
       if (
         this.settings.mode === 'AUTONOMOUS' &&
         bridge &&
@@ -1749,31 +2046,86 @@ export class WarRoomController {
         const acctTag = `${activeAccount.isVirtual ? 'Demo' : 'Real'} ${activeAccount.loginid}`;
 
         if (executable.length > 0 && slots === 0) {
+          const capMsg = `[${acctTag}] ${executable.length} executable signal(s) queued: ${openPositionsNow}/${strictCap} open positions already at the saved strict cap.`;
           this.pushDebate(
             chrono.windowId,
             chrono.elapsedSec,
             20,
             'Agent 20 · Position Limit Guard',
             'HOLD',
-            `[${acctTag}] ${executable.length} executable signal(s) queued: ${openPositionsNow}/${strictCap} open positions already at the saved strict cap.`
+            capMsg
           );
+          this.pushLog('SKIP', 'MAX_POSITIONS', capMsg, {
+            symbol: executable[0].symbol,
+            windowId: chrono.windowId,
+            elapsedSec: chrono.elapsedSec,
+            throttleKey: `cap-full:${openPositionsNow}:${strictCap}`,
+            throttleMs: 8000,
+          });
         }
 
         const livePolicy = getMarketPolicy();
         const existingOpenRefs = this.getOpenContractRefs();
-        const { selected: candidates, blockedDuplicates } = selectOptimalProfitPortfolio({
+        const { selected: candidates, blockedDuplicates, deferred, disallowed } = selectOptimalProfitPortfolio({
           executable,
           slots,
           existingOpen: existingOpenRefs,
           allowMarket: (sym) => canAutoTradeMarket(sym, livePolicy),
           shouldDeferMarginal: (c) =>
-            c.expectedEv < 0.08 &&
+            c.expectedEv < 0.05 &&
+            chrono.remainingSec >= 95 &&
             shouldPreferLaterEntry(
               entriesByMarket.get(c.symbol) ?? [],
               entryClock.elapsedSec,
               (sec) => getChronometerState(entryClock.windowId + sec).executionGateOpen
             ),
         });
+
+        if (disallowed.length > 0 && slots > 0) {
+          this.pushLog(
+            'SKIP',
+            'ALLOWLIST',
+            `${disallowed.length} signal(s) skipped: market not in saved allowlist (${disallowed.map((d) => d.symbol).join(', ')}).`,
+            {
+              symbol: disallowed[0].symbol,
+              windowId: chrono.windowId,
+              elapsedSec: chrono.elapsedSec,
+              throttleKey: `allowlist-skip:${disallowed[0].symbol}`,
+              throttleMs: 8000,
+            }
+          );
+        }
+        if (deferred.length > 0 && slots > 0) {
+          this.pushLog(
+            'SKIP',
+            'DEFERRED_BUCKET',
+            `${deferred.length} marginal signal(s) (<5% EV) deferred in favor of stronger later 10s bucket: ${deferred
+              .slice(0, 3)
+              .map((d) => `${d.symbol} ${d.cell.barrier} (+${(d.expectedEv * 100).toFixed(1)}%)`)
+              .join(', ')}.`,
+            {
+              symbol: deferred[0].symbol,
+              windowId: chrono.windowId,
+              elapsedSec: chrono.elapsedSec,
+              throttleKey: `defer:${Math.floor(entryClock.elapsedSec / 10)}`,
+              throttleMs: 6000,
+            }
+          );
+        }
+        if (blockedDuplicates > 0 && candidates.length === 0 && slots > 0) {
+          this.pushLog(
+            'SKIP',
+            'DUPLICATE_OPEN',
+            `Skipped ${blockedDuplicates} executable signal(s): matching open position already exists on ${acctTag}.`,
+            {
+              symbol: executable[0]?.symbol,
+              windowId: chrono.windowId,
+              elapsedSec: chrono.elapsedSec,
+              throttleKey: `dup-open:${openPositionsNow}`,
+              throttleMs: 8000,
+            }
+          );
+        }
 
         if (candidates[0]?.agentDecision) {
           latestAgentEval = { decision: candidates[0].agentDecision, symbol: candidates[0].symbol };
@@ -1782,6 +2134,16 @@ export class WarRoomController {
         let executed = 0;
         const settlements = await Promise.allSettled(
           candidates.map(async (candidate) => {
+            this.pushLog(
+              'SIGNAL',
+              'ORDER_SUBMIT',
+              `[${acctTag}] Submitting NOTOUCH buy on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, stake ${this.settings.stake.toFixed(2)}, ask ${candidate.quote.askPrice.toFixed(2)}, EV +${(candidate.expectedEv * 100).toFixed(1)}%).`,
+              {
+                symbol: candidate.cell.symbol,
+                windowId: chrono.windowId,
+                elapsedSec: chrono.elapsedSec,
+              }
+            );
             try {
               return await bridge.buyContract(candidate.quote.proposalId, candidate.quote.askPrice, {
                 symbol: candidate.cell.symbol,
@@ -1793,6 +2155,16 @@ export class WarRoomController {
               const msg = err instanceof Error ? err.message : '';
               // 1 instant re-quote + buy retry if micro-tick price shifted between proposal & buy
               if (/price|offer|expired|moved|ask/i.test(msg)) {
+                this.pushLog(
+                  'WARN',
+                  'ORDER_RETRY',
+                  `Re-quoting ${candidate.cell.symbol} ${candidate.cell.barrier} after Deriv price/offer move: ${msg}`,
+                  {
+                    symbol: candidate.cell.symbol,
+                    windowId: chrono.windowId,
+                    elapsedSec: chrono.elapsedSec,
+                  }
+                );
                 const fresh = await bridge.priceProposalMatrix({
                   symbol: candidate.cell.symbol,
                   stake: this.settings.stake,
@@ -1807,6 +2179,10 @@ export class WarRoomController {
                     durationSec: candidate.cell.durationSecEquiv,
                     spot: q.spot,
                   });
+                }
+                const requoteErr = fresh.find((x) => x.error)?.error;
+                if (requoteErr) {
+                  throw new Error(`Re-quote failed: ${requoteErr}`);
                 }
               }
               throw err;
@@ -1896,25 +2272,36 @@ export class WarRoomController {
                 ledgerErr instanceof Error ? ledgerErr.message : ledgerErr
               );
             }
+            const fillSummary = `[${acctTag}] Bought NOTOUCH #${String(bought.contract_id)} on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, E[Profit]=+${candidate.expectedNetProfit.toFixed(2)} ${activeAccount.currency} / +${(candidate.expectedEv * 100).toFixed(1)}%, P_win=${(candidate.pCalibrated * 100).toFixed(1)}%${buyLatencyMs !== null ? `, fill=${buyLatencyMs}ms` : ''}) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} · position ${Math.min(openPositionsNow + executed, strictCap)}/${strictCap}.`;
             this.pushDebate(
               chrono.windowId,
               chrono.elapsedSec,
               20,
               'Agent 20 · Live Deriv Execution',
               'EXECUTED',
-              `[${acctTag}] Bought NOTOUCH #${String(bought.contract_id)} on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, E[Profit]=+${candidate.expectedNetProfit.toFixed(2)} ${activeAccount.currency} / +${(candidate.expectedEv * 100).toFixed(1)}%, P_win=${(candidate.pCalibrated * 100).toFixed(1)}%${buyLatencyMs !== null ? `, fill=${buyLatencyMs}ms` : ''}) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} · position ${Math.min(openPositionsNow + executed, strictCap)}/${strictCap}.`
+              fillSummary
             );
+            this.pushLog('EXECUTION', 'EXECUTED', fillSummary, {
+              symbol: candidate.cell.symbol,
+              windowId: chrono.windowId,
+              elapsedSec: chrono.elapsedSec,
+            });
           } else {
+            const rejectReason = settlement.reason instanceof Error ? settlement.reason.message : 'Unknown execution error';
+            const rejectSummary = `[${acctTag}] Deriv rejected buy for ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}): ${rejectReason}`;
             this.pushDebate(
               chrono.windowId,
               chrono.elapsedSec,
               20,
               'Agent 20 · Execution Rejected',
               'VETO',
-              `[${acctTag}] Deriv rejected buy for ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}): ${
-                settlement.reason instanceof Error ? settlement.reason.message : 'Unknown execution error'
-              }`
+              rejectSummary
             );
+            this.pushLog('ERROR', 'BUY_REJECTED', rejectSummary, {
+              symbol: candidate.cell.symbol,
+              windowId: chrono.windowId,
+              elapsedSec: chrono.elapsedSec,
+            });
           }
         });
 
@@ -1964,14 +2351,19 @@ export class WarRoomController {
       return this.getSnapshot();
     } catch (err) {
       const chrono = getChronometerState();
+      const errMsg = `Transient scan error (${err instanceof Error ? err.message : 'Network hiccup'}). Loop stays active and retries automatically.`;
       this.pushDebate(
         chrono.windowId,
         chrono.elapsedSec,
         19,
         'System Watchdog',
         'HOLD',
-        `Transient scan error (${err instanceof Error ? err.message : 'Network hiccup'}). Loop stays active and retries automatically.`
+        errMsg
       );
+      this.pushLog('ERROR', 'CYCLE_ERROR', errMsg, {
+        windowId: chrono.windowId,
+        elapsedSec: chrono.elapsedSec,
+      });
       this.emitState();
       return this.getSnapshot();
     } finally {
@@ -1987,6 +2379,7 @@ class WarRoomManager {
   private publicFeedBridge: DerivSessionBridge | null = null;
   private publicFeedKey = '';
   private publicFeedSyncing = false;
+  private publicFeedResync = false;
 
   constructor() {
     this.previewController = new WarRoomController(null, undefined, () => {
@@ -2056,7 +2449,10 @@ class WarRoomManager {
 
   /** Keep public Deriv ticks flowing across all selected markets when running without a live authenticated stream. */
   public async syncPublicFeed(): Promise<void> {
-    if (this.publicFeedSyncing) return;
+    if (this.publicFeedSyncing) {
+      this.publicFeedResync = true;
+      return;
+    }
     this.publicFeedSyncing = true;
     try {
       const hasConnectedLiveController = Array.from(this.controllers.values()).some(
@@ -2067,17 +2463,15 @@ class WarRoomManager {
         Array.from(this.controllers.values()).some((c) => c.getShadowTarget().running);
 
       if (!anyRunning || hasConnectedLiveController) {
-        if (this.publicFeedBridge) {
-          this.publicFeedKey = '';
-          const old = this.publicFeedBridge;
-          this.publicFeedBridge = null;
-          await old.close().catch(() => undefined);
-        }
+        await this.shutdownPublicFeed();
         return;
       }
 
       const markets = runWithAccount(stickyScope(), () => getMarketPolicy().autoTradeMarkets);
-      if (markets.length === 0) return;
+      if (markets.length === 0) {
+        await this.shutdownPublicFeed();
+        return;
+      }
 
       const key = markets.join(',');
       if (!this.publicFeedBridge) {
@@ -2094,7 +2488,16 @@ class WarRoomManager {
         await feed.connect().catch(() => undefined);
       }
 
-      if (key !== this.publicFeedKey) {
+      // Re-check after async connect in case STANDBY was requested mid-handshake
+      const stillRunning =
+        this.previewController.getShadowTarget().running ||
+        Array.from(this.controllers.values()).some((c) => c.getShadowTarget().running);
+      if (!stillRunning) {
+        await this.shutdownPublicFeed();
+        return;
+      }
+
+      if (key !== this.publicFeedKey && this.publicFeedBridge) {
         this.publicFeedKey = key;
         await this.publicFeedBridge.subscribeMultipleTicks(markets, 70).catch(() => {
           this.publicFeedKey = '';
@@ -2102,6 +2505,19 @@ class WarRoomManager {
       }
     } finally {
       this.publicFeedSyncing = false;
+      if (this.publicFeedResync) {
+        this.publicFeedResync = false;
+        void this.syncPublicFeed();
+      }
+    }
+  }
+
+  public async shutdownPublicFeed(): Promise<void> {
+    if (this.publicFeedBridge) {
+      this.publicFeedKey = '';
+      const old = this.publicFeedBridge;
+      this.publicFeedBridge = null;
+      await old.close().catch(() => undefined);
     }
   }
 

@@ -1,6 +1,7 @@
 import { getMarketPolicy, saveMarketPolicy, getMarketRankings } from './server/marketPolicy.ts';
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -80,6 +81,68 @@ function resolveAppBaseUrl(req: Request): string {
   return `${forwardedProto}://${forwardedHost}`;
 }
 
+function resolveConfiguredWsOrigin(): string {
+  const explicitWs = (process.env.VITE_BACKEND_WS_URL || '').trim();
+  if (explicitWs) {
+    return explicitWs.replace(/^http(s?):\/\//i, 'ws$1://').replace(/\/$/, '');
+  }
+  const appUrl = (process.env.APP_URL || '').trim();
+  if (appUrl && appUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(appUrl)) {
+    return appUrl.replace(/^http(s?):\/\//i, 'ws$1://').replace(/\/$/, '');
+  }
+  return '';
+}
+
+function readRepoConfigDefaults(): {
+  vercelBackendUrl: string;
+  renderPort: string;
+  renderAppId: string;
+  envExampleKeys: string[];
+} {
+  let vercelBackendUrl = '';
+  let renderPort = '10000';
+  let renderAppId = '1089';
+  let envExampleKeys: string[] = [];
+  try {
+    const vjPath = path.resolve(process.cwd(), 'vercel.json');
+    if (fs.existsSync(vjPath)) {
+      const vj = JSON.parse(fs.readFileSync(vjPath, 'utf8')) as { rewrites?: { destination?: string }[] };
+      const apiDest = vj.rewrites?.find((r) => typeof r.destination === 'string' && r.destination.includes('/api/'))?.destination;
+      if (apiDest) {
+        vercelBackendUrl = new URL(apiDest).origin;
+      }
+    }
+  } catch {
+    // Ignore malformed vercel.json
+  }
+  try {
+    const ryPath = path.resolve(process.cwd(), 'render.yaml');
+    if (fs.existsSync(ryPath)) {
+      const ry = fs.readFileSync(ryPath, 'utf8');
+      const portMatch = ry.match(/key:\s*PORT[\s\S]*?value:\s*["']?(\d+)["']?/);
+      if (portMatch?.[1]) renderPort = portMatch[1];
+      const appMatch = ry.match(/key:\s*DERIV_APP_ID[\s\S]*?value:\s*["']?([A-Za-z0-9_-]+)["']?/);
+      if (appMatch?.[1]) renderAppId = appMatch[1];
+    }
+  } catch {
+    // Ignore malformed render.yaml
+  }
+  try {
+    const envExPath = path.resolve(process.cwd(), '.env.example');
+    if (fs.existsSync(envExPath)) {
+      envExampleKeys = fs
+        .readFileSync(envExPath, 'utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#') && l.includes('='))
+        .map((l) => l.split('=')[0].trim());
+    }
+  } catch {
+    // Ignore missing .env.example
+  }
+  return { vercelBackendUrl, renderPort, renderAppId, envExampleKeys };
+}
+
 /**
  * Resolve the Deriv account a request is about: the session's active loginid when
  * the browser sent it (Authorization header or ?sessionId=), otherwise the
@@ -152,6 +215,7 @@ async function startServer() {
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const repoDefaults = readRepoConfigDefaults();
     res.json({
       status: 'ok',
       phase: 4,
@@ -159,6 +223,126 @@ async function startServer() {
       database: DATA_COLLECTOR.getStorageMode(),
       accountMemory: { durable: DATA_COLLECTOR.isPostgresActive(), stickyAccount: ACCOUNT_MEMORY.getStickyAccount(), systemScope: SYSTEM_SCOPE },
       defaultAppId: process.env.DERIV_APP_ID && process.env.DERIV_APP_ID !== '1089' ? process.env.DERIV_APP_ID : '',
+      wsOrigin: resolveConfiguredWsOrigin() || (repoDefaults.vercelBackendUrl ? repoDefaults.vercelBackendUrl.replace(/^http(s?):\/\//i, 'ws$1://') : ''),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/system/env-status', (req: Request, res: Response) => {
+    const repo = readRepoConfigDefaults();
+    const brain = BRAIN_ROUTER.getDiagnostics();
+    const hasVal = (k: string) => {
+      const v = (process.env[k] || '').trim();
+      return Boolean(v && !v.startsWith('MY_'));
+    };
+    const items = [
+      {
+        key: 'DATABASE_URL',
+        group: 'database',
+        required: true,
+        configured: hasVal('DATABASE_URL'),
+        postgresActive: DATA_COLLECTOR.isPostgresActive(),
+        source: hasVal('DATABASE_URL') ? 'server-env' : 'sqlite-fallback',
+        importableFromGithub: false,
+        note: DATA_COLLECTOR.isPostgresActive()
+          ? 'Connected to Neon PostgreSQL'
+          : hasVal('DATABASE_URL')
+            ? 'DATABASE_URL set; currently using SQLite cache fallback'
+            : 'Add Neon PostgreSQL connection string in Render Environment / AI Studio Secrets',
+      },
+      {
+        key: 'DERIV_APP_ID',
+        group: 'deriv',
+        required: true,
+        configured: hasVal('DERIV_APP_ID'),
+        source: hasVal('DERIV_APP_ID') ? 'server-env' : 'github-render-yaml',
+        importedDefault: repo.renderAppId,
+        importableFromGithub: true,
+        note: hasVal('DERIV_APP_ID')
+          ? `Active App ID ${process.env.DERIV_APP_ID === '1089' ? '1089 (default)' : '(custom configured)'}`
+          : `Default "${repo.renderAppId}" imported from render.yaml; set your registered Deriv App ID for pat_ tokens / OAuth`,
+      },
+      {
+        key: 'APP_URL',
+        group: 'hosting',
+        required: true,
+        configured: hasVal('APP_URL'),
+        source: hasVal('APP_URL') ? 'server-env' : 'request-origin',
+        importedDefault: resolveAppBaseUrl(req),
+        importableFromGithub: false,
+        note: hasVal('APP_URL')
+          ? 'Configured public URL for Deriv OAuth redirects'
+          : `Auto-resolved from host (${resolveAppBaseUrl(req)}); set APP_URL in Render to pin your domain`,
+      },
+      {
+        key: 'VITE_BACKEND_WS_URL',
+        group: 'hosting',
+        required: false,
+        configured: hasVal('VITE_BACKEND_WS_URL') || Boolean(repo.vercelBackendUrl),
+        source: hasVal('VITE_BACKEND_WS_URL') ? 'server-env' : repo.vercelBackendUrl ? 'github-vercel-json' : 'same-origin',
+        importedDefault: repo.vercelBackendUrl ? repo.vercelBackendUrl.replace(/^https:/, 'wss:') : '',
+        importableFromGithub: Boolean(repo.vercelBackendUrl),
+        note: repo.vercelBackendUrl
+          ? `Imported backend origin ${repo.vercelBackendUrl.replace(/^https:/, 'wss:')} from vercel.json`
+          : 'Uses same-origin WebSocket (/ws) automatically',
+      },
+      {
+        key: 'GEMINI_API_KEY',
+        group: 'ai',
+        required: false,
+        configured: hasVal('GEMINI_API_KEY') || hasVal('GEMINI_API_KEYS'),
+        source: hasVal('GEMINI_API_KEY') || hasVal('GEMINI_API_KEYS') ? 'server-env' : 'missing',
+        importableFromGithub: false,
+        note: `BrainRouter slots active: ${brain.geminiSlotCount}`,
+      },
+      {
+        key: 'GROQ_API_KEY',
+        group: 'ai',
+        required: false,
+        configured: hasVal('GROQ_API_KEY'),
+        source: hasVal('GROQ_API_KEY') ? 'server-env' : 'missing',
+        importableFromGithub: false,
+        note: brain.groqConfigured ? 'Groq fallback slot active' : 'Optional fast Llama-3.3-70B fallback',
+      },
+      {
+        key: 'NVIDIA_NIM_API_KEY',
+        group: 'ai',
+        required: false,
+        configured: hasVal('NVIDIA_NIM_API_KEY'),
+        source: hasVal('NVIDIA_NIM_API_KEY') ? 'server-env' : 'missing',
+        importableFromGithub: false,
+        note: brain.nvidiaConfigured ? 'Nvidia NIM fallback slot active' : 'Optional Llama-3.3-70B-Instruct fallback',
+      },
+      {
+        key: 'PORT',
+        group: 'hosting',
+        required: false,
+        configured: true,
+        source: hasVal('PORT') ? 'server-env' : 'github-render-yaml',
+        importedDefault: String(PORT),
+        importableFromGithub: true,
+        note: `Listening on port ${PORT} (Render Blueprint default: ${repo.renderPort})`,
+      },
+      {
+        key: 'SESSION_SECRET',
+        group: 'security',
+        required: false,
+        configured: hasVal('SESSION_SECRET'),
+        source: hasVal('SESSION_SECRET') ? 'server-env' : 'ephemeral',
+        importableFromGithub: false,
+        note: hasVal('SESSION_SECRET') ? 'Session secret configured' : 'Optional signing secret (not needed for in-memory WS bridge)',
+      },
+    ];
+    res.json({
+      runtime: IS_PROD ? 'production' : 'development',
+      storageMode: DATA_COLLECTOR.getStorageMode(),
+      postgresActive: DATA_COLLECTOR.isPostgresActive(),
+      githubRepo: 'mkb08/Llms',
+      renderBackendUrl: repo.vercelBackendUrl || resolveAppBaseUrl(req),
+      wsOrigin: resolveConfiguredWsOrigin() || (repo.vercelBackendUrl ? repo.vercelBackendUrl.replace(/^https:/, 'wss:') : ''),
+      envExampleCount: repo.envExampleKeys.length,
+      brain,
+      items,
       timestamp: new Date().toISOString(),
     });
   });
@@ -213,7 +397,6 @@ async function startServer() {
 
       const memory = await activateAccountMemory(bridge);
       const oneTimeCode = SESSION_MANAGER.issueOneTimeCode(bridge.sessionId);
-      const targetOrigin = JSON.stringify(resolveAppBaseUrl(req));
       const postPayload = JSON.stringify({
         type: 'DERIV_OAUTH_SUCCESS',
         sessionId: bridge.sessionId,
@@ -228,7 +411,7 @@ async function startServer() {
     <p>Deriv authorization verified (${escapeHtml(snapshot.activeLoginid || '')}). Completing handshake...</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage(${postPayload}, ${targetOrigin});
+        window.opener.postMessage(${postPayload}, window.location.origin);
         window.close();
       } else {
         window.location.href = '/?oauth_code=${encodeURIComponent(oneTimeCode)}';
@@ -238,7 +421,6 @@ async function startServer() {
 </html>`);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'OAuth callback error';
-      const targetOrigin = JSON.stringify(resolveAppBaseUrl(req));
       const errPayload = JSON.stringify({
         type: 'DERIV_OAUTH_ERROR',
         error: message,
@@ -250,7 +432,7 @@ async function startServer() {
     <p>Deriv OAuth Error: ${escapeHtml(message)}</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage(${errPayload}, ${targetOrigin});
+        window.opener.postMessage(${errPayload}, window.location.origin);
         setTimeout(() => window.close(), 1200);
       } else {
         window.location.href = '/?oauth_error=' + encodeURIComponent(${JSON.stringify(message)});
@@ -651,6 +833,29 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'War Room cycle failed.' });
     }
+  });
+
+  app.get('/api/war-room/logs', (req: Request, res: Response) => {
+    const sid = extractBearerSession(req);
+    const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+    const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
+    const limit = Math.max(1, Math.min(250, Number(req.query.limit ?? 150) || 150));
+    const snap = ctrl.getSnapshot();
+    res.json({
+      mode: snap.settings.mode,
+      running: snap.running,
+      sessionExpired: Boolean(sid && !bridge),
+      logs: ctrl.getSystemLogs(limit),
+      serverTs: Date.now(),
+    });
+  });
+
+  app.post('/api/war-room/logs/clear', (req: Request, res: Response) => {
+    const sid = extractBearerSession(req);
+    const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
+    const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
+    ctrl.clearSystemLogs();
+    res.json({ cleared: true });
   });
 
   app.get('/api/brain/diagnostics', (_req: Request, res: Response) => {

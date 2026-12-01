@@ -668,7 +668,7 @@ describe('universal learning agent guard toggle and strict shadow stake enforcem
     }
   });
 
-  it('strictly enforces the saved War Room stake on every shadow trade and updates immediately when changed', () => {
+  it('strictly enforces the saved War Room stake on every shadow trade and updates immediately when changed', async () => {
     const prevPolicy = getMarketPolicy();
     const ctrl = WAR_ROOM_MANAGER.getController(null, undefined);
     const nowSec = Math.floor(Date.now() / 1000);
@@ -725,6 +725,7 @@ describe('universal learning agent guard toggle and strict shadow stake enforcem
       }
     } finally {
       ctrl.updateSettings({ mode: 'STANDBY' });
+      await WAR_ROOM_MANAGER.shutdownPublicFeed();
       for (const c of PAPER_BROKER.getOpenContracts().filter((x) => x.symbol === 'TEST_STRICT_STK')) {
         PAPER_BROKER.discard(c);
       }
@@ -733,5 +734,66 @@ describe('universal learning agent guard toggle and strict shadow stake enforcem
     }
   });
 });
+
+describe('zero-execution fixes & War Room systemLogs telemetry', () => {
+  it('UniversalLearningAgent does not pull high-survival NOTOUCH contracts below break-even on cold-start LinUCB', () => {
+    const agent = new UniversalLearningAgent();
+    // Typical live Deriv NOTOUCH contract: +16% yield => breakEven ~ 0.862, FPT ~ 0.90, EV ~ +5%
+    const decision = agent.decide({
+      symbol: 'R_75',
+      direction: 'UPPER',
+      barrier: '+41812.88',
+      durationSec: 120,
+      stake: 10,
+      ask: 10,
+      payout: 11.61,
+      breakEven: 10 / 11.61,
+      fptProb: 0.905,
+      posteriorProb: 0.902,
+      blendedProb: 0.904,
+      ev: 0.049,
+      kelly: 0.03,
+      elapsedSec: 163,
+      volRatio: 0.92,
+      hurst: 0.45,
+      driftPerSec: -0.01,
+      tickVelocity: -0.02,
+      approvals: 16,
+      hardVetoes: 0,
+      weightedSurvivalProb: 0.901,
+      linucbScore: 0.0,
+      councilVerdict: 'EXECUTE',
+    });
+    assert.equal(decision.approve, true, `Expected approval, got ${decision.verdict}: ${decision.rationale}`);
+    assert.ok(decision.pWin > 10 / 11.61, `Expected pWin (${decision.pWin}) > breakEven (${(10 / 11.61).toFixed(4)})`);
+  });
+
+  it('records War Room systemLogs for mode changes, skipped non-autonomous pulses, and supports clearing logs', async () => {
+    const ctrl = WAR_ROOM_MANAGER.getController(null, undefined);
+    try {
+      ctrl.clearSystemLogs();
+      assert.equal(ctrl.getSystemLogs().length, 0);
+
+      ctrl.updateSettings({ mode: 'SHADOW', stake: 10, maxOpenPositions: 1 });
+      await ctrl.runSingleCycle(true);
+
+      const logs = ctrl.getSystemLogs();
+      assert.ok(logs.length >= 2, 'expected MODE and SKIP telemetry entries');
+      assert.ok(logs.some((l) => l.category === 'MODE'), 'expected MODE transition log');
+      assert.ok(
+        logs.some((l) => l.level === 'SKIP'),
+        'expected explicit SKIP telemetry entry explaining why live order did not execute'
+      );
+
+      ctrl.clearSystemLogs();
+      assert.equal(ctrl.getSystemLogs().length, 0);
+    } finally {
+      ctrl.updateSettings({ mode: 'STANDBY' });
+      await WAR_ROOM_MANAGER.shutdownPublicFeed();
+    }
+  });
+});
+
+
 
 

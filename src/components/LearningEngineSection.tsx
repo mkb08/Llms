@@ -113,6 +113,7 @@ interface LessonRecord {
 
 interface PatternSummary {
   stats: {
+    account?: string;
     symbol: string;
     bucket: string;
     statKey: string;
@@ -571,8 +572,11 @@ export function LearningEngineSection({ sessionId }: { sessionId?: string | null
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400">{patterns?.note ?? 'Falsification-first analysis'}</p>
           <div className="space-y-1.5 max-h-52 overflow-y-auto font-mono text-[11px]">
-            {(patterns?.stats ?? []).slice(0, 14).map((p) => (
-              <div key={`${p.symbol}-${p.statKey}`} className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-1">
+            {(patterns?.stats ?? []).slice(0, 14).map((p, idx) => (
+              <div
+                key={`${p.account ?? 'sys'}-${p.symbol}-${p.bucket}-${p.statKey}-${idx}`}
+                className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-1"
+              >
                 <span className="text-slate-600 dark:text-slate-300 truncate">
                   {p.symbol} {p.statKey}
                 </span>

@@ -244,6 +244,45 @@ export interface MarketCandidateRank {
   selected: boolean;
 }
 
+export type SystemLogLevel = 'INFO' | 'SIGNAL' | 'SKIP' | 'EXECUTION' | 'SETTLEMENT' | 'WARN' | 'ERROR';
+
+export interface SystemLogEntry {
+  id: string;
+  timestamp: number;
+  windowId: number;
+  elapsedSec: number;
+  level: SystemLogLevel;
+  category: string;
+  symbol?: string;
+  summary: string;
+  details?: string;
+}
+
+export interface EnvStatusItem {
+  key: string;
+  group: string;
+  required: boolean;
+  configured: boolean;
+  postgresActive?: boolean;
+  source: string;
+  importedDefault?: string;
+  importableFromGithub: boolean;
+  note: string;
+}
+
+export interface EnvStatusResponse {
+  runtime: string;
+  storageMode: string;
+  postgresActive: boolean;
+  githubRepo: string;
+  renderBackendUrl: string;
+  wsOrigin: string;
+  envExampleCount: number;
+  brain: BrainDiagnostics;
+  items: EnvStatusItem[];
+  timestamp: string;
+}
+
 export interface WarRoomStateSnapshot {
   running: boolean;
   autoTradeMarkets: string[];
@@ -270,6 +309,7 @@ export interface WarRoomStateSnapshot {
   latestVotes: AgentVote[];
   marketRankings: MarketCandidateRank[];
   debateLog: DebateMessage[];
+  systemLogs?: SystemLogEntry[];
   tradesInCurrentWindow: number;
   openPositions?: number;
   learningAgent?: LearningAgentSnapshot;

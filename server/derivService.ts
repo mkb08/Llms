@@ -1142,7 +1142,7 @@ export class DerivSessionBridge {
                 underlying_symbol: params.symbol,
                 barrier: cell.barrier,
               },
-              2500
+              4000
             );
             const p = res.proposal as Record<string, unknown>;
             const ask = Number(p.ask_price);
@@ -1193,7 +1193,7 @@ export class DerivSessionBridge {
   ): Promise<Record<string, unknown>> {
     // Allow up to 1.5% positive slippage on max_price so micro-tick ask movements don't reject valid instant fills
     const guardedMaxPrice = Number((maxPrice * 1.015).toFixed(2));
-    const res = await this.request({ buy: proposalId, price: guardedMaxPrice }, 4500);
+    const res = await this.request({ buy: proposalId, price: guardedMaxPrice }, 10000);
     const bought = res.buy as Record<string, unknown>;
     const cid = Number(bought.contract_id);
     if (!Number.isNaN(cid) && cid > 0) {

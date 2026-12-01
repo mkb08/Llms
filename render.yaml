@@ -11,9 +11,19 @@ services:
         value: 10000
       - key: DERIV_APP_ID
         value: "1089"
+      - key: APP_URL
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: GEMINI_API_KEY
         sync: false
-      - key: APP_URL
+      - key: GEMINI_API_KEYS
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: NVIDIA_NIM_API_KEY
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: VITE_BACKEND_WS_URL
         sync: false

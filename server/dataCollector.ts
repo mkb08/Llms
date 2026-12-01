@@ -76,8 +76,16 @@ export class SyndicateDataCollector {
   }
 
   private initializeSqlite(): void {
+    try {
+      this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
+    } catch {
+      try {
+        this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = DELETE;');
+      } catch {
+        // Proceed with default journal mode
+      }
+    }
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
 
       CREATE TABLE IF NOT EXISTS windows (
         window_id INTEGER NOT NULL,

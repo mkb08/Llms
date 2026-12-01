@@ -289,16 +289,32 @@ export class PatternLab {
   } {
     this.init();
     const scope = sqliteScope();
+    const activeAcct = currentAccount();
     const rows = DATA_COLLECTOR.getDb()
-      .prepare(`SELECT * FROM pattern_stats WHERE 1 = 1${scope.sql} ORDER BY updated_at DESC LIMIT 40`)
-      .all(...scope.params) as Record<string, unknown>[];
-    const verdicts: Record<string, number> = {};
+      .prepare(
+        `SELECT * FROM pattern_stats WHERE 1 = 1${scope.sql}
+         ORDER BY CASE WHEN account = ? THEN 0 ELSE 1 END ASC, updated_at DESC`
+      )
+      .all(...scope.params, activeAcct) as Record<string, unknown>[];
+
+    const dedupedMap = new Map<string, Record<string, unknown>>();
     for (const r of rows) {
+      const k = `${String(r.symbol)}|${String(r.bucket)}|${String(r.stat_key)}`;
+      if (!dedupedMap.has(k)) {
+        dedupedMap.set(k, r);
+      }
+    }
+    const uniqueRows = Array.from(dedupedMap.values())
+      .sort((a, b) => Number(b.updated_at) - Number(a.updated_at))
+      .slice(0, 40);
+
+    const verdicts: Record<string, number> = {};
+    for (const r of uniqueRows) {
       const v = String(r.verdict);
       verdicts[v] = (verdicts[v] ?? 0) + 1;
     }
     return {
-      stats: rows.map((r) => ({
+      stats: uniqueRows.map((r) => ({
         account: String(r.account),
         symbol: String(r.symbol),
         bucket: String(r.bucket),
