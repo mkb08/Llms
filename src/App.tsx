@@ -5,8 +5,7 @@ import {
   DerivSessionSnapshot,
   TickFrame,
   WarRoomStateSnapshot,
-  WorkspaceTab,
-} from './types/syndicate';
+  WorkspaceTab, AccountMemorySummary } from './types/syndicate';
 
 const WarRoomSection = lazy(() =>
   import('./components/WarRoomSection').then((m) => ({ default: m.WarRoomSection }))
@@ -68,6 +67,7 @@ export default function App() {
     setLiveTicks({});
   }, [setSessionId]);
   const [snapshot, setSnapshot] = useState<DerivSessionSnapshot | null>(null);
+  const [memory, setMemory] = useState<AccountMemorySummary | null>(null);
   const [liveWarRoomState, setLiveWarRoomState] = useState<WarRoomStateSnapshot | null>(null);
   const [liveTicks, setLiveTicks] = useState<Record<string, TickFrame>>({});
   const [wsConnected, setWsConnected] = useState(false);
@@ -108,15 +108,39 @@ export default function App() {
           body: JSON.stringify({ code: oauthCode }),
         });
         if (res.ok) {
-          const data = (await res.json()) as { sessionId: string; snapshot: DerivSessionSnapshot };
+          const data = (await res.json()) as {
+            sessionId: string;
+            snapshot: DerivSessionSnapshot;
+            memory?: AccountMemorySummary | null;
+          };
           setOauthError(null);
           setSessionId(data.sessionId);
           setSnapshot(data.snapshot);
+          if (data.memory) setMemory(data.memory);
           setActiveTab('deriv');
         }
       })();
     }
   }, []);
+
+  // Per-account memory: restored server-side on login; the summary is re-fetched on
+  // every session (re)connect so a browser refresh shows what was loaded back.
+  const refreshMemory = useCallback(async (sid: string | null) => {
+    if (!sid) {
+      setMemory(null);
+      return;
+    }
+    try {
+      const res = await fetch('/api/learning/memory', { headers: { Authorization: `Bearer ${sid}` } });
+      if (res.ok) setMemory((await res.json()) as AccountMemorySummary);
+    } catch {
+      // Transient: the next snapshot poll retries.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMemory(sessionId);
+  }, [sessionId, refreshMemory]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -138,6 +162,9 @@ export default function App() {
         setSessionId(String(event.data.sessionId));
         if (event.data.snapshot) {
           setSnapshot(event.data.snapshot as DerivSessionSnapshot);
+        }
+        if (event.data.memory) {
+          setMemory(event.data.memory as AccountMemorySummary);
         }
         setActiveTab('deriv');
       } else if (event.data?.type === 'DERIV_OAUTH_ERROR' && event.data.error) {
@@ -440,6 +467,8 @@ export default function App() {
 
           {activeTab === 'deriv' && (
             <DerivBridgeSection
+              memory={memory}
+              onMemoryUpdate={setMemory}
               sessionId={sessionId}
               snapshot={snapshot}
               oauthError={oauthError}

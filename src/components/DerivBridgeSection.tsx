@@ -8,6 +8,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import {
+  AccountMemorySummary,
   DerivSessionSnapshot,
   NotouchContractSpec,
   ProposalQuote,
@@ -17,17 +18,23 @@ interface DerivBridgeSectionProps {
   sessionId: string | null;
   snapshot: DerivSessionSnapshot | null;
   oauthError?: string | null;
+  memory?: AccountMemorySummary | null;
   onAuthenticated: (sessionId: string, snapshot: DerivSessionSnapshot) => void;
   onSnapshotUpdate: (snapshot: DerivSessionSnapshot) => void;
+  onMemoryUpdate?: (memory: AccountMemorySummary | null) => void;
 }
 
 export function DerivBridgeSection({
   sessionId,
   snapshot,
   oauthError,
+  memory,
   onAuthenticated,
   onSnapshotUpdate,
+  onMemoryUpdate,
 }: DerivBridgeSectionProps) {
+  const [backfillBusy, setBackfillBusy] = useState(false);
+  const [backfillMsg, setBackfillMsg] = useState<string | null>(null);
   const [appId, setAppId] = useState('');
   const [oauthScope, setOauthScope] = useState('trade');
   const [fallbackInput, setFallbackInput] = useState('');
@@ -108,17 +115,52 @@ export function DerivBridgeSection({
       const data = (await res.json()) as {
         sessionId?: string;
         snapshot?: DerivSessionSnapshot;
+        memory?: AccountMemorySummary;
         error?: string;
       };
       if (!res.ok || !data.sessionId || !data.snapshot) {
         throw new Error(data.error || 'Fallback authentication failed.');
       }
       setFallbackInput('');
+      onMemoryUpdate?.(data.memory ?? null);
       onAuthenticated(data.sessionId, data.snapshot);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Fallback error.');
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const handleBackfillHistory = async () => {
+    if (!sessionId) return;
+    setBackfillBusy(true);
+    setBackfillMsg(null);
+    try {
+      const res = await fetch('/api/learning/memory/backfill', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sessionId}` },
+      });
+      const data = (await res.json()) as {
+        imported?: number;
+        claimed?: number;
+        skipped?: number;
+        scanned?: number;
+        status?: string;
+        memory?: AccountMemorySummary;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Backfill failed.');
+      onMemoryUpdate?.(data.memory ?? null);
+      const total = data.imported ?? 0;
+      setBackfillMsg(
+        `Deriv trade history reconciled: ${total} contract${total === 1 ? '' : 's'} saved to this account${
+          data.claimed ? ` (${data.claimed} pre-existing record${data.claimed === 1 ? '' : 's'} attributed)` : ''
+        }, ${data.skipped ?? 0} already saved${data.scanned ? ` · ${data.scanned} scanned` : ''}.`
+      );
+    } catch (err) {
+      setBackfillMsg(err instanceof Error ? err.message : 'Backfill failed.');
+    } finally {
+      setBackfillBusy(false);
     }
   };
 
@@ -135,10 +177,15 @@ export function DerivBridgeSection({
         },
         body: JSON.stringify({ loginid }),
       });
-      const data = (await res.json()) as { snapshot?: DerivSessionSnapshot; error?: string };
+      const data = (await res.json()) as {
+        snapshot?: DerivSessionSnapshot;
+        memory?: AccountMemorySummary;
+        error?: string;
+      };
       if (!res.ok || !data.snapshot) {
         throw new Error(data.error || 'Account switch failed.');
       }
+      onMemoryUpdate?.(data.memory ?? null);
       onSnapshotUpdate(data.snapshot);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Failed to switch account.');
@@ -382,6 +429,51 @@ export function DerivBridgeSection({
                 : 'Not yet authenticated · Sign in above to discover CR/MF Real and VRTC Demo accounts'}
             </p>
           </div>
+          {memory && (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-4 py-3 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    Account memory · {memory.account}
+                    <span className="ml-2 rounded bg-slate-200 dark:bg-slate-700 px-1.5 py-0.5 text-[11px] uppercase tracking-wide text-slate-700 dark:text-slate-200">
+                      {memory.accountType}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                    {memory.durable
+                      ? 'Saved to cloud database — restores on every login.'
+                      : 'Local cache only (no cloud database configured).'}
+                    {memory.inheritsSystemMemory ? ' Inherits shared system knowledge.' : ''}
+                    {memory.lastRestoredAt
+                      ? ` Cloud restore ${new Date(memory.lastRestoredAt).toLocaleTimeString()} (${memory.lastRestoreRows} rows).`
+                      : memory.lastSeenAt
+                        ? ` Last sign-in ${new Date(memory.lastSeenAt).toLocaleTimeString()}.`
+                        : ''}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
+                    {Object.entries(memory.counts ?? {})
+                      .filter(([, v]) => typeof v === 'number' && v > 0)
+                      .slice(0, 10)
+                      .map(([k, v]) => (
+                        <span key={k}>
+                          <span className="font-medium text-slate-800 dark:text-slate-200">{v}</span> {k.replace(/_/g, ' ')}
+                        </span>
+                      ))}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleBackfillHistory()}
+                  disabled={backfillBusy || !snapshot?.activeLoginid}
+                  className="rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {backfillBusy ? 'Reconciling…' : 'Import Deriv trade history'}
+                </button>
+              </div>
+              {backfillMsg && <div className="mt-2 text-xs text-slate-600 dark:text-slate-400">{backfillMsg}</div>}
+            </div>
+          )}
+
           {snapshot?.activeAccount && (
             <div className="text-right">
               <div className="text-xs text-slate-500 dark:text-slate-400">

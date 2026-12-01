@@ -1,6 +1,7 @@
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { PAYOUT_MODEL } from './shadowBroker.ts';
 import { RECON_TRACKER, getChronometerState } from './windowMatrix.ts';
+import { SYSTEM_SCOPE, currentAccount, sqliteScope, writeAccount } from './accountScope.ts';
 
 /**
  * Way 5 — Offline/online RL timing policy.
@@ -51,22 +52,30 @@ export function rlStateKey(volRatio: number, elapsed: number, hurst: number): st
 
 export class RlPolicy {
   private initialized = false;
+  /** `${account}:${stateKey}` → action → { q, visits } (own rows + inherited system rows). */
   private cache = new Map<string, Map<string, { q: number; visits: number }>>();
 
   public init(): void {
     if (this.initialized) return;
     DATA_COLLECTOR.getDb().exec(`
       CREATE TABLE IF NOT EXISTS rl_q (
+        account TEXT NOT NULL DEFAULT '__system__',
         state_key TEXT NOT NULL,
         action_key TEXT NOT NULL,
         q REAL NOT NULL,
         visits INTEGER NOT NULL,
         updated_at REAL NOT NULL,
-        PRIMARY KEY (state_key, action_key)
+        PRIMARY KEY (account, state_key, action_key)
       );
     `);
-    this.loadCache();
     this.initialized = true;
+    // A pre-migration database has no account column yet; the migration runs
+    // before any learning happens and reload() is called right after it.
+    try {
+      this.loadCache();
+    } catch {
+      this.cache.clear();
+    }
   }
 
   public async initPostgres(): Promise<void> {
@@ -74,50 +83,75 @@ export class RlPolicy {
     if (!pool) return;
     await pool.query(`
       CREATE TABLE IF NOT EXISTS rl_q (
+        account TEXT NOT NULL DEFAULT '__system__',
         state_key TEXT NOT NULL,
         action_key TEXT NOT NULL,
         q DOUBLE PRECISION NOT NULL,
         visits INTEGER NOT NULL,
         updated_at DOUBLE PRECISION NOT NULL,
-        PRIMARY KEY (state_key, action_key)
+        PRIMARY KEY (account, state_key, action_key)
       );
     `);
   }
 
+  /** Reload the Q-table rows readable by the current scope (after a restore). */
+  public reload(): void {
+    this.init();
+    try {
+      this.loadCache();
+    } catch {
+      this.cache.clear();
+    }
+  }
+
   private loadCache(): void {
-    this.cache.clear();
-    const rows = DATA_COLLECTOR.getDb().prepare('SELECT state_key, action_key, q, visits FROM rl_q').all() as {
+    const scope = sqliteScope();
+    const rows = DATA_COLLECTOR.getDb()
+      .prepare(`SELECT account, state_key, action_key, q, visits FROM rl_q WHERE 1 = 1${scope.sql}`)
+      .all(...scope.params) as {
+      account: string;
       state_key: string;
       action_key: string;
       q: number;
       visits: number;
     }[];
     for (const r of rows) {
-      this.getState(r.state_key).set(r.action_key, { q: Number(r.q), visits: Number(r.visits) });
+      this.exactState(r.account, r.state_key).set(r.action_key, { q: Number(r.q), visits: Number(r.visits) });
     }
   }
 
-  private getState(stateKey: string): Map<string, { q: number; visits: number }> {
-    let m = this.cache.get(stateKey);
+  private exactState(account: string, stateKey: string): Map<string, { q: number; visits: number }> {
+    const key = `${account}:${stateKey}`;
+    let m = this.cache.get(key);
     if (!m) {
       m = new Map();
-      this.cache.set(stateKey, m);
+      this.cache.set(key, m);
     }
     return m;
   }
 
+  /** The account's own state row, falling back to the inherited system row. */
+  private getState(stateKey: string): Map<string, { q: number; visits: number }> {
+    const own = currentAccount();
+    const mine = this.cache.get(`${own}:${stateKey}`);
+    if (mine && mine.size > 0) return mine;
+    return this.exactState(SYSTEM_SCOPE, stateKey);
+  }
+
   private save(stateKey: string, actionKey: string, q: number, visits: number): void {
     const now = Date.now() / 1000;
+    const account = writeAccount();
+    this.exactState(account, stateKey).set(actionKey, { q, visits });
     DATA_COLLECTOR.getDb()
       .prepare(
-        `INSERT INTO rl_q (state_key, action_key, q, visits, updated_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(state_key, action_key) DO UPDATE SET q = excluded.q, visits = excluded.visits, updated_at = excluded.updated_at`
+        `INSERT INTO rl_q (account, state_key, action_key, q, visits, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account, state_key, action_key) DO UPDATE SET q = excluded.q, visits = excluded.visits, updated_at = excluded.updated_at`
       )
-      .run(stateKey, actionKey, q, visits, now);
+      .run(account, stateKey, actionKey, q, visits, now);
     DATA_COLLECTOR.mirrorWrite(
-      `INSERT INTO rl_q (state_key, action_key, q, visits, updated_at) VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (state_key, action_key) DO UPDATE SET q = EXCLUDED.q, visits = EXCLUDED.visits, updated_at = EXCLUDED.updated_at`,
-      [stateKey, actionKey, q, visits, now]
+      `INSERT INTO rl_q (account, state_key, action_key, q, visits, updated_at) VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (account, state_key, action_key) DO UPDATE SET q = EXCLUDED.q, visits = EXCLUDED.visits, updated_at = EXCLUDED.updated_at`,
+      [account, stateKey, actionKey, q, visits, now]
     );
   }
 
@@ -172,14 +206,14 @@ export class RlPolicy {
           const actionKey = `${band.id}|${direction}`;
           const current = this.getState(stateKey).get(actionKey) ?? { q: 0, visits: 0 };
           const q = current.q + alpha * (reward - current.q);
-          this.getState(stateKey).set(actionKey, { q, visits: current.visits + 1 });
+          this.exactState(writeAccount(), stateKey).set(actionKey, { q, visits: current.visits + 1 });
           this.save(stateKey, actionKey, Number(q.toFixed(6)), current.visits + 1);
           updates += 1;
         }
       }
       // Skip/wait baseline
       const wait = this.getState(stateKey).get('WAIT') ?? { q: 0, visits: 0 };
-      this.getState(stateKey).set('WAIT', { q: 0, visits: wait.visits + 1 });
+      this.exactState(writeAccount(), stateKey).set('WAIT', { q: 0, visits: wait.visits + 1 });
       this.save(stateKey, 'WAIT', 0, wait.visits + 1);
     }
     return updates;
@@ -212,15 +246,17 @@ export class RlPolicy {
     };
   }
 
-  public getSummary(): { states: number; actions: number; top: { state: string; action: string; q: number; visits: number }[] } {
+  public getSummary(): { account: string; states: number; actions: number; top: { state: string; action: string; q: number; visits: number }[] } {
     this.init();
+    const scope = sqliteScope();
     const rows = DATA_COLLECTOR.getDb()
-      .prepare('SELECT state_key, action_key, q, visits FROM rl_q ORDER BY q DESC LIMIT 12')
-      .all() as { state_key: string; action_key: string; q: number; visits: number }[];
+      .prepare(`SELECT state_key, action_key, q, visits FROM rl_q WHERE 1 = 1${scope.sql} ORDER BY q DESC LIMIT 12`)
+      .all(...scope.params) as { state_key: string; action_key: string; q: number; visits: number }[];
     const counts = DATA_COLLECTOR.getDb()
-      .prepare('SELECT COUNT(DISTINCT state_key) AS s, COUNT(*) AS a FROM rl_q')
-      .get() as { s: number; a: number };
+      .prepare(`SELECT COUNT(DISTINCT state_key) AS s, COUNT(*) AS a FROM rl_q WHERE 1 = 1${scope.sql}`)
+      .get(...scope.params) as { s: number; a: number };
     return {
+      account: currentAccount(),
       states: Number(counts.s),
       actions: Number(counts.a),
       top: rows.map((r) => ({ state: r.state_key, action: r.action_key, q: Number(r.q), visits: Number(r.visits) })),

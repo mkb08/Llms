@@ -1,14 +1,17 @@
 import { learningMarketFilter } from './marketPolicy.ts';
 import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
+import { SYSTEM_SCOPE, isValidLoginid, runWithAccount, sqliteScope, writeAccount } from './accountScope.ts';
 
 /**
- * Way 1 — Event-sourced trade ledger.
+ * Way 1 — Event-sourced trade ledger, scoped per Deriv account.
  *
  * Every contract the system ever decides on or executes (live on Deriv or paper
  * in the background lab) is stored here with its complete decision context, a
- * state-machine event trail, and its settlement. The ledger is the single source
- * of truth the learning agent trains on.
+ * state-machine event trail, and its settlement. Rows carry the `account` scope
+ * (loginid of the signed-in Deriv account, or the shared `__system__` scope for
+ * unattended lab work), so every account keeps its own complete history while
+ * still inheriting everything the system learnt while nobody was signed in.
  */
 
 export type TradeMode = 'live' | 'shadow';
@@ -51,6 +54,7 @@ export interface TradeContext {
 
 export interface TradeRecordInput {
   mode: TradeMode;
+  /** Deriv loginid this trade belongs to. Defaults to the active scope. */
   account?: string | null;
   contractId?: string | null;
   symbol: string;
@@ -78,8 +82,30 @@ export interface TradeRecordInput {
   entryElapsedSec?: number | null;
 }
 
+/** A contract that was executed on Deriv outside the app's execution loop. */
+export interface ExternalSettlementInput {
+  mode: TradeMode;
+  contractId: string;
+  account?: string | null;
+  symbol?: string | null;
+  direction?: string | null;
+  barrier?: string | null;
+  durationSec?: number | null;
+  buyPrice?: number | null;
+  sellPrice: number;
+  profit: number;
+  payout?: number | null;
+  source: string;
+  longcode?: string | null;
+  shortcode?: string | null;
+  purchaseTime?: number | null;
+  closedAt?: number;
+  context?: Record<string, unknown>;
+}
+
 export interface TradeRow extends Record<string, unknown> {
   id: string;
+  account: string | null;
   mode: TradeMode;
   symbol: string;
   status: TradeStatus;
@@ -97,6 +123,11 @@ export function computeOutcome(profit: number): TradeOutcome {
   return profit >= 0 ? 'win' : 'loss';
 }
 
+/** Scope a trade is written under: explicit loginid wins, otherwise the active scope. */
+function scopeFor(account?: string | null): string {
+  return isValidLoginid(account) ? account.trim() : writeAccount();
+}
+
 export class TradeLedger {
   private initialized = false;
 
@@ -110,7 +141,7 @@ export class TradeLedger {
       CREATE TABLE IF NOT EXISTS trades (
         id TEXT PRIMARY KEY,
         mode TEXT NOT NULL,
-        account TEXT,
+        account TEXT NOT NULL DEFAULT '__system__',
         contract_id TEXT,
         symbol TEXT NOT NULL,
         direction TEXT,
@@ -152,7 +183,8 @@ export class TradeLedger {
       CREATE INDEX IF NOT EXISTS idx_trades_status ON trades (status, created_at);
       CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades (symbol, created_at);
       CREATE INDEX IF NOT EXISTS idx_trades_mode ON trades (mode, created_at);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_contract ON trades (mode, contract_id);
+      CREATE INDEX IF NOT EXISTS idx_trades_account ON trades (account, created_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_contract ON trades (account, mode, contract_id);
 
       CREATE TABLE IF NOT EXISTS trade_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,7 +206,7 @@ export class TradeLedger {
       CREATE TABLE IF NOT EXISTS trades (
         id TEXT PRIMARY KEY,
         mode TEXT NOT NULL,
-        account TEXT,
+        account TEXT NOT NULL DEFAULT '__system__',
         contract_id TEXT,
         symbol TEXT NOT NULL,
         direction TEXT,
@@ -215,7 +247,8 @@ export class TradeLedger {
       );
       CREATE INDEX IF NOT EXISTS idx_trades_status ON trades (status, created_at);
       CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades (symbol, created_at);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_contract ON trades (mode, contract_id);
+      CREATE INDEX IF NOT EXISTS idx_trades_account ON trades (account, created_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_contract ON trades (account, mode, contract_id);
 
       CREATE TABLE IF NOT EXISTS trade_events (
         id BIGSERIAL PRIMARY KEY,
@@ -233,7 +266,7 @@ export class TradeLedger {
     const placeholders = cols.map((_, i) => `$${i + 1}`).join(', ');
     const updates = cols
       .filter((c) => c !== 'id')
-      .map((c, i) => `${c} = $${cols.indexOf(c) + 1}`)
+      .map((c) => `${c} = $${cols.indexOf(c) + 1}`)
       .join(', ');
     DATA_COLLECTOR.mirrorWrite(
       `INSERT INTO trades (${cols.join(', ')}) VALUES (${placeholders})
@@ -259,10 +292,11 @@ export class TradeLedger {
     const id = newId();
     const createdAt = nowSec();
     const ctx = input.context ?? {};
+    const account = scopeFor(input.account);
     const row = {
       id,
       mode: input.mode,
-      account: input.account ?? null,
+      account,
       contract_id: input.contractId ?? null,
       symbol: input.symbol,
       direction: input.direction ?? null,
@@ -310,6 +344,7 @@ export class TradeLedger {
     this.mirrorTrade(row);
     this.logEvent(id, input.status === 'blocked' ? 'BLOCKED' : 'DECIDED', {
       mode: input.mode,
+      account,
       contractId: input.contractId ?? null,
       councilVerdict: input.councilVerdict ?? null,
       learningVerdict: ctx.agent?.verdict ?? null,
@@ -329,21 +364,37 @@ export class TradeLedger {
     this.logEvent(id, 'BOUGHT', { contractId });
   }
 
-  public findByContract(mode: TradeMode, contractId: string): TradeRow | null {
+  /**
+   * Find a trade by its contract id. Contract ids are only unique per Deriv
+   * account, so the lookup is restricted to the readable scope (or to the given
+   * account when the caller knows it, e.g. a recovered paper contract).
+   */
+  public findByContract(mode: TradeMode, contractId: string, account?: string | null): TradeRow | null {
     this.init();
-    const row = this.db
-      .prepare('SELECT * FROM trades WHERE mode = ? AND contract_id = ?')
-      .get(mode, contractId) as TradeRow | undefined;
+    const row = isValidLoginid(account)
+      ? (this.db
+          .prepare('SELECT * FROM trades WHERE mode = ? AND contract_id = ? AND account = ?')
+          .get(mode, contractId, account.trim()) as TradeRow | undefined)
+      : (() => {
+          const scope = sqliteScope();
+          return this.db
+            .prepare(`SELECT * FROM trades WHERE mode = ? AND contract_id = ?${scope.sql} ORDER BY (account = ?) DESC LIMIT 1`)
+            .get(mode, contractId, ...scope.params, writeAccount()) as TradeRow | undefined;
+        })();
     return row ?? null;
   }
 
   /**
    * Close a trade exactly once. Returns the closed row (null when it was already
-   * closed, which keeps the learning pipeline idempotent).
+   * closed, which keeps the learning pipeline idempotent). When the contract is
+   * unknown to the ledger (manual trade on Deriv, recovered history) it is
+   * imported as an external settlement so it is still learned from.
    */
   public close(input: {
     mode: TradeMode;
     contractId: string;
+    account?: string | null;
+    symbol?: string | null;
     buyPrice?: number | null;
     sellPrice: number;
     profit: number;
@@ -351,7 +402,7 @@ export class TradeLedger {
     closedAt?: number;
   }): TradeRow | null {
     this.init();
-    const existing = this.findByContract(input.mode, input.contractId);
+    const existing = this.findByContract(input.mode, input.contractId, input.account);
     if (!existing) {
       return this.insertExternalSettlement(input);
     }
@@ -383,41 +434,41 @@ export class TradeLedger {
     return this.getById(existing.id);
   }
 
-  /** Contracts executed outside the app (manual Deriv trades) still get a row. */
-  private insertExternalSettlement(input: {
-    mode: TradeMode;
-    contractId: string;
-    buyPrice?: number | null;
-    sellPrice: number;
-    profit: number;
-    source: string;
-    closedAt?: number;
-  }): TradeRow | null {
+  /**
+   * Contracts executed outside the app (manual Deriv trades, imported account
+   * history) still get a ledger row tagged with the account that made them.
+   * Idempotent on (account, mode, contract_id): a contract is imported once.
+   */
+  public insertExternalSettlement(input: ExternalSettlementInput): TradeRow | null {
+    this.init();
     const id = newId();
     const closedAt = input.closedAt ?? nowSec();
     const outcome = computeOutcome(input.profit);
-    const stake = Number(input.buyPrice ?? 0) || Math.max(0.35, Number(input.sellPrice ?? 0) - input.profit);
+    const account = scopeFor(input.account);
+    const buy = input.buyPrice && input.buyPrice > 0 ? input.buyPrice : null;
+    const stake = buy ?? Math.max(0.35, Number(input.sellPrice ?? 0) - input.profit);
+    const symbol = (input.symbol ?? '').trim() || 'UNKNOWN';
     const row = {
       id,
       mode: input.mode,
-      account: null,
+      account,
       contract_id: input.contractId,
-      symbol: 'UNKNOWN',
-      direction: null,
-      barrier: null,
+      symbol,
+      direction: input.direction ?? null,
+      barrier: input.barrier ?? null,
       barrier_level: null,
-      duration_sec: null,
+      duration_sec: input.durationSec ?? null,
       stake,
-      ask: input.buyPrice ?? null,
-      payout: null,
-      yield_pct: null,
+      ask: buy,
+      payout: input.payout ?? (buy !== null ? Number((buy + input.profit).toFixed(2)) : null),
+      yield_pct: buy ? Number(((input.profit / buy) * 100).toFixed(2)) : null,
       break_even: null,
       fpt_prob: null,
       posterior_prob: null,
       blended_prob: null,
       ev: null,
       kelly: null,
-      council_verdict: null,
+      council_verdict: 'DERIV_MANUAL_OR_EXTERNAL',
       council_approvals: null,
       council_vetoes: null,
       learning_verdict: null,
@@ -427,25 +478,88 @@ export class TradeLedger {
       arm_key: null,
       window_id: null,
       entry_elapsed: null,
-      context_json: JSON.stringify({ external: true, note: 'Settled on Deriv outside the app' }),
+      context_json: JSON.stringify({
+        external: true,
+        note: 'Settled on Deriv outside the app execution loop',
+        longcode: input.longcode ?? null,
+        shortcode: input.shortcode ?? null,
+        purchaseTime: input.purchaseTime ?? null,
+        ...(input.context ?? {}),
+      }),
       status: 'closed',
       outcome,
-      buy_price: input.buyPrice ?? null,
+      buy_price: buy,
       sell_price: input.sellPrice,
       profit: input.profit,
       settlement_source: input.source,
-      opened_at: null,
+      opened_at: input.purchaseTime ?? null,
       closed_at: closedAt,
       learned_at: null,
       created_at: closedAt,
     };
     const cols = Object.keys(row);
-    this.db
+    const result = this.db
       .prepare(`INSERT OR IGNORE INTO trades (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
-      .run(...(Object.values(row) as (string | number | null)[]));
+      .run(...(Object.values(row) as (string | number | null)[])) as { changes?: number | bigint };
+    if (Number(result.changes ?? 0) === 0) {
+      // Already saved (and therefore already learned or queued): nothing new.
+      return null;
+    }
     this.mirrorTrade(row);
-    this.logEvent(id, 'EXTERNAL_SETTLEMENT', { contractId: input.contractId });
+    this.logEvent(id, 'EXTERNAL_SETTLEMENT', { contractId: input.contractId, account, source: input.source });
     return this.getById(id);
+  }
+
+  /**
+   * Bulk-import an account's Deriv history (profit table). Runs inside the
+   * account's scope. Returns how many contracts were new. Idempotent: repeated
+   * backfills only add contracts that were not saved yet.
+   */
+  /**
+   * Import settled contracts from an account's Deriv profit table. Idempotent per
+   * `(account, mode, contract_id)`. A contract that was recorded before the
+   * per-account memory existed (so it sits in the shared system scope) is
+   * *claimed* for the account it was really traded on instead of being
+   * duplicated.
+   */
+  public importExternalHistory(
+    rows: ExternalSettlementInput[],
+    account: string
+  ): { imported: number; skipped: number; claimed: number } {
+    if (!isValidLoginid(account)) return { imported: 0, skipped: rows.length, claimed: 0 };
+    return runWithAccount(account, () => {
+      let imported = 0;
+      let skipped = 0;
+      let claimed = 0;
+      const exists = this.db
+        .prepare('SELECT 1 AS one FROM trades WHERE account = ? AND mode = ? AND contract_id = ? LIMIT 1')
+        ;
+      const legacy = this.db
+        .prepare('SELECT id FROM trades WHERE account = ? AND mode = ? AND contract_id = ? LIMIT 1')
+        ;
+      for (const row of rows) {
+        if (!row.contractId) {
+          skipped += 1;
+          continue;
+        }
+        if (exists.get(account, row.mode, row.contractId)) {
+          skipped += 1;
+          continue;
+        }
+        const legacyRow = legacy.get(SYSTEM_SCOPE, row.mode, row.contractId) as { id: string } | undefined;
+        if (legacyRow) {
+          this.db.prepare('UPDATE trades SET account = ? WHERE id = ?').run(account, legacyRow.id);
+          DATA_COLLECTOR.mirrorWrite('UPDATE trades SET account = $1 WHERE id = $2', [account, legacyRow.id]);
+          this.logEvent(legacyRow.id, 'CLAIMED', { account, source: 'deriv-profit-table' });
+          claimed += 1;
+          continue;
+        }
+        const stored = this.insertExternalSettlement({ ...row, account });
+        if (stored) imported += 1;
+        else skipped += 1;
+      }
+      return { imported, skipped, claimed };
+    });
   }
 
   public getById(id: string): TradeRow | null {
@@ -455,8 +569,8 @@ export class TradeLedger {
   }
 
   /**
-   * Paper contracts live in memory; after a restart they cannot settle truthfully,
-   * so they are closed as void (no outcome, nothing learned) rather than guessed.
+   * Safety net after `recoverAfterRestart()`: any shadow row still open (its
+   * paper contract was never persisted) is closed as void — never guessed.
    */
   public abandonStaleShadowTrades(): number {
     this.init();
@@ -475,6 +589,27 @@ export class TradeLedger {
     return Number((result as { changes?: number }).changes ?? 0);
   }
 
+  /** Void one open trade that can no longer be settled truthfully. */
+  public voidOpen(mode: TradeMode, contractId: string, account: string | null, reason: string): boolean {
+    this.init();
+    const existing = this.findByContract(mode, contractId, account);
+    if (!existing || existing.status === 'closed') return false;
+    const now = nowSec();
+    this.db
+      .prepare(
+        `UPDATE trades SET status = 'closed', outcome = 'void', settlement_source = ?, closed_at = ?, learned_at = ?
+         WHERE id = ? AND status != 'closed'`
+      )
+      .run(reason, now, now, existing.id);
+    DATA_COLLECTOR.mirrorWrite(
+      `UPDATE trades SET status = 'closed', outcome = 'void', settlement_source = $1, closed_at = $2, learned_at = $2
+       WHERE id = $3 AND status != 'closed'`,
+      [reason, now, existing.id]
+    );
+    this.logEvent(existing.id, 'VOIDED', { reason });
+    return true;
+  }
+
   public markLearned(id: string): void {
     this.init();
     const at = nowSec();
@@ -483,27 +618,47 @@ export class TradeLedger {
     this.logEvent(id, 'LEARNED', null);
   }
 
+  /** Open shadow trades for one account (used to recover paper contracts after a restart). */
+  public getOpenShadowTrades(account?: string | null): TradeRow[] {
+    this.init();
+    if (isValidLoginid(account)) {
+      return this.db
+        .prepare(`SELECT * FROM trades WHERE mode = 'shadow' AND status = 'open' AND account = ?`)
+        .all(account) as TradeRow[];
+    }
+    return this.db.prepare(`SELECT * FROM trades WHERE mode = 'shadow' AND status = 'open'`).all() as TradeRow[];
+  }
+
   public getRecent(limit = 50, mode?: TradeMode): TradeRow[] {
     this.init();
+    const scope = sqliteScope();
     const rows = mode
-      ? this.db.prepare('SELECT * FROM trades WHERE mode = ? ORDER BY created_at DESC LIMIT ?').all(mode, limit)
-      : this.db.prepare('SELECT * FROM trades ORDER BY created_at DESC LIMIT ?').all(limit);
+      ? this.db
+          .prepare(`SELECT * FROM trades WHERE mode = ?${scope.sql} ORDER BY created_at DESC LIMIT ?`)
+          .all(mode, ...scope.params, limit)
+      : this.db
+          .prepare(`SELECT * FROM trades WHERE 1 = 1${scope.sql} ORDER BY created_at DESC LIMIT ?`)
+          .all(...scope.params, limit);
     return rows as TradeRow[];
   }
 
-  /** Closed trades the learning pipeline has not consumed yet, oldest first. */
+  /**
+   * Closed trades of the *write* scope the learning pipeline has not consumed
+   * yet, oldest first. Each scope learns from its own trades into its own
+   * posteriors, so an account's memory grows without double counting.
+   */
   public getUnlearnedClosed(limit = 200): TradeRow[] {
     const { sql, params } = learningMarketFilter();
     this.init();
     return this.db
       .prepare(
         `SELECT * FROM trades WHERE status = 'closed' AND learned_at IS NULL AND outcome IN ('win', 'loss') ${sql}
-         ORDER BY closed_at ASC LIMIT ?`
+         AND account = ? ORDER BY closed_at ASC LIMIT ?`
       )
-      .all(...params, limit) as TradeRow[];
+      .all(...params, writeAccount(), limit) as TradeRow[];
   }
 
-  public getStats(): {
+  public getStats(account?: string | null): {
     total: number;
     live: number;
     shadow: number;
@@ -517,6 +672,7 @@ export class TradeLedger {
     shadowWinRate: number;
   } {
     this.init();
+    const scope = isValidLoginid(account) ? { sql: ' AND account = ?', params: [account] } : sqliteScope();
     const row = this.db
       .prepare(
         `SELECT
@@ -533,9 +689,9 @@ export class TradeLedger {
           COALESCE(SUM(CASE WHEN mode = 'live' AND outcome = 'win' THEN 1 ELSE 0 END), 0) AS live_wins,
           COALESCE(SUM(CASE WHEN mode = 'shadow' AND outcome IN ('win','loss') THEN 1 ELSE 0 END), 0) AS shadow_settled,
           COALESCE(SUM(CASE WHEN mode = 'shadow' AND outcome = 'win' THEN 1 ELSE 0 END), 0) AS shadow_wins
-        FROM trades`
+        FROM trades WHERE 1 = 1${scope.sql}`
       )
-      .get() as Record<string, number>;
+      .get(...scope.params) as Record<string, number>;
     const num = (v: unknown) => Number(v ?? 0);
     const liveSettled = num(row.live_settled);
     const shadowSettled = num(row.shadow_settled);
@@ -554,19 +710,20 @@ export class TradeLedger {
     };
   }
 
-  /** Per-symbol shadow win rate, used as a prior feature for the learning agent. */
+  /** Per-symbol win rate, used as a prior feature for the learning agent. */
   public getSymbolPrior(
     symbol: string,
     mode: TradeMode = 'shadow',
     excludeTradeId?: string
   ): { winRate: number; samples: number } {
     this.init();
+    const scope = sqliteScope();
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END), 0) AS wins
-         FROM trades WHERE mode = ? AND symbol = ? AND outcome IN ('win','loss') AND id != ?`
+         FROM trades WHERE mode = ? AND symbol = ? AND outcome IN ('win','loss') AND id != ?${scope.sql}`
       )
-      .get(mode, symbol, excludeTradeId ?? '') as { n: number; wins: number };
+      .get(mode, symbol, excludeTradeId ?? '', ...scope.params) as { n: number; wins: number };
     const n = Number(row?.n ?? 0);
     return { winRate: n > 0 ? Number(row.wins) / n : 0.5, samples: n };
   }

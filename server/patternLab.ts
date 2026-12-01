@@ -1,4 +1,5 @@
 import { DATA_COLLECTOR } from './dataCollector.ts';
+import { currentAccount, sqliteScope, writeAccount } from './accountScope.ts';
 
 /**
  * Way 10 — Pattern / digit / sequence intelligence lab (falsification-first).
@@ -11,6 +12,7 @@ import { DATA_COLLECTOR } from './dataCollector.ts';
  */
 
 export interface PatternRow {
+  account?: string;
   symbol: string;
   bucket: string;
   statKey: string;
@@ -64,6 +66,7 @@ export class PatternLab {
     if (this.initialized) return;
     DATA_COLLECTOR.getDb().exec(`
       CREATE TABLE IF NOT EXISTS pattern_stats (
+        account TEXT NOT NULL DEFAULT '__system__',
         symbol TEXT NOT NULL,
         bucket TEXT NOT NULL,
         stat_key TEXT NOT NULL,
@@ -73,7 +76,7 @@ export class PatternLab {
         p_value REAL,
         verdict TEXT NOT NULL,
         updated_at REAL NOT NULL,
-        PRIMARY KEY (symbol, bucket, stat_key)
+        PRIMARY KEY (account, symbol, bucket, stat_key)
       );
     `);
     this.initialized = true;
@@ -84,6 +87,7 @@ export class PatternLab {
     if (!pool) return;
     await pool.query(`
       CREATE TABLE IF NOT EXISTS pattern_stats (
+        account TEXT NOT NULL DEFAULT '__system__',
         symbol TEXT NOT NULL,
         bucket TEXT NOT NULL,
         stat_key TEXT NOT NULL,
@@ -93,17 +97,18 @@ export class PatternLab {
         p_value DOUBLE PRECISION,
         verdict TEXT NOT NULL,
         updated_at DOUBLE PRECISION NOT NULL,
-        PRIMARY KEY (symbol, bucket, stat_key)
+        PRIMARY KEY (account, symbol, bucket, stat_key)
       );
     `);
   }
 
   private save(row: PatternRow): void {
+    const account = writeAccount();
     DATA_COLLECTOR.getDb()
       .prepare(
-        `INSERT INTO pattern_stats (symbol, bucket, stat_key, value, samples, chi_square, p_value, verdict, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(symbol, bucket, stat_key) DO UPDATE SET
+        `INSERT INTO pattern_stats (account, symbol, bucket, stat_key, value, samples, chi_square, p_value, verdict, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account, symbol, bucket, stat_key) DO UPDATE SET
            value = excluded.value,
            samples = excluded.samples,
            chi_square = excluded.chi_square,
@@ -111,19 +116,38 @@ export class PatternLab {
            verdict = excluded.verdict,
            updated_at = excluded.updated_at`
       )
-      .run(row.symbol, row.bucket, row.statKey, row.value, row.samples, row.chiSquare, row.pValue, row.verdict, row.updatedAt);
+      .run(account, row.symbol, row.bucket, row.statKey, row.value, row.samples, row.chiSquare, row.pValue, row.verdict, row.updatedAt);
     DATA_COLLECTOR.mirrorWrite(
-      `INSERT INTO pattern_stats (symbol, bucket, stat_key, value, samples, chi_square, p_value, verdict, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       ON CONFLICT (symbol, bucket, stat_key) DO UPDATE SET
+      `INSERT INTO pattern_stats (account, symbol, bucket, stat_key, value, samples, chi_square, p_value, verdict, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (account, symbol, bucket, stat_key) DO UPDATE SET
          value = EXCLUDED.value,
          samples = EXCLUDED.samples,
          chi_square = EXCLUDED.chi_square,
          p_value = EXCLUDED.p_value,
          verdict = EXCLUDED.verdict,
          updated_at = EXCLUDED.updated_at`,
-      [row.symbol, row.bucket, row.statKey, row.value, row.samples, row.chiSquare, row.pValue, row.verdict, row.updatedAt]
+      [account, row.symbol, row.bucket, row.statKey, row.value, row.samples, row.chiSquare, row.pValue, row.verdict, row.updatedAt]
     );
+  }
+
+  /** Latest measurement for one statistic: the account's own, else the inherited system one. */
+  private readStat(
+    symbol: string,
+    bucket: string,
+    statKey: string
+  ): { value: number; samples: number; verdict: string; p_value: number | null } | null {
+    const scope = sqliteScope();
+    const row = DATA_COLLECTOR.getDb()
+      .prepare(
+        `SELECT value, samples, verdict, p_value FROM pattern_stats
+         WHERE symbol = ? AND bucket = ? AND stat_key = ?${scope.sql}
+         ORDER BY (account = ?) DESC, updated_at DESC LIMIT 1`
+      )
+      .get(symbol, bucket, statKey, ...scope.params, currentAccount()) as
+      | { value: number; samples: number; verdict: string; p_value: number | null }
+      | undefined;
+    return row ?? null;
   }
 
   public analyzeWindow(windowId: number, symbol: string): PatternRow[] {
@@ -239,11 +263,7 @@ export class PatternLab {
   public getPatternScore(symbol: string, direction: 'UPPER' | 'LOWER'): number {
     this.init();
     const range = (stat: string): number => {
-      const row = DATA_COLLECTOR.getDb()
-        .prepare(
-          `SELECT value, samples FROM pattern_stats WHERE symbol = ? AND bucket = 'sequence' AND stat_key = ?`
-        )
-        .get(symbol, stat) as { value: number; samples: number } | undefined;
+      const row = this.readStat(symbol, 'sequence', stat);
       if (!row || Number(row.samples) < 40) return 0.5;
       return Number(row.value);
     };
@@ -256,12 +276,7 @@ export class PatternLab {
   /** Digit "edge" stays 0 unless a candidate survives multiple-testing. */
   public getDigitEdge(symbol: string): number {
     this.init();
-    const row = DATA_COLLECTOR.getDb()
-      .prepare(
-        `SELECT verdict, value, p_value FROM pattern_stats
-         WHERE symbol = ? AND bucket = 'digit' AND stat_key = 'last_digit_uniformity'`
-      )
-      .get(symbol) as { verdict: string; value: number; p_value: number } | undefined;
+    const row = this.readStat(symbol, 'digit', 'last_digit_uniformity');
     if (!row || row.verdict !== 'CANDIDATE') return 0;
     return Number(Math.min(0.25, Number(row.value)).toFixed(4));
   }
@@ -273,9 +288,10 @@ export class PatternLab {
     note: string;
   } {
     this.init();
+    const scope = sqliteScope();
     const rows = DATA_COLLECTOR.getDb()
-      .prepare('SELECT * FROM pattern_stats ORDER BY updated_at DESC LIMIT 40')
-      .all() as Record<string, unknown>[];
+      .prepare(`SELECT * FROM pattern_stats WHERE 1 = 1${scope.sql} ORDER BY updated_at DESC LIMIT 40`)
+      .all(...scope.params) as Record<string, unknown>[];
     const verdicts: Record<string, number> = {};
     for (const r of rows) {
       const v = String(r.verdict);
@@ -283,6 +299,7 @@ export class PatternLab {
     }
     return {
       stats: rows.map((r) => ({
+        account: String(r.account),
         symbol: String(r.symbol),
         bucket: String(r.bucket),
         statKey: String(r.stat_key),

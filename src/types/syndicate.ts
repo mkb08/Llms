@@ -25,6 +25,29 @@ export interface DerivSessionSnapshot {
   serverTs?: number;
 }
 
+/** What the server remembers for the signed-in Deriv account (per-account memory). */
+export interface AccountMemorySummary {
+  account: string;
+  accountType: 'demo' | 'real' | 'system' | 'unknown';
+  label?: string;
+  durable: boolean;
+  storage: string;
+  inheritsSystemMemory: boolean;
+  readableScopes: string[];
+  firstSeenAt: number | null;
+  lastSeenAt: number | null;
+  lastRestoredAt: number | null;
+  lastRestoreRows: number;
+  backfill: {
+    lastAt: number | null;
+    imported: number;
+    scanned: number;
+    status: string | null;
+    inFlight: boolean;
+  };
+  counts: Record<string, number>;
+}
+
 export interface NotouchContractSpec {
   symbol: string;
   displayName: string;

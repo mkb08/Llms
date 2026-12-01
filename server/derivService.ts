@@ -1,5 +1,22 @@
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
+import { runWithAccount } from './accountScope.ts';
+
+/** One settled contract from an account's Deriv profit table (history backfill). */
+export interface DerivProfitRow {
+  contract_id: string | number;
+  buy_price?: number | string;
+  sell_price?: number | string;
+  profit?: number | string;
+  payout?: number | string | null;
+  symbol?: string | null;
+  barrier?: number | string | null;
+  longcode?: string | null;
+  shortcode?: string | null;
+  purchaseTime?: number | null;
+  sellTime?: number | null;
+  durationSec?: number | null;
+}
 
 export interface DerivAccountInternal {
   loginid: string;
@@ -222,14 +239,29 @@ export class DerivSessionBridge {
     };
   }
 
+  /**
+   * Every downstream consumer (war room, tick ingestion → learning labs) runs in
+   * the scope of the account this bridge is authorised for, so whatever they
+   * learn lands in that account's memory.
+   */
   private emit(type: string, data: unknown): void {
+    const account = this.activeLoginid;
     for (const listener of this.listeners) {
       try {
-        listener({ type, data });
+        runWithAccount(account, () => listener({ type, data }));
       } catch {
         // Ignore broken downstream listener
       }
     }
+  }
+
+  /** The Deriv loginid (demo or real) this session is currently authorised for. */
+  public getActiveLoginid(): string | null {
+    return this.activeLoginid;
+  }
+
+  public getAccount(loginid: string): DerivAccountInternal | undefined {
+    return this.accounts.get(loginid);
   }
 
   public getSnapshot(): DerivSessionSnapshot {
@@ -464,6 +496,65 @@ export class DerivSessionBridge {
     } catch {
       // Ignore statement limitation
     }
+  }
+
+  /**
+   * Page through the account's profit table (newest first) so the ledger can
+   * import every contract ever traded on this account — including manual trades
+   * made outside the app. Stops at the first short/failed page.
+   */
+  public async fetchProfitTableHistory(params: { pageSize?: number; maxPages?: number } = {}): Promise<{
+    rows: DerivProfitRow[];
+    pages: number;
+    truncated: boolean;
+  }> {
+    const pageSize = Math.max(10, Math.min(200, params.pageSize ?? 100));
+    const maxPages = Math.max(1, Math.min(100, params.maxPages ?? 25));
+    const rows: DerivProfitRow[] = [];
+    let pages = 0;
+    let truncated = false;
+    for (let page = 0; page < maxPages; page++) {
+      let res: Record<string, unknown>;
+      try {
+        res = await this.request(
+          { profit_table: 1, description: 1, limit: pageSize, offset: page * pageSize },
+          12000
+        );
+      } catch {
+        if (page === 0) throw new Error('Deriv profit table is unavailable for this account.');
+        truncated = true;
+        break;
+      }
+      const pt = (res.profit_table as Record<string, unknown>) || {};
+      const transactions = Array.isArray(pt.transactions) ? (pt.transactions as Record<string, unknown>[]) : [];
+      pages += 1;
+      for (const t of transactions) {
+        const cid = String(t.contract_id ?? '').trim();
+        if (!cid || cid === '0') continue;
+        const purchaseTime = Number(t.purchase_time ?? 0);
+        const sellTime = Number(t.sell_time ?? 0);
+        rows.push({
+          contract_id: cid,
+          buy_price: t.buy_price as number | string | undefined,
+          sell_price: t.sell_price as number | string | undefined,
+          profit: t.profit as number | string | undefined,
+          payout: (t.payout as number | string | null | undefined) ?? null,
+          symbol: symbolFromContractText(t),
+          barrier: (t.barrier as number | string | null | undefined) ?? null,
+          longcode: typeof t.longcode === 'string' ? t.longcode : null,
+          shortcode: typeof t.shortcode === 'string' ? t.shortcode : null,
+          purchaseTime: Number.isFinite(purchaseTime) && purchaseTime > 0 ? purchaseTime : null,
+          sellTime: Number.isFinite(sellTime) && sellTime > 0 ? sellTime : null,
+          durationSec:
+            Number.isFinite(purchaseTime) && Number.isFinite(sellTime) && purchaseTime > 0 && sellTime > purchaseTime
+              ? Math.round(sellTime - purchaseTime)
+              : null,
+        });
+      }
+      if (transactions.length < pageSize) break;
+      if (page === maxPages - 1) truncated = true;
+    }
+    return { rows, pages, truncated };
   }
 
   public async connect(appId?: string): Promise<void> {
@@ -1099,6 +1190,26 @@ export class DerivSessionBridge {
       );
     }
   }
+}
+
+const KNOWN_SYMBOL_RE = /(R_\d{2,5}|\d{1,3}HZ\d{2,5}V|RDBEAR|RDBULL|BOOM_?\d{2,3}|CRASH_?\d{2,3}|JD\d{2,3}|stp[A-Z]{3,10}|OTC_[A-Z0-9]{3,10})/i;
+
+/** Best-effort underlying symbol from a profit-table row (explicit fields → shortcode → longcode). */
+export function symbolFromContractText(row: Record<string, unknown>): string | null {
+  for (const key of ['underlying_symbol', 'symbol', 'underlying', 'market']) {
+    const v = row[key];
+    if (typeof v === 'string' && /^[A-Za-z0-9_.-]{2,32}$/.test(v.trim())) return v.trim();
+  }
+  const shortcode = typeof row.shortcode === 'string' ? row.shortcode : '';
+  if (shortcode) {
+    const tokens = shortcode.split('_').filter(Boolean);
+    for (const token of tokens.slice(1)) {
+      if (KNOWN_SYMBOL_RE.test(token) || /^[A-Za-z0-9-]{3,20}$/.test(token)) return token;
+    }
+  }
+  const longcode = typeof row.longcode === 'string' ? row.longcode : '';
+  const match = longcode.match(KNOWN_SYMBOL_RE);
+  return match ? match[1] : null;
 }
 
 interface PendingOAuthState {

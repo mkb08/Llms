@@ -7,6 +7,7 @@ import { AgentDecision, LEARNING_AGENT } from './learningAgent.ts';
 import { MATRIX_LAB } from './matrixLab.ts';
 import { TRADE_LEDGER } from './tradeLedger.ts';
 import { LEARNING_ORCHESTRATOR } from './learningOrchestrator.ts';
+import { runWithAccount } from './accountScope.ts';
 import { PATTERN_LAB } from './patternLab.ts';
 import {
   DEFAULT_MAX_OPEN_POSITIONS,
@@ -232,7 +233,12 @@ export class WarRoomController {
 
   /** Re-reads saved strict settings (used after cloud DB hydration on server boot). */
   public reloadStrictSettings(): void {
-    this.loadPersistedStrictSettings();
+    runWithAccount(this.scopeAccount(), () => this.loadPersistedStrictSettings());
+  }
+
+  /** The Deriv account this controller trades for (null → shared system scope). */
+  private scopeAccount(): string | null {
+    return this.bridge?.getActiveLoginid() ?? null;
   }
 
   private getStrictSettingsSnapshot(): StrictSettingsSnapshot {
@@ -283,6 +289,10 @@ export class WarRoomController {
   }
 
   public getSnapshot(): WarRoomStateSnapshot {
+    return runWithAccount(this.scopeAccount(), () => this.snapshotScoped());
+  }
+
+  private snapshotScoped(): WarRoomStateSnapshot {
     if (this.settings.mode !== 'STANDBY' && !this.timer) {
       this.startLoop();
     }
@@ -346,6 +356,10 @@ export class WarRoomController {
   }
 
   public updateSettings(next: Partial<WarRoomSettings>): WarRoomStateSnapshot {
+    return runWithAccount(this.scopeAccount(), () => this.updateSettingsScoped(next));
+  }
+
+  private updateSettingsScoped(next: Partial<WarRoomSettings>): WarRoomStateSnapshot {
     const prevSymbol = this.settings.symbol;
     const prevAuto = this.settings.autoSelectMarket;
     const prevMode = this.settings.mode;
@@ -524,12 +538,13 @@ export class WarRoomController {
     const profit = Number.isFinite(rawProfit) ? rawProfit : Number((sell - buy).toFixed(2));
     if (!Number.isFinite(profit)) return;
 
-    let existing = TRADE_LEDGER.findByContract('live', cid);
+    const account = this.bridge?.getActiveLoginid() ?? null;
+    let existing = TRADE_LEDGER.findByContract('live', cid, account);
     if (!existing) {
       const symbol = String(poc.underlying_symbol || poc.underlying || 'UNKNOWN');
       TRADE_LEDGER.recordDecision({
         mode: 'live',
-        account: this.bridge?.getSnapshot().activeLoginid ?? null,
+        account,
         contractId: cid,
         symbol,
         direction: null,
@@ -548,6 +563,8 @@ export class WarRoomController {
     const closed = TRADE_LEDGER.close({
       mode: 'live',
       contractId: cid,
+      account,
+      symbol: String(poc.underlying_symbol || poc.underlying || existing.symbol || null),
       buyPrice: buy > 0 ? buy : null,
       sellPrice: sell,
       profit,
@@ -567,15 +584,18 @@ export class WarRoomController {
     }
   }
 
-  /** Safety net for settlements missed by the POC stream (profit_table sync). */
+  /**
+   * Safety net for settlements missed by the POC stream (profit_table sync).
+   * Contracts the ledger has never seen (manual trades placed on Deriv) are
+   * imported for this account so they are saved and learned from as well.
+   */
   private reconcileClosedContracts(): void {
     if (!this.bridge) return;
+    const account = this.bridge.getActiveLoginid();
     const snap = this.bridge.getSnapshot();
     for (const c of snap.closedContracts) {
       const cid = String(c.contract_id ?? '');
       if (!cid) continue;
-      const existing = TRADE_LEDGER.findByContract('live', cid);
-      if (!existing || existing.status === 'closed') continue;
       const buy = Number(c.buy_price ?? 0);
       const sell = Number(c.sell_price ?? 0);
       const rawProfit = Number(c.profit);
@@ -583,6 +603,8 @@ export class WarRoomController {
       const closed = TRADE_LEDGER.close({
         mode: 'live',
         contractId: cid,
+        account,
+        symbol: typeof c.underlying_symbol === 'string' ? c.underlying_symbol : null,
         buyPrice: buy > 0 ? buy : null,
         sellPrice: sell,
         profit,
@@ -665,6 +687,12 @@ export class WarRoomController {
   }
 
   public async runSingleCycle(forcePreview = false): Promise<WarRoomStateSnapshot> {
+    // The whole cycle (quotes → council → execution → ledger) runs in the
+    // connected account's scope so every row it writes belongs to that account.
+    return runWithAccount(this.scopeAccount(), () => this.runSingleCycleScoped(forcePreview));
+  }
+
+  private async runSingleCycleScoped(forcePreview = false): Promise<WarRoomStateSnapshot> {
     if (this.cycleBusy) return this.getSnapshot();
     this.cycleBusy = true;
     try {

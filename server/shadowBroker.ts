@@ -1,6 +1,8 @@
 import { learningMarketFilter } from './marketPolicy.ts';
 import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
+import { SYSTEM_SCOPE, isValidLoginid, writeAccount } from './accountScope.ts';
+import { TRADE_LEDGER } from './tradeLedger.ts';
 
 /**
  * Way 3 — Digital twin / paper broker.
@@ -25,6 +27,8 @@ export interface PayoutCalibration {
 
 export interface ShadowContract {
   id: string;
+  /** Deriv loginid (or shared system scope) whose memory this paper trade belongs to. */
+  account: string;
   symbol: string;
   direction: 'UPPER' | 'LOWER';
   barrierLevel: number;
@@ -184,17 +188,113 @@ export const PAYOUT_MODEL = new PayoutModel();
 export class PaperBroker {
   private contracts = new Map<string, ShadowContract>();
   private startingBalance = 10_000;
+  private schemaReady = false;
 
-  public getVirtualBalance(): number {
-    let equity = this.startingBalance;
-    for (const c of this.contracts.values()) {
-      equity += c.status === 'open' ? 0 : Number(c.profit ?? 0);
+  /**
+   * Open paper contracts are persisted (scoped per account) so a restart or
+   * redeploy never silently loses them: on boot they are reloaded and settled
+   * against the archived tick stream, or voided only when the truth is gone.
+   */
+  private ensureSchema(): void {
+    if (this.schemaReady) return;
+    DATA_COLLECTOR.getDb().exec(`
+      CREATE TABLE IF NOT EXISTS shadow_contracts (
+        account TEXT NOT NULL DEFAULT '__system__',
+        id TEXT NOT NULL,
+        contract_json TEXT NOT NULL,
+        opened_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        PRIMARY KEY (account, id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_shadow_contracts_expiry ON shadow_contracts (expires_at);
+    `);
+    this.schemaReady = true;
+  }
+
+  public async initPostgres(): Promise<void> {
+    const pool = DATA_COLLECTOR.getPgPoolIfReady();
+    if (!pool) return;
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS shadow_contracts (
+        account TEXT NOT NULL DEFAULT '__system__',
+        id TEXT NOT NULL,
+        contract_json TEXT NOT NULL,
+        opened_at DOUBLE PRECISION NOT NULL,
+        expires_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (account, id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_shadow_contracts_expiry ON shadow_contracts (expires_at);
+    `);
+  }
+
+  private persistOpen(contract: ShadowContract): void {
+    try {
+      this.ensureSchema();
+      DATA_COLLECTOR.getDb()
+        .prepare(
+          `INSERT INTO shadow_contracts (account, id, contract_json, opened_at, expires_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(account, id) DO UPDATE SET contract_json = excluded.contract_json`
+        )
+        .run(contract.account, contract.id, JSON.stringify(contract), contract.openedAt, contract.expiresAt);
+      DATA_COLLECTOR.mirrorWrite(
+        `INSERT INTO shadow_contracts (account, id, contract_json, opened_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (account, id) DO UPDATE SET contract_json = EXCLUDED.contract_json`,
+        [contract.account, contract.id, JSON.stringify(contract), contract.openedAt, contract.expiresAt]
+      );
+    } catch (err) {
+      console.error('[PaperBroker] Failed to persist open paper contract:', err instanceof Error ? err.message : err);
     }
-    return Number(equity.toFixed(2));
+  }
+
+  private forgetPersisted(contract: ShadowContract): void {
+    try {
+      this.ensureSchema();
+      DATA_COLLECTOR.getDb()
+        .prepare('DELETE FROM shadow_contracts WHERE account = ? AND id = ?')
+        .run(contract.account, contract.id);
+      DATA_COLLECTOR.mirrorWrite('DELETE FROM shadow_contracts WHERE account = $1 AND id = $2', [
+        contract.account,
+        contract.id,
+      ]);
+    } catch {
+      // Non-fatal: the row is only a recovery hint.
+    }
+  }
+
+  /** Reload every persisted open paper contract after a restart. */
+  public restorePersisted(): ShadowContract[] {
+    this.ensureSchema();
+    const rows = DATA_COLLECTOR.getDb()
+      .prepare('SELECT contract_json FROM shadow_contracts')
+      .all() as { contract_json: string }[];
+    const restored: ShadowContract[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row.contract_json)) as ShadowContract;
+        if (!parsed || typeof parsed.id !== 'string' || parsed.status !== 'open') continue;
+        parsed.account = isValidLoginid(parsed.account) ? parsed.account : SYSTEM_SCOPE;
+        this.contracts.set(parsed.id, parsed);
+        restored.push(parsed);
+      } catch {
+        // Ignore malformed recovery rows.
+      }
+    }
+    return restored;
+  }
+
+  /** Virtual equity is derived from the scoped ledger so it survives restarts. */
+  public getVirtualBalance(): number {
+    return Number((this.startingBalance + TRADE_LEDGER.getStats().shadowProfit).toFixed(2));
   }
 
   public getOpenContracts(): ShadowContract[] {
     return Array.from(this.contracts.values()).filter((c) => c.status === 'open');
+  }
+
+  public getContract(id: string): ShadowContract | undefined {
+    return this.contracts.get(id);
   }
 
   public open(params: {
@@ -210,11 +310,13 @@ export class PaperBroker {
     entryElapsedSec: number;
     armKey?: string | null;
     nowSec?: number;
+    account?: string | null;
   }): ShadowContract {
     const openedAt = params.nowSec ?? Date.now() / 1000;
     const payout = Number((params.stake * (1 + params.yieldPct)).toFixed(2));
     const contract: ShadowContract = {
       id: `shd_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+      account: isValidLoginid(params.account) ? params.account : writeAccount(),
       symbol: params.symbol,
       direction: params.direction,
       barrierLevel: params.barrierLevel,
@@ -234,20 +336,27 @@ export class PaperBroker {
       closedAt: null,
     };
     this.contracts.set(contract.id, contract);
+    this.persistOpen(contract);
     return contract;
   }
 
   /**
    * Settle one contract against observed ticks. A NOTOUCH contract loses the
    * moment the barrier is touched and wins if it expires untouched.
+   *
+   * `requireTicks` (used for contracts recovered after a restart) refuses to
+   * declare a win when no tick was observed during the contract's life — an
+   * expiry with no evidence is never guessed as a win.
    */
   public settle(
     contract: ShadowContract,
     ticks: { epoch: number; quote: number }[],
-    nowSec = Date.now() / 1000
+    nowSec = Date.now() / 1000,
+    options: { requireTicks?: boolean } = {}
   ): { changed: boolean; contract: ShadowContract } {
     if (contract.status !== 'open') return { changed: false, contract };
     const relevant = ticks.filter((t) => t.epoch >= contract.openedAt && t.epoch <= Math.min(nowSec, contract.expiresAt));
+    if (options.requireTicks && relevant.length === 0) return { changed: false, contract };
     const touched = relevant.some((t) =>
       contract.direction === 'UPPER' ? t.quote >= contract.barrierLevel : t.quote <= contract.barrierLevel
     );
@@ -256,15 +365,26 @@ export class PaperBroker {
       contract.status = 'lost';
       contract.profit = Number((-contract.stake).toFixed(2));
       contract.closedAt = nowSec;
+      this.forgetPersisted(contract);
       return { changed: true, contract };
     }
     if (nowSec >= contract.expiresAt) {
       contract.status = 'won';
       contract.profit = Number((contract.payout - contract.stake).toFixed(2));
       contract.closedAt = nowSec;
+      this.forgetPersisted(contract);
       return { changed: true, contract };
     }
     return { changed: false, contract };
+  }
+
+  /** Drop a contract that can no longer be settled truthfully (also removes its recovery row). */
+  public discard(contract: ShadowContract): void {
+    contract.status = 'lost';
+    contract.profit = 0;
+    contract.closedAt = Date.now() / 1000;
+    this.forgetPersisted(contract);
+    this.contracts.delete(contract.id);
   }
 
   public prune(nowSec = Date.now() / 1000): void {

@@ -1,6 +1,8 @@
 import { canLearnMarket, getMarketPolicy } from './marketPolicy.ts';
 import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
+import { loadMergedArmRows } from './matrixLab.ts';
+import { sqliteScope, writeAccount } from './accountScope.ts';
 
 /**
  * Way 8 — Evolutionary strategy discovery over a declarative strategy DSL.
@@ -38,7 +40,7 @@ export interface StrategyRow {
   updatedAt: number;
 }
 
-interface ArmRow {
+type ArmRow = {
   symbol: string;
   config_json: string;
   cf_trials: number;
@@ -48,7 +50,7 @@ interface ArmRow {
   pnl: number;
   beta_alpha: number;
   beta_beta: number;
-}
+};
 
 function wilsonLowerBound(wins: number, trials: number, z = 1.645): number {
   if (trials <= 0) return 0;
@@ -119,6 +121,7 @@ export class StrategyDiscovery {
     DATA_COLLECTOR.getDb().exec(`
       CREATE TABLE IF NOT EXISTS strategy_genomes (
         id TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
         genome_json TEXT NOT NULL,
         generation INTEGER NOT NULL,
         fitness REAL NOT NULL,
@@ -139,6 +142,7 @@ export class StrategyDiscovery {
     await pool.query(`
       CREATE TABLE IF NOT EXISTS strategy_genomes (
         id TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
         genome_json TEXT NOT NULL,
         generation INTEGER NOT NULL,
         fitness DOUBLE PRECISION NOT NULL,
@@ -152,15 +156,17 @@ export class StrategyDiscovery {
     `);
   }
 
+  /** Arm statistics visible to the current scope (own + inherited, merged per arm). */
   private loadArms(): ArmRow[] {
     if (this.armsCache && Date.now() - this.armsCache.at < 60_000) return this.armsCache.rows;
-    const rows = DATA_COLLECTOR.getDb()
-      .prepare(
-        'SELECT symbol, config_json, cf_trials, cf_wins, pt_trials, pt_wins, pnl, beta_alpha, beta_beta FROM shadow_arms'
-      )
-      .all() as unknown as ArmRow[];
+    const rows = loadMergedArmRows() as unknown as ArmRow[];
     this.armsCache = { rows, at: Date.now() };
     return rows;
+  }
+
+  /** Drop the arm cache (after a restore or account switch). */
+  public reload(): void {
+    this.armsCache = null;
   }
 
   /** Fitness = Wilson lower bound win rate minus a break-even proxy, plus PnL tie-break. */
@@ -204,17 +210,15 @@ export class StrategyDiscovery {
   public evolve(generations = 1, populationSize = 24): StrategyRow[] {
     this.init();
     const db = DATA_COLLECTOR.getDb();
-    let existing = db
-      .prepare('SELECT * FROM strategy_genomes WHERE status != ? ORDER BY fitness DESC LIMIT 60')
-      .all('retired') as Record<string, unknown>[];
+    const scope = sqliteScope();
+    const populationSql = `SELECT * FROM strategy_genomes WHERE status != ?${scope.sql} ORDER BY fitness DESC LIMIT 60`;
+    let existing = db.prepare(populationSql).all('retired', ...scope.params) as Record<string, unknown>[];
 
     if (existing.length === 0) {
       for (let i = 0; i < populationSize; i++) {
         this.insertGenome(randomGenome(), 0, []);
       }
-      existing = db
-        .prepare('SELECT * FROM strategy_genomes WHERE status != ? ORDER BY fitness DESC LIMIT 60')
-        .all('retired') as Record<string, unknown>[];
+      existing = db.prepare(populationSql).all('retired', ...scope.params) as Record<string, unknown>[];
     }
 
     for (let gen = 0; gen < generations; gen++) {
@@ -267,9 +271,7 @@ export class StrategyDiscovery {
         );
         elites.push({ row: { id: inserted.id }, genome: child, fitness: result.fitness, trials: result.trials, wins: result.wins });
       }
-      existing = db
-        .prepare('SELECT * FROM strategy_genomes WHERE status != ? ORDER BY fitness DESC LIMIT 60')
-        .all('retired') as Record<string, unknown>[];
+      existing = db.prepare(populationSql).all('retired', ...scope.params) as Record<string, unknown>[];
     }
 
     return this.getTop();
@@ -278,15 +280,17 @@ export class StrategyDiscovery {
   private insertGenome(genome: StrategyGenome, generation: number, parents: string[]): StrategyRow {
     const id = `st_${crypto.randomBytes(6).toString('hex')}`;
     const now = Date.now() / 1000;
+    const account = writeAccount();
     const fitness = this.evaluateGenome(genome);
     DATA_COLLECTOR.getDb()
       .prepare(
         `INSERT INTO strategy_genomes (
-           id, genome_json, generation, fitness, trials, wins, status, parents_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'candidate', ?, ?, ?)`
+           id, account, genome_json, generation, fitness, trials, wins, status, parents_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?, ?)`
       )
       .run(
         id,
+        account,
         JSON.stringify(genome),
         generation,
         fitness.fitness,
@@ -298,9 +302,9 @@ export class StrategyDiscovery {
       );
     DATA_COLLECTOR.mirrorWrite(
       `INSERT INTO strategy_genomes (
-         id, genome_json, generation, fitness, trials, wins, status, parents_json, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'candidate', $7, $8, $9)`,
-      [id, JSON.stringify(genome), generation, fitness.fitness, fitness.trials, fitness.wins, JSON.stringify(parents), now, now]
+         id, account, genome_json, generation, fitness, trials, wins, status, parents_json, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'candidate', $8, $9, $10)`,
+      [id, account, JSON.stringify(genome), generation, fitness.fitness, fitness.trials, fitness.wins, JSON.stringify(parents), now, now]
     );
     return {
       id,
@@ -319,9 +323,10 @@ export class StrategyDiscovery {
 
   public getTop(limit = 10): StrategyRow[] {
     this.init();
+    const scope = sqliteScope();
     const rows = DATA_COLLECTOR.getDb()
-      .prepare('SELECT * FROM strategy_genomes ORDER BY fitness DESC LIMIT ?')
-      .all(limit) as Record<string, unknown>[];
+      .prepare(`SELECT * FROM strategy_genomes WHERE 1 = 1${scope.sql} ORDER BY fitness DESC LIMIT ?`)
+      .all(...scope.params, limit) as Record<string, unknown>[];
     return rows.map((r) => ({
       id: String(r.id),
       genome: JSON.parse(String(r.genome_json)) as StrategyGenome,
@@ -340,9 +345,10 @@ export class StrategyDiscovery {
   /** Best champion genome, used to bias the shadow swarm toward validated configs. */
   public getChampion(): StrategyRow | null {
     this.init();
+    const scope = sqliteScope();
     const row = DATA_COLLECTOR.getDb()
-      .prepare("SELECT * FROM strategy_genomes WHERE status = 'champion' ORDER BY fitness DESC LIMIT 1")
-      .get() as Record<string, unknown> | undefined;
+      .prepare(`SELECT * FROM strategy_genomes WHERE status = 'champion'${scope.sql} ORDER BY fitness DESC LIMIT 1`)
+      .get(...scope.params) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
       id: String(row.id),
@@ -359,11 +365,15 @@ export class StrategyDiscovery {
     };
   }
 
-  public getSummary(): { top: StrategyRow[]; champion: StrategyRow | null; population: number } {
+  public getSummary(): { account: string; top: StrategyRow[]; champion: StrategyRow | null; population: number } {
+    this.init();
+    const scope = sqliteScope();
     const population = (
-      DATA_COLLECTOR.getDb().prepare('SELECT COUNT(*) AS c FROM strategy_genomes').get() as { c: number }
+      DATA_COLLECTOR.getDb()
+        .prepare(`SELECT COUNT(*) AS c FROM strategy_genomes WHERE 1 = 1${scope.sql}`)
+        .get(...scope.params) as { c: number }
     ).c;
-    return { top: this.getTop(), champion: this.getChampion(), population: Number(population) };
+    return { account: writeAccount(), top: this.getTop(), champion: this.getChampion(), population: Number(population) };
   }
 }
 

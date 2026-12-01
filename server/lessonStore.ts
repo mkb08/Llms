@@ -2,6 +2,7 @@ import { learningMarketFilter } from './marketPolicy.ts';
 import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
+import { sqliteScope, writeAccount } from './accountScope.ts';
 
 /**
  * Way 7 — Lesson artifacts + curated research ingestion (provenance & falsification).
@@ -17,6 +18,7 @@ import { TRADE_LEDGER, TradeRow } from './tradeLedger.ts';
 
 export interface LessonArtifact {
   id: string;
+  account?: string;
   kind: 'trade' | 'rolling' | 'research' | 'agent';
   condition: Record<string, unknown>;
   action: string;
@@ -92,7 +94,8 @@ export class LessonStore {
     if (this.initialized) return;
     DATA_COLLECTOR.getDb().exec(`
       CREATE TABLE IF NOT EXISTS lesson_artifacts (
-        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
+        id TEXT NOT NULL,
         kind TEXT NOT NULL,
         condition_json TEXT NOT NULL,
         action TEXT NOT NULL,
@@ -103,17 +106,20 @@ export class LessonStore {
         evidence_json TEXT,
         source TEXT NOT NULL,
         status TEXT NOT NULL,
-        created_at REAL NOT NULL
+        created_at REAL NOT NULL,
+        PRIMARY KEY (account, id)
       );
       CREATE TABLE IF NOT EXISTS research_sources (
-        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
+        id TEXT NOT NULL,
         url TEXT NOT NULL,
         title TEXT NOT NULL,
         publisher TEXT NOT NULL,
         excerpt TEXT NOT NULL,
         fetched_at REAL NOT NULL,
         status TEXT NOT NULL,
-        claims_json TEXT
+        claims_json TEXT,
+        PRIMARY KEY (account, id)
       );
     `);
     this.initialized = true;
@@ -124,7 +130,8 @@ export class LessonStore {
     if (!pool) return;
     await pool.query(`
       CREATE TABLE IF NOT EXISTS lesson_artifacts (
-        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
+        id TEXT NOT NULL,
         kind TEXT NOT NULL,
         condition_json TEXT NOT NULL,
         action TEXT NOT NULL,
@@ -135,29 +142,33 @@ export class LessonStore {
         evidence_json TEXT,
         source TEXT NOT NULL,
         status TEXT NOT NULL,
-        created_at DOUBLE PRECISION NOT NULL
+        created_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (account, id)
       );
       CREATE TABLE IF NOT EXISTS research_sources (
-        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL DEFAULT '__system__',
+        id TEXT NOT NULL,
         url TEXT NOT NULL,
         title TEXT NOT NULL,
         publisher TEXT NOT NULL,
         excerpt TEXT NOT NULL,
         fetched_at DOUBLE PRECISION NOT NULL,
         status TEXT NOT NULL,
-        claims_json TEXT
+        claims_json TEXT,
+        PRIMARY KEY (account, id)
       );
     `);
   }
 
   private upsertLesson(lesson: LessonArtifact): void {
+    const account = writeAccount();
     DATA_COLLECTOR.getDb()
       .prepare(
         `INSERT INTO lesson_artifacts (
-           id, kind, condition_json, action, expected_effect, support_n, effect_size,
+           account, id, kind, condition_json, action, expected_effect, support_n, effect_size,
            confidence, evidence_json, source, status, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account, id) DO UPDATE SET
            kind = excluded.kind,
            expected_effect = excluded.expected_effect,
            support_n = excluded.support_n,
@@ -167,6 +178,7 @@ export class LessonStore {
            status = excluded.status`
       )
       .run(
+        account,
         lesson.id,
         lesson.kind,
         JSON.stringify(lesson.condition),
@@ -182,10 +194,10 @@ export class LessonStore {
       );
     DATA_COLLECTOR.mirrorWrite(
       `INSERT INTO lesson_artifacts (
-         id, kind, condition_json, action, expected_effect, support_n, effect_size,
+         account, id, kind, condition_json, action, expected_effect, support_n, effect_size,
          confidence, evidence_json, source, status, created_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-       ON CONFLICT (id) DO UPDATE SET
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+       ON CONFLICT (account, id) DO UPDATE SET
          kind = EXCLUDED.kind,
          expected_effect = EXCLUDED.expected_effect,
          support_n = EXCLUDED.support_n,
@@ -194,6 +206,7 @@ export class LessonStore {
          evidence_json = EXCLUDED.evidence_json,
          status = EXCLUDED.status`,
       [
+        account,
         lesson.id,
         lesson.kind,
         JSON.stringify(lesson.condition),
@@ -240,6 +253,7 @@ export class LessonStore {
     const action = `${trade.outcome === 'win' ? 'REPEAT' : 'AVOID'} entry ${trade.barrier ?? ''} ${num(trade.duration_sec, 120)}s`;
     const lesson: LessonArtifact = {
       id: lessonId(JSON.stringify(condition), action),
+      account: writeAccount(),
       kind: 'trade',
       condition,
       action,
@@ -269,12 +283,14 @@ export class LessonStore {
   public buildRollingLessons(): LessonArtifact[] {
     this.init();
     const { sql, params } = learningMarketFilter();
+    const scope = sqliteScope();
     const rows = DATA_COLLECTOR.getDb()
       .prepare(
         `SELECT symbol, direction, break_even, profit, stake, context_json, outcome
-         FROM trades WHERE status = 'closed' AND outcome IN ('win','loss') ${sql} ORDER BY closed_at DESC LIMIT 400`
+         FROM trades WHERE status = 'closed' AND outcome IN ('win','loss') ${sql}${scope.sql}
+         ORDER BY closed_at DESC LIMIT 400`
       )
-      .all(...params) as {
+      .all(...params, ...scope.params) as {
       symbol: string;
       direction: string | null;
       break_even: number | null;
@@ -342,11 +358,13 @@ export class LessonStore {
 
   public getRecent(limit = 25): LessonArtifact[] {
     this.init();
+    const scope = sqliteScope();
     const rows = DATA_COLLECTOR.getDb()
-      .prepare('SELECT * FROM lesson_artifacts ORDER BY created_at DESC LIMIT ?')
-      .all(limit) as Record<string, unknown>[];
+      .prepare(`SELECT * FROM lesson_artifacts WHERE 1 = 1${scope.sql} ORDER BY created_at DESC LIMIT ?`)
+      .all(...scope.params, limit) as Record<string, unknown>[];
     return rows.map((r) => ({
       id: String(r.id),
+      account: String(r.account),
       kind: String(r.kind) as LessonArtifact['kind'],
       condition: JSON.parse(String(r.condition_json)) as Record<string, unknown>,
       action: String(r.action),
@@ -364,8 +382,13 @@ export class LessonStore {
   public getCounts(): { lessons: number; research: number } {
     this.init();
     const db = DATA_COLLECTOR.getDb();
-    const l = (db.prepare('SELECT COUNT(*) AS c FROM lesson_artifacts').get() as { c: number }).c;
-    const r = (db.prepare('SELECT COUNT(*) AS c FROM research_sources').get() as { c: number }).c;
+    const scope = sqliteScope();
+    const l = (
+      db.prepare(`SELECT COUNT(*) AS c FROM lesson_artifacts WHERE 1 = 1${scope.sql}`).get(...scope.params) as { c: number }
+    ).c;
+    const r = (
+      db.prepare(`SELECT COUNT(*) AS c FROM research_sources WHERE 1 = 1${scope.sql}`).get(...scope.params) as { c: number }
+    ).c;
     return { lessons: Number(l), research: Number(r) };
   }
 
@@ -428,20 +451,21 @@ export class LessonStore {
       status: 'unverified',
       claimsJson: JSON.stringify(claims),
     };
+    const account = writeAccount();
     DATA_COLLECTOR.getDb()
       .prepare(
-        `INSERT INTO research_sources (id, url, title, publisher, excerpt, fetched_at, status, claims_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
+        `INSERT INTO research_sources (account, id, url, title, publisher, excerpt, fetched_at, status, claims_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account, id) DO UPDATE SET
            title = excluded.title, excerpt = excluded.excerpt, fetched_at = excluded.fetched_at, claims_json = excluded.claims_json`
       )
-      .run(source.id, source.url, source.title, source.publisher, source.excerpt, source.fetchedAt, source.status, source.claimsJson);
+      .run(account, source.id, source.url, source.title, source.publisher, source.excerpt, source.fetchedAt, source.status, source.claimsJson);
     DATA_COLLECTOR.mirrorWrite(
-      `INSERT INTO research_sources (id, url, title, publisher, excerpt, fetched_at, status, claims_json)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT (id) DO UPDATE SET
+      `INSERT INTO research_sources (account, id, url, title, publisher, excerpt, fetched_at, status, claims_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (account, id) DO UPDATE SET
          title = EXCLUDED.title, excerpt = EXCLUDED.excerpt, fetched_at = EXCLUDED.fetched_at, claims_json = EXCLUDED.claims_json`,
-      [source.id, source.url, source.title, source.publisher, source.excerpt, source.fetchedAt, source.status, source.claimsJson]
+      [account, source.id, source.url, source.title, source.publisher, source.excerpt, source.fetchedAt, source.status, source.claimsJson]
     );
 
     this.upsertLesson({
@@ -463,9 +487,10 @@ export class LessonStore {
 
   public getResearch(limit = 15): ResearchSource[] {
     this.init();
+    const scope = sqliteScope();
     const rows = DATA_COLLECTOR.getDb()
-      .prepare('SELECT * FROM research_sources ORDER BY fetched_at DESC LIMIT ?')
-      .all(limit) as Record<string, unknown>[];
+      .prepare(`SELECT * FROM research_sources WHERE 1 = 1${scope.sql} ORDER BY fetched_at DESC LIMIT ?`)
+      .all(...scope.params, limit) as Record<string, unknown>[];
     return rows.map((r) => ({
       id: String(r.id),
       url: String(r.url),
@@ -480,8 +505,15 @@ export class LessonStore {
 
   public setResearchStatus(id: string, status: ResearchSource['status']): void {
     this.init();
-    DATA_COLLECTOR.getDb().prepare('UPDATE research_sources SET status = ? WHERE id = ?').run(status, id);
-    DATA_COLLECTOR.mirrorWrite('UPDATE research_sources SET status = $1 WHERE id = $2', [status, id]);
+    const account = writeAccount();
+    DATA_COLLECTOR.getDb()
+      .prepare('UPDATE research_sources SET status = ? WHERE id = ? AND account = ?')
+      .run(status, id, account);
+    DATA_COLLECTOR.mirrorWrite('UPDATE research_sources SET status = $1 WHERE id = $2 AND account = $3', [
+      status,
+      id,
+      account,
+    ]);
   }
 
   public getAllowlist(): string[] {
