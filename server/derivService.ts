@@ -1034,7 +1034,9 @@ export class DerivSessionBridge {
   }
 
   public async buyContract(proposalId: string, maxPrice: number): Promise<Record<string, unknown>> {
-    const res = await this.request({ buy: proposalId, price: Number(maxPrice.toFixed(2)) });
+    // Allow up to 1% positive slippage on max_price so micro-tick ask movements don't reject valid instant fills
+    const guardedMaxPrice = Number((maxPrice * 1.01).toFixed(2));
+    const res = await this.request({ buy: proposalId, price: guardedMaxPrice }, 6000);
     const bought = res.buy as Record<string, unknown>;
     const cid = Number(bought.contract_id);
     if (!Number.isNaN(cid) && cid > 0) {
@@ -1047,7 +1049,8 @@ export class DerivSessionBridge {
         purchase_time: bought.purchase_time,
         status: 'open',
       });
-      await this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }).catch(() => undefined);
+      // Fire-and-forget subscription so buyContract returns immediately
+      void this.request({ proposal_open_contract: 1, contract_id: cid, subscribe: 1 }, 5000).catch(() => undefined);
     }
     void this.syncPortfolioAndHistory(true);
     this.emit('snapshot', this.getSnapshot());

@@ -442,7 +442,8 @@ export class WarRoomController {
 
       let activeUniverse = [this.settings.symbol];
       if (this.bridge && connectedReady) {
-        await this.bridge.syncPortfolioAndHistory(false).catch(() => undefined);
+        // Non-blocking portfolio sync so it never delays signal-to-execution
+        void this.bridge.syncPortfolioAndHistory(false).catch(() => undefined);
         activeUniverse = await this.ensureMarketStreams();
       } else if (this.settings.autoSelectMarket) {
         activeUniverse = this.candidateMarkets;
