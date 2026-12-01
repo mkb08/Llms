@@ -32,13 +32,24 @@ export function WarRoomSection({
   const [symbol, setSymbol] = useState('R_100');
   const [autoSelectMarket, setAutoSelectMarket] = useState(true);
   const [stake, setStake] = useState('10');
+  const [maxPositions, setMaxPositions] = useState('1');
   const [tpPct, setTpPct] = useState('14');
   const [rescuePct, setRescuePct] = useState('20');
   const [busy, setBusy] = useState(false);
   const [switchingAccount, setSwitchingAccount] = useState(false);
   const [sellingCid, setSellingCid] = useState<number | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const configSeqRef = useRef(0);
+  // Untouched inputs are hydrated from the saved strict settings; user edits are never clobbered by polling.
+  const inputsDirtyRef = useRef(false);
+
+  const parsePositionsInput = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return parsed >= 1 && parsed <= 20 ? parsed : null;
+  };
 
   useEffect(() => {
     if (liveWarRoomState) {
@@ -46,8 +57,18 @@ export function WarRoomSection({
       if (liveWarRoomState.settings.autoSelectMarket) {
         setSymbol(liveWarRoomState.settings.symbol);
       }
+      if (!inputsDirtyRef.current) {
+        setStake(liveWarRoomState.settings.stake.toFixed(2));
+        setMaxPositions(String(liveWarRoomState.settings.maxOpenPositions));
+      }
     }
   }, [liveWarRoomState]);
+
+  useEffect(() => {
+    if (!savedNotice) return;
+    const timer = setTimeout(() => setSavedNotice(null), 6000);
+    return () => clearTimeout(timer);
+  }, [savedNotice]);
 
   const fetchAll = async () => {
     const seqAtStart = configSeqRef.current;
@@ -73,6 +94,10 @@ export function WarRoomSection({
       setState(wData);
       if (wData.settings.autoSelectMarket) {
         setSymbol(wData.settings.symbol);
+      }
+      if (!inputsDirtyRef.current) {
+        setStake(wData.settings.stake.toFixed(2));
+        setMaxPositions(String(wData.settings.maxOpenPositions));
       }
       if (wData.sessionExpired && sessionId) {
         setErrMsg('Backend session expired or restarted. Reconnect your Deriv account in Deriv Bridge to continue.');
@@ -108,6 +133,11 @@ export function WarRoomSection({
       setErrMsg('Fixed stake must be between 0.35 and 50000.');
       return;
     }
+    const parsedMaxPositions = parsePositionsInput(maxPositions);
+    if (parsedMaxPositions === null) {
+      setErrMsg('Max open positions must be a whole number between 1 and 20.');
+      return;
+    }
     if (mode === 'AUTONOMOUS' && (!sessionId || !derivSnapshot?.connected || !derivSnapshot.activeAccount)) {
       setErrMsg('Connect your Deriv Demo or Real account in Deriv Bridge before starting Live Auto-Trading.');
       return;
@@ -139,6 +169,7 @@ export function WarRoomSection({
           symbol: nextSym,
           autoSelectMarket: nextAuto,
           stake: Number(parsedStake.toFixed(2)),
+          maxOpenPositions: parsedMaxPositions,
           mode,
           takeProfitRatio: (Number(tpPct) || 14) / 100,
           rescueDistanceRatio: (Number(rescuePct) || 20) / 100,
@@ -147,8 +178,53 @@ export function WarRoomSection({
       const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Failed to update War Room.');
       setState(data);
+      inputsDirtyRef.current = false;
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Mode update failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveStrictSettings = async () => {
+    const parsedStake = Number(stake);
+    if (Number.isNaN(parsedStake) || parsedStake < 0.35 || parsedStake > 50000) {
+      setErrMsg('Fixed stake must be between 0.35 and 50000.');
+      return;
+    }
+    const parsedMaxPositions = parsePositionsInput(maxPositions);
+    if (parsedMaxPositions === null) {
+      setErrMsg('Max open positions must be a whole number between 1 and 20.');
+      return;
+    }
+
+    configSeqRef.current += 1;
+    setBusy(true);
+    setErrMsg(null);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+      const res = await fetch('/api/war-room/config', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          stake: Number(parsedStake.toFixed(2)),
+          maxOpenPositions: parsedMaxPositions,
+        }),
+      });
+      const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to save stake & max open positions.');
+      setState(data);
+      inputsDirtyRef.current = false;
+      setStake(data.settings.stake.toFixed(2));
+      setMaxPositions(String(data.settings.maxOpenPositions));
+      setSavedNotice(
+        `Saved: stake ${data.settings.stake.toFixed(2)} ${currency} · max ${data.settings.maxOpenPositions} open position${
+          data.settings.maxOpenPositions === 1 ? '' : 's'
+        }`
+      );
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Save failed.');
     } finally {
       setBusy(false);
     }
@@ -254,6 +330,7 @@ export function WarRoomSection({
     isRunning &&
     state &&
     (Math.abs(Number(stake) - state.settings.stake) > 0.001 ||
+      parsePositionsInput(maxPositions) !== state.settings.maxOpenPositions ||
       (!autoSelectMarket && symbol.trim() !== state.settings.symbol) ||
       Math.abs((Number(tpPct) || 14) / 100 - state.settings.takeProfitRatio) > 0.001 ||
       Math.abs((Number(rescuePct) || 20) / 100 - state.settings.rescueDistanceRatio) > 0.001);
@@ -278,6 +355,7 @@ export function WarRoomSection({
                     ? `${activeAcc.isVirtual ? 'Demo' : 'REAL'} ${activeAcc.loginid}`
                     : 'No Account'}{' '}
                   · Stake {state?.settings.stake.toFixed(2)} {currency} ·{' '}
+                  Positions {state?.openPositions ?? openContracts.length}/{state?.settings.maxOpenPositions ?? '—'} ·{' '}
                   {state?.settings.autoSelectMarket ? `Auto Market (${state.settings.symbol})` : `Symbol ${state?.settings.symbol}`}
                 </span>
               ) : (
@@ -310,6 +388,15 @@ export function WarRoomSection({
                 Stop Auto-Trading
               </button>
             )}
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void saveStrictSettings()}
+              className="px-3.5 py-2.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+            >
+              Save Stake &amp; Max Positions
+            </button>
 
             {paramsChangedWhileRunning && (
               <button
@@ -345,7 +432,7 @@ export function WarRoomSection({
         </div>
 
         {/* Selected Account, Fixed Stake & Auto-Market Parameters */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 text-xs items-end">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8 gap-3 text-xs items-end">
           <div className="space-y-1">
             <span className="font-semibold text-slate-800 dark:text-slate-200">
               Trading Account (Real / Demo)
@@ -387,12 +474,44 @@ export function WarRoomSection({
               step="0.5"
               min="0.35"
               value={stake}
-              onChange={(e) => setStake(e.target.value)}
+              onChange={(e) => {
+                inputsDirtyRef.current = true;
+                setStake(e.target.value);
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void applyParamsWhileRunning();
               }}
               className="w-full px-3 py-2 font-mono font-semibold tabular-nums rounded-lg border border-slate-400 dark:border-slate-600 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-50"
             />
+          </label>
+
+          <label className="space-y-1">
+            <span className="font-semibold text-slate-800 dark:text-slate-200">
+              Max Open Positions
+            </span>
+            <input
+              type="number"
+              step="1"
+              min="1"
+              max="20"
+              inputMode="numeric"
+              value={maxPositions}
+              onChange={(e) => {
+                inputsDirtyRef.current = true;
+                setMaxPositions(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void saveStrictSettings();
+              }}
+              className={`w-full px-3 py-2 font-mono font-semibold tabular-nums rounded-lg border bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-50 ${
+                parsePositionsInput(maxPositions) === null
+                  ? 'border-rose-500'
+                  : 'border-slate-400 dark:border-slate-600'
+              }`}
+            />
+            <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+              Strict whole number 1–20 · opens every executable signal up to this cap
+            </span>
           </label>
 
           <div className="space-y-1">
@@ -445,6 +564,20 @@ export function WarRoomSection({
           </label>
 
           <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-2">
+            <div className="text-slate-500 dark:text-slate-400">Learning Agent</div>
+            <div
+              className={`font-mono font-semibold ${
+                state?.learningAgent?.enabled ? 'text-violet-600 dark:text-violet-400' : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {state?.learningAgent?.enabled ? 'FINAL ARBITER' : 'BYPASSED'}
+            </div>
+            <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+              n={state?.learningAgent?.samples ?? 0} · acc {((state?.learningAgent?.accuracy ?? 0) * 100).toFixed(0)}%
+            </div>
+          </div>
+
+          <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-2">
             <div className="text-slate-500 dark:text-slate-400">5-Min Window Gate</div>
             <div
               className={`font-mono font-semibold tabular-nums ${
@@ -455,6 +588,12 @@ export function WarRoomSection({
             </div>
           </div>
         </div>
+
+        {savedNotice && (
+          <div className="border border-emerald-300 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 rounded-lg px-4 py-2.5 text-xs font-medium">
+            {savedNotice} · Persisted to the configured database and enforced on every execution cycle.
+          </div>
+        )}
 
         {/* Auto-Market Scanner Leaderboard across ALL Eligible Deriv NOTOUCH Markets */}
         {marketRankings.length > 0 && (

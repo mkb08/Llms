@@ -34,6 +34,9 @@ export default defineConfig(() => {
       },
     },
     server: {
+      // Dev preview is served through a proxied host (e.g. *.e2b.app). Accept any
+      // Host header in dev only; production serving is unaffected.
+      allowedHosts: true as const,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

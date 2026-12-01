@@ -6,6 +6,7 @@ Autonomous 20-Agent Deriv `NOTOUCH` quantitative trading, real-time tick streami
 
 - **Backend (`server.ts`, `server/*.ts`)**: Express + `ws` + Vite middleware. Connects to Deriv Options WebSocket (`api.derivws.com`), streams live ticks to the browser over `/ws`, runs the 5-minute window chronometer & First-Passage-Time (FPT) matrix, 20-agent council, and SQLite/Neon PostgreSQL persistence.
 - **Frontend (`src/`)**: React 19 + Vite + Tailwind CSS v4. Receives instant `tick`, `snapshot`, and `war_room_state` frames over WebSocket with `requestAnimationFrame` batching.
+- **Learning stack (`server/tradeLedger.ts`, `matrixLab.ts`, `shadowBroker.ts`, `rlPolicy.ts`, `strategyDiscovery.ts`, `lessonStore.ts`, `patternLab.ts`, `learningAgent.ts`, `learningOrchestrator.ts`)**: Authoritative trade ledger, background paper-trading matrix lab, per-trade online learning, universal learning agent with a guard toggle, curated research ingestion. See `docs/LEARNING_STACK.md`.
 - **Legacy Python (`*.py`, `app.py`)**: Parallel FastAPI prototype (kept for reference; TypeScript `server.ts` is the canonical production runtime).
 
 ## Quick Start

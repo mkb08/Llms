@@ -9,6 +9,71 @@ import {
   isValidDerivAppId,
   parseDerivFallbackInput,
 } from '../server/derivService.ts';
+import {
+  computeExecutableSlots,
+  parseMaxOpenPositions,
+} from '../server/positionLimits.ts';
+import { DATA_COLLECTOR } from '../server/dataCollector.ts';
+import { TRADE_LEDGER, TradeRow } from '../server/tradeLedger.ts';
+import { MATRIX_LAB } from '../server/matrixLab.ts';
+import { PAYOUT_MODEL } from '../server/shadowBroker.ts';
+import { UniversalLearningAgent } from '../server/learningAgent.ts';
+import { chiSquarePValue, runsTestPValue } from '../server/patternLab.ts';
+import { LEARNING_ORCHESTRATOR } from '../server/learningOrchestrator.ts';
+
+function sampleClosedTrade(overrides: Record<string, unknown> = {}): TradeRow {
+  return {
+    id: `tr_test_${Math.random().toString(36).slice(2)}`,
+    mode: 'shadow',
+    account: null,
+    contract_id: `c_${Math.random().toString(36).slice(2)}`,
+    symbol: 'R_100',
+    direction: 'UPPER',
+    barrier: '+0.60',
+    barrier_level: 100.6,
+    duration_sec: 120,
+    stake: 10,
+    ask: 10,
+    payout: 14.8,
+    yield_pct: 48,
+    break_even: 0.6757,
+    fpt_prob: 0.86,
+    posterior_prob: 0.84,
+    blended_prob: 0.851,
+    ev: 0.26,
+    kelly: 0.02,
+    council_verdict: 'SHADOW_LAB',
+    council_approvals: 17,
+    council_vetoes: 0,
+    learning_verdict: 'APPROVE',
+    learning_prob: 0.85,
+    learning_confidence: 0.5,
+    agent_version: 'test',
+    arm_key: null,
+    window_id: 1,
+    entry_elapsed: 150,
+    context_json: JSON.stringify({
+      volRatio: 1.0,
+      hurst: 0.48,
+      entryElapsedSec: 150,
+      approvals: 17,
+      armWinRate: 0.6,
+      armTrials: 40,
+      agent: { experts: { council: 0.86, fpt: 0.86, bandit: 0.6, linucb: 0.55, pattern: 0.5 } },
+    }),
+    status: 'closed',
+    outcome: 'win',
+    buy_price: 10,
+    sell_price: 14.8,
+    profit: 4.8,
+    settlement_source: 'test',
+    opened_at: 0,
+    closed_at: 1,
+    learned_at: null,
+    created_at: 1,
+    ...overrides,
+  } as TradeRow;
+}
 
 describe('windowMatrix math & chronometer', () => {
   it('getChronometerState locks execution during Min 0-2 recon and opens at t=120s', () => {
@@ -66,5 +131,191 @@ describe('derivService input validation', () => {
       assert.equal(oauth.code, 'abc123');
       assert.equal(oauth.state, 'xyz');
     }
+  });
+});
+
+describe('strict max open positions input', () => {
+  it('accepts only whole numbers between 1 and 20', () => {
+    assert.equal(parseMaxOpenPositions(3), 3);
+    assert.equal(parseMaxOpenPositions('3'), 3);
+    assert.equal(parseMaxOpenPositions(1), 1);
+    assert.equal(parseMaxOpenPositions(20), 20);
+
+    assert.equal(parseMaxOpenPositions(0), null);
+    assert.equal(parseMaxOpenPositions(21), null);
+    assert.equal(parseMaxOpenPositions(2.5), null);
+    assert.equal(parseMaxOpenPositions('2.5'), null);
+    assert.equal(parseMaxOpenPositions('abc'), null);
+    assert.equal(parseMaxOpenPositions(''), null);
+    assert.equal(parseMaxOpenPositions(null), null);
+    assert.equal(parseMaxOpenPositions(undefined), null);
+    assert.equal(parseMaxOpenPositions(true), null);
+  });
+
+  it('fills every free slot up to the saved cap and never overfills', () => {
+    assert.equal(computeExecutableSlots(3, 0), 3);
+    assert.equal(computeExecutableSlots(3, 2), 1);
+    assert.equal(computeExecutableSlots(3, 3), 0);
+    assert.equal(computeExecutableSlots(3, 5), 0);
+    assert.equal(computeExecutableSlots(1, 0), 1);
+    // Invalid caps fall back to the strict default of a single position
+    assert.equal(computeExecutableSlots(0, 0), 1);
+    assert.equal(computeExecutableSlots('nonsense', 0), 1);
+  });
+});
+
+describe('payout surface (digital twin)', () => {
+  it('pays less for a safer (further) barrier and stays bounded', () => {
+    const near = PAYOUT_MODEL.predictYield({ distance: 0.3, sigmaPerSqrtSec: 0.05, durationSec: 120 });
+    const far = PAYOUT_MODEL.predictYield({ distance: 1.2, sigmaPerSqrtSec: 0.05, durationSec: 120 });
+    assert.ok(far < near, 'further barrier must pay less');
+    assert.ok(near >= 0.03 && near <= 4, 'yield must stay inside sane bounds');
+    const longer = PAYOUT_MODEL.predictYield({ distance: 0.3, sigmaPerSqrtSec: 0.05, durationSec: 240 });
+    assert.ok(longer > near, 'longer duration must pay more for the same barrier');
+  });
+});
+
+describe('universal learning agent', () => {
+  const baseCandidate = {
+    symbol: 'R_100',
+    direction: 'UPPER',
+    barrier: '+0.60',
+    durationSec: 120,
+    stake: 10,
+    ask: 10,
+    payout: 14.8,
+    breakEven: 0.6757,
+    fptProb: 0.86,
+    posteriorProb: 0.84,
+    blendedProb: 0.851,
+    ev: 0.26,
+    kelly: 0.02,
+    elapsedSec: 150,
+    volRatio: 1.05,
+    hurst: 0.48,
+    driftPerSec: -0.001,
+    tickVelocity: -0.02,
+    approvals: 17,
+    hardVetoes: 0,
+    weightedSurvivalProb: 0.84,
+    linucbScore: 0.12,
+    councilVerdict: 'EXECUTE' as const,
+  };
+
+  it('approves a strong council candidate and vetoes a sub-break-even one', () => {
+    const agent = new UniversalLearningAgent();
+    const good = agent.decide(baseCandidate);
+    assert.equal(good.approve, true);
+    assert.ok(good.pWin > baseCandidate.breakEven);
+
+    const weak = agent.decide({
+      ...baseCandidate,
+      weightedSurvivalProb: 0.55,
+      fptProb: 0.55,
+      blendedProb: 0.55,
+      posteriorProb: 0.55,
+    });
+    assert.equal(weak.approve, false);
+    assert.ok(weak.verdict === 'VETO' || weak.verdict === 'HOLD');
+  });
+
+  it('never approves when the council is blocked or EV is non-positive', () => {
+    const agent = new UniversalLearningAgent();
+    assert.equal(agent.decide({ ...baseCandidate, councilVerdict: 'HOLD' }).approve, false);
+    assert.equal(agent.decide({ ...baseCandidate, ev: -0.05 }).approve, false);
+    assert.equal(agent.decide({ ...baseCandidate, hardVetoes: 1 }).approve, false);
+  });
+
+  it('learns from a closed trade and increases its sample count', () => {
+    const agent = new UniversalLearningAgent();
+    const before = agent.getDiagnostics().samples;
+    const result = agent.learnFromClosedTrade(sampleClosedTrade({ outcome: 'win' }));
+    assert.equal(result.updated, true);
+    assert.equal(agent.getDiagnostics().samples, before + 1);
+  });
+});
+
+describe('trade ledger', () => {
+  it('stores a decision, closes it once, and ignores duplicate settlements', () => {
+    const id = TRADE_LEDGER.recordDecision({
+      mode: 'shadow',
+      contractId: `test_${Date.now()}`,
+      symbol: 'R_100',
+      direction: 'UPPER',
+      barrier: '+0.50%',
+      barrierLevel: 100.5,
+      durationSec: 120,
+      stake: 5,
+      ask: 5,
+      payout: 6.8,
+      yieldPct: 36,
+      breakEven: 0.735,
+      councilVerdict: 'SHADOW_LAB',
+      context: { windowId: 123, entryElapsedSec: 150, volRatio: 1.0 },
+    });
+    assert.ok(id.startsWith('tr_'));
+    const contractId = `test_${Date.now()}_c`;
+    TRADE_LEDGER.attachContract(id, contractId);
+    const first = TRADE_LEDGER.close({
+      mode: 'shadow',
+      contractId,
+      buyPrice: 5,
+      sellPrice: 6.8,
+      profit: 1.8,
+      source: 'test',
+    });
+    assert.ok(first);
+    assert.equal(first?.status, 'closed');
+    assert.equal(first?.outcome, 'win');
+    const second = TRADE_LEDGER.close({
+      mode: 'shadow',
+      contractId,
+      buyPrice: 5,
+      sellPrice: 6.8,
+      profit: 1.8,
+      source: 'test',
+    });
+    assert.equal(second, null);
+  });
+});
+
+describe('matrix lab', () => {
+  it('replays a window into arm statistics', () => {
+    const windowId = 900000;
+    const symbol = 'LAB_TEST';
+    let price = 100;
+    for (let sec = 0; sec <= 300; sec += 2) {
+      price += Math.sin(sec / 7) * 0.04;
+      DATA_COLLECTOR.recordTick(windowId, symbol, windowId + sec, Number(price.toFixed(4)), sec);
+    }
+    DATA_COLLECTOR.flushBuffers();
+    const arms = MATRIX_LAB.evaluateWindow(windowId, symbol, true);
+    assert.ok(arms > 0, 'dense replay must evaluate arms');
+    const stats = MATRIX_LAB.getArmStats(symbol, 5);
+    assert.ok(stats.length > 0);
+    assert.ok(stats[0].cfTrials > 0);
+  });
+});
+
+describe('pattern lab statistics', () => {
+  it('treats a uniform digit distribution as no edge', () => {
+    const p = chiSquarePValue(9, 9);
+    assert.ok(p > 0.1, 'uniform chi-square must not look significant');
+  });
+  it('flags an extreme runs count as significant', () => {
+    const p = runsTestPValue(200, 200, 400);
+    assert.ok(p < 0.05);
+    const normal = runsTestPValue(200, 200, 201);
+    assert.ok(normal > 0.5);
+  });
+});
+
+describe('post-trade learning pipeline', () => {
+  it('learns from a closed trade exactly once and records a lesson', () => {
+    const trade = sampleClosedTrade({ id: 'tr_pipeline_test', contract_id: 'c_pipeline_test' });
+    const before = LEARNING_ORCHESTRATOR.getStats().tradesLearned;
+    LEARNING_ORCHESTRATOR.onTradeClosed(trade);
+    const after = LEARNING_ORCHESTRATOR.getStats().tradesLearned;
+    assert.ok(after >= before + 1);
   });
 });

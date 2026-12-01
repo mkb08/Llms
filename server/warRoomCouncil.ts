@@ -2,6 +2,17 @@ import { DerivSessionBridge } from './derivService.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
 import { evaluateAll20Agents, AgentVote } from './agentsNotouch.ts';
+import { AgentDecision, LEARNING_AGENT } from './learningAgent.ts';
+import { MATRIX_LAB } from './matrixLab.ts';
+import { TRADE_LEDGER } from './tradeLedger.ts';
+import { LEARNING_ORCHESTRATOR } from './learningOrchestrator.ts';
+import { PATTERN_LAB } from './patternLab.ts';
+import {
+  DEFAULT_MAX_OPEN_POSITIONS,
+  STRICT_SETTINGS_KEY,
+  computeExecutableSlots,
+  parseMaxOpenPositions,
+} from './positionLimits.ts';
 import {
   ChronometerState,
   evaluateMatrixCell,
@@ -18,9 +29,18 @@ export interface WarRoomSettings {
   autoSelectMarket: boolean;
   stake: number;
   mode: WarRoomMode;
+  /** Strict user-saved cap on concurrent open positions. */
+  maxOpenPositions: number;
+  /** Mirrors maxOpenPositions for backwards-compatible snapshots. */
   maxTradesPerWindow: number;
   takeProfitRatio: number;
   rescueDistanceRatio: number;
+}
+
+export interface StrictSettingsSnapshot {
+  stake: number;
+  maxOpenPositions: number;
+  savedAt: number | null;
 }
 
 export interface MarketCandidateRank {
@@ -51,6 +71,7 @@ export interface DebateMessage {
 export interface WarRoomStateSnapshot {
   running: boolean;
   settings: WarRoomSettings;
+  strictSettings: StrictSettingsSnapshot;
   chrono: ChronometerState;
   recon: ReconSummary;
   latestMatrix: MatrixCellEvaluation[];
@@ -58,6 +79,21 @@ export interface WarRoomStateSnapshot {
   marketRankings: MarketCandidateRank[];
   debateLog: DebateMessage[];
   tradesInCurrentWindow: number;
+  openPositions: number;
+  learningAgent: {
+    enabled: boolean;
+    authority: string;
+    samples: number;
+    accuracy: number;
+    lastDecision: {
+      verdict: string;
+      pWin: number;
+      confidence: number;
+      rationale: string;
+      symbol: string;
+      at: number;
+    } | null;
+  };
   serverTs?: number;
 }
 
@@ -83,6 +119,7 @@ export function ensureBridgeTickIngestion(bridge: DerivSessionBridge): void {
         DATA_COLLECTOR.upsertWindowSummary(summary);
         if (closedWindow) {
           LEARNING_ENGINE.runCounterfactualReplay(closedWindow.windowId, closedWindow.symbol);
+          LEARNING_ORCHESTRATOR.onWindowClosed(closedWindow.windowId, closedWindow.symbol);
         }
       }
     }
@@ -115,10 +152,12 @@ export class WarRoomController {
     autoSelectMarket: true,
     stake: 10,
     mode: 'STANDBY',
-    maxTradesPerWindow: 1,
+    maxOpenPositions: DEFAULT_MAX_OPEN_POSITIONS,
+    maxTradesPerWindow: DEFAULT_MAX_OPEN_POSITIONS,
     takeProfitRatio: 0.14,
     rescueDistanceRatio: 0.2,
   };
+  private strictSettingsSavedAt: number | null = null;
   private timer: NodeJS.Timeout | null = null;
   private cycleBusy = false;
   private latestMatrix: MatrixCellEvaluation[] = [];
@@ -142,7 +181,14 @@ export class WarRoomController {
       ensureBridgeTickIngestion(this.bridge);
       this.bridge.subscribeListener((ev) => {
         if (ev.type === 'proposal_open_contract' && ev.data && typeof ev.data === 'object') {
-          void this.handleOpenContractTick(ev.data as Record<string, unknown>);
+          const poc = ev.data as Record<string, unknown>;
+          const isSold = Number(poc.is_sold ?? 0) === 1 || (poc.status !== undefined && poc.status !== 'open');
+          if (isSold) {
+            void this.handleContractSettlement(poc);
+            this.emitState();
+            return;
+          }
+          void this.handleOpenContractTick(poc);
         } else if (
           ev.type === 'connection' &&
           ev.data &&
@@ -158,6 +204,48 @@ export class WarRoomController {
         }
       });
     }
+    this.loadPersistedStrictSettings();
+  }
+
+  /** Restores the last saved strict inputs (stake + max open positions) from the database. */
+  private loadPersistedStrictSettings(): void {
+    const saved = DATA_COLLECTOR.loadSystemSetting<{ stake?: unknown; maxOpenPositions?: unknown; savedAt?: unknown }>(
+      STRICT_SETTINGS_KEY
+    );
+    if (!saved) return;
+    const savedStake = Number(saved.stake);
+    if (Number.isFinite(savedStake) && savedStake >= 0.35 && savedStake <= 50000) {
+      this.settings.stake = Number(savedStake.toFixed(2));
+    }
+    const savedMax = parseMaxOpenPositions(saved.maxOpenPositions);
+    if (savedMax !== null) {
+      this.settings.maxOpenPositions = savedMax;
+      this.settings.maxTradesPerWindow = savedMax;
+    }
+    this.strictSettingsSavedAt = Number(saved.savedAt) > 0 ? Number(saved.savedAt) : null;
+  }
+
+  private persistStrictSettings(): void {
+    const savedAt = Date.now();
+    this.strictSettingsSavedAt = savedAt;
+    DATA_COLLECTOR.saveSystemSetting(STRICT_SETTINGS_KEY, {
+      stake: this.settings.stake,
+      maxOpenPositions: this.settings.maxOpenPositions,
+      savedAt,
+    });
+  }
+
+  /** Re-reads saved strict settings (used after cloud DB hydration on server boot). */
+  public reloadStrictSettings(): void {
+    this.loadPersistedStrictSettings();
+  }
+
+  private getStrictSettingsSnapshot(): StrictSettingsSnapshot {
+    return {
+      stake: this.settings.stake,
+      maxOpenPositions: this.settings.maxOpenPositions,
+      savedAt: this.strictSettingsSavedAt,
+    };
   }
 
   public subscribe(fn: (state: WarRoomStateSnapshot) => void): () => void {
@@ -178,15 +266,41 @@ export class WarRoomController {
     }
   }
 
+  private getLearningAgentSnapshot(): WarRoomStateSnapshot['learningAgent'] {
+    const diag = LEARNING_AGENT.getDiagnostics();
+    const last = diag.lastDecision;
+    return {
+      enabled: diag.config.enabled,
+      authority: diag.config.authority,
+      samples: diag.samples,
+      accuracy: diag.accuracy,
+      lastDecision: last
+        ? {
+            verdict: last.verdict,
+            pWin: last.pWin,
+            confidence: last.confidence,
+            rationale: last.rationale,
+            symbol: last.symbol,
+            at: last.at,
+          }
+        : null,
+    };
+  }
+
   public getSnapshot(): WarRoomStateSnapshot {
     if (this.settings.mode !== 'STANDBY' && !this.timer) {
       this.startLoop();
     }
     const chrono = getChronometerState();
     const recon = RECON_TRACKER.summarize(this.settings.symbol, chrono.windowId);
+    const openPositions = this.bridge ? this.bridge.getSnapshot().openContracts.length : 0;
     return {
       running: this.settings.mode !== 'STANDBY',
-      settings: { ...this.settings },
+      settings: {
+        ...this.settings,
+        maxTradesPerWindow: this.settings.maxOpenPositions,
+      },
+      strictSettings: this.getStrictSettingsSnapshot(),
       chrono,
       recon,
       latestMatrix: this.latestMatrix,
@@ -194,6 +308,8 @@ export class WarRoomController {
       marketRankings: this.marketRankings,
       debateLog: this.debateLog.slice(0, 60),
       tradesInCurrentWindow: this.tradesInWindow.get(chrono.windowId) || 0,
+      openPositions,
+      learningAgent: this.getLearningAgentSnapshot(),
       serverTs: Date.now(),
     };
   }
@@ -228,6 +344,7 @@ export class WarRoomController {
     const prevSymbol = this.settings.symbol;
     const prevAuto = this.settings.autoSelectMarket;
     const prevMode = this.settings.mode;
+    let strictInputsChanged = false;
 
     if (typeof next.symbol === 'string' && /^[A-Za-z0-9_.-]{2,32}$/.test(next.symbol.trim())) {
       this.settings.symbol = next.symbol.trim();
@@ -236,10 +353,24 @@ export class WarRoomController {
       this.settings.autoSelectMarket = next.autoSelectMarket;
     }
     if (typeof next.stake === 'number' && !Number.isNaN(next.stake) && next.stake >= 0.35 && next.stake <= 50000) {
-      this.settings.stake = Number(next.stake.toFixed(2));
+      const normalizedStake = Number(next.stake.toFixed(2));
+      if (normalizedStake !== this.settings.stake) strictInputsChanged = true;
+      this.settings.stake = normalizedStake;
+    }
+    if (next.maxOpenPositions !== undefined) {
+      const parsedMax = parseMaxOpenPositions(next.maxOpenPositions);
+      if (parsedMax === null) {
+        throw new Error(`Max open positions must be a whole number between 1 and 20 (received: ${String(next.maxOpenPositions)}).`);
+      }
+      if (parsedMax !== this.settings.maxOpenPositions) strictInputsChanged = true;
+      this.settings.maxOpenPositions = parsedMax;
+      this.settings.maxTradesPerWindow = parsedMax;
     }
     if (next.mode === 'STANDBY' || next.mode === 'SHADOW' || next.mode === 'AUTONOMOUS') {
       this.settings.mode = next.mode;
+    }
+    if (strictInputsChanged) {
+      this.persistStrictSettings();
     }
     if (typeof next.takeProfitRatio === 'number' && next.takeProfitRatio >= 0.03 && next.takeProfitRatio <= 0.95) {
       this.settings.takeProfitRatio = next.takeProfitRatio;
@@ -376,6 +507,84 @@ export class WarRoomController {
     return { barriers, minSec };
   }
 
+  /** Persist a settlement (live or manual) exactly once, then trigger learning. */
+  private async handleContractSettlement(poc: Record<string, unknown>): Promise<void> {
+    const cid = String(poc.contract_id ?? '');
+    if (!cid || cid === 'NaN' || cid === '0') return;
+    const buy = Number(poc.buy_price ?? 0);
+    const sell = Number(poc.sell_price ?? poc.bid_price ?? 0);
+    const rawProfit = Number(poc.profit);
+    const profit = Number.isFinite(rawProfit) ? rawProfit : Number((sell - buy).toFixed(2));
+    if (!Number.isFinite(profit)) return;
+
+    let existing = TRADE_LEDGER.findByContract('live', cid);
+    if (!existing) {
+      const symbol = String(poc.underlying_symbol || poc.underlying || 'UNKNOWN');
+      TRADE_LEDGER.recordDecision({
+        mode: 'live',
+        account: this.bridge?.getSnapshot().activeLoginid ?? null,
+        contractId: cid,
+        symbol,
+        direction: null,
+        barrier: poc.barrier !== undefined ? String(poc.barrier) : null,
+        stake: buy > 0 ? buy : Math.max(0.35, sell - profit),
+        ask: buy > 0 ? buy : null,
+        payout: Number(poc.payout ?? 0) || null,
+        councilVerdict: 'DERIV_MANUAL_OR_EXTERNAL',
+        context: {
+          extra: { source: 'deriv-poc-settlement', longcode: poc.longcode ?? null },
+        },
+      });
+      existing = TRADE_LEDGER.findByContract('live', cid);
+    }
+    if (!existing || existing.status === 'closed') return;
+    const closed = TRADE_LEDGER.close({
+      mode: 'live',
+      contractId: cid,
+      buyPrice: buy > 0 ? buy : null,
+      sellPrice: sell,
+      profit,
+      source: 'deriv-poc',
+    });
+    if (closed) {
+      LEARNING_ORCHESTRATOR.onTradeClosed(closed);
+      const chrono = getChronometerState();
+      this.pushDebate(
+        chrono.windowId,
+        chrono.elapsedSec,
+        17,
+        'Agent 17 · Settlement Ledger',
+        profit >= 0 ? 'WON' : 'LOST',
+        `Contract #${cid} on ${String(closed.symbol)} settled ${profit >= 0 ? '+' : ''}${profit.toFixed(2)}. Trade stored in the learning ledger and learned from immediately.`
+      );
+    }
+  }
+
+  /** Safety net for settlements missed by the POC stream (profit_table sync). */
+  private reconcileClosedContracts(): void {
+    if (!this.bridge) return;
+    const snap = this.bridge.getSnapshot();
+    for (const c of snap.closedContracts) {
+      const cid = String(c.contract_id ?? '');
+      if (!cid) continue;
+      const existing = TRADE_LEDGER.findByContract('live', cid);
+      if (!existing || existing.status === 'closed') continue;
+      const buy = Number(c.buy_price ?? 0);
+      const sell = Number(c.sell_price ?? 0);
+      const rawProfit = Number(c.profit);
+      const profit = Number.isFinite(rawProfit) ? rawProfit : Number((sell - buy).toFixed(2));
+      const closed = TRADE_LEDGER.close({
+        mode: 'live',
+        contractId: cid,
+        buyPrice: buy > 0 ? buy : null,
+        sellPrice: sell,
+        profit,
+        source: 'profit-table',
+      });
+      if (closed) LEARNING_ORCHESTRATOR.onTradeClosed(closed);
+    }
+  }
+
   private async handleOpenContractTick(poc: Record<string, unknown>): Promise<void> {
     if (!this.bridge || this.settings.mode === 'STANDBY') return;
     if (Number(poc.is_sold ?? 0) === 1 || poc.status !== 'open') return;
@@ -431,10 +640,28 @@ export class WarRoomController {
     }
   }
 
+  /** True when this market/barrier level is already held, so a slot is never wasted on a duplicate. */
+  private hasOpenPositionFor(symbol: string, barrier: string, spot: number): boolean {
+    if (!this.bridge) return false;
+    const offset = Number(barrier);
+    if (!Number.isFinite(offset)) return false;
+    const level = barrier.startsWith('+') || barrier.startsWith('-') ? spot + offset : offset;
+    if (!Number.isFinite(level)) return false;
+    const tolerance = Math.max(0.005, Math.abs(level) * 1e-6);
+    return this.bridge.getSnapshot().openContracts.some((c) => {
+      if (String(c.underlying_symbol || c.underlying || c.symbol || '') !== symbol) return false;
+      const rawBarrier = c.barrier;
+      if (rawBarrier === undefined || rawBarrier === null || rawBarrier === '') return false;
+      const openLevel = Number(rawBarrier);
+      return Number.isFinite(openLevel) && Math.abs(openLevel - level) <= tolerance;
+    });
+  }
+
   public async runSingleCycle(forcePreview = false): Promise<WarRoomStateSnapshot> {
     if (this.cycleBusy) return this.getSnapshot();
     this.cycleBusy = true;
     try {
+      this.reconcileClosedContracts();
       const chrono = getChronometerState();
       const snap = this.bridge?.getSnapshot();
       const activeAccount = snap?.activeAccount;
@@ -750,7 +977,6 @@ export class WarRoomController {
 
       this.latestMatrix = winner.evaluated.map((e) => e.cell);
       this.latestVotes = winner.council.votes;
-      const arbiter = winner.council.votes[winner.council.votes.length - 1];
 
       for (const aid of [4, 8, 13, 15, 20]) {
         const v = winner.council.votes.find((item) => item.agentId === aid);
@@ -766,37 +992,247 @@ export class WarRoomController {
         }
       }
 
-      const tradedCount = this.tradesInWindow.get(chrono.windowId) || 0;
-      const quoteAgeMs = winner.topQuote.quotedAt ? Date.now() - winner.topQuote.quotedAt : 0;
-      if (
-        this.settings.mode === 'AUTONOMOUS' &&
-        this.bridge &&
-        activeAccount &&
-        arbiter.verdict === 'APPROVE' &&
-        winner.topQuote.proposalId &&
-        quoteAgeMs <= 8000 &&
-        tradedCount < this.settings.maxTradesPerWindow
-      ) {
+      let tradedCount = this.tradesInWindow.get(chrono.windowId) || 0;
+
+      // Strict max-open-positions fill: every council-approved executable market is
+      // opened at the saved fixed stake until the saved open-position cap is reached.
+      const bridge = this.bridge;
+      if (this.settings.mode === 'AUTONOMOUS' && bridge && activeAccount) {
+        const openPositionsNow = bridge.getSnapshot().openContracts.length;
+        const strictCap = this.settings.maxOpenPositions;
+        const slots = computeExecutableSlots(strictCap, openPositionsNow);
         const acctTag = `${activeAccount.isVirtual ? 'Demo' : 'Real'} ${activeAccount.loginid}`;
-        try {
-          const bought = await this.bridge.buyContract(winner.topQuote.proposalId, winner.topQuote.askPrice);
-          this.tradesInWindow.set(chrono.windowId, tradedCount + 1);
-          this.pushDebate(
-            chrono.windowId,
-            chrono.elapsedSec,
-            20,
-            'Agent 20 · Live Deriv Execution',
-            'EXECUTED',
-            `[${acctTag}] Bought NOTOUCH #${String(bought.contract_id)} on ${winner.topCell.symbol} (${winner.topCell.barrier} ${winner.topCell.durationVal}${winner.topCell.durationUnit}) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} (buy @ ${String(bought.buy_price)}).`
+        const isFreshQuote = (quotedAt?: number) =>
+          Boolean(quotedAt) && Date.now() - Number(quotedAt) <= 8000;
+
+        // The universal learning agent is the FINAL arbiter for every live signal
+        // whenever its guard toggle is ON. When OFF it is bypassed entirely.
+        type Candidate = MarketEvalResult & {
+          agentDecision: AgentDecision | null;
+          patternScore: number;
+          digitEdge: number;
+          armWinRate?: number;
+          armTrials?: number;
+          linucbScore: number;
+        };
+        const agentEnabled = LEARNING_AGENT.isEnabled();
+        const executable: Candidate[] = [];
+        for (const m of marketEvaluations) {
+          const arbiter = m.council.votes[m.council.votes.length - 1];
+          if (
+            m.council.consensusVerdict !== 'EXECUTE' ||
+            arbiter?.verdict !== 'APPROVE' ||
+            !m.topQuote.proposalId ||
+            !isFreshQuote(m.topQuote.quotedAt)
+          ) {
+            continue;
+          }
+          const patternScore = PATTERN_LAB.getPatternScore(m.symbol, m.topCell.direction);
+          const digitEdge = PATTERN_LAB.getDigitEdge(m.symbol);
+          const armBucket = Math.floor(chrono.elapsedSec / 10) * 10;
+          let topArm: ReturnType<typeof MATRIX_LAB.selectArms>[number] | undefined;
+          try {
+            topArm = MATRIX_LAB.selectArms(m.symbol, armBucket, 1)[0];
+          } catch {
+            topArm = undefined;
+          }
+          const linucbScore = LEARNING_ENGINE.scoreLinUCB(
+            `${m.symbol}:${m.topCell.durationVal}${m.topCell.durationUnit}:${m.topCell.direction}`,
+            {
+              elapsedSec: chrono.elapsedSec,
+              volRatio: m.recon.volRatio,
+              hurst: m.recon.hurstExponent,
+              fptProb: m.topCell.fptSurvivalProb,
+              yieldNorm: m.topCell.yieldPct / 100,
+            }
           );
-        } catch (buyErr) {
+          let agentDecision: AgentDecision | null = null;
+          if (agentEnabled) {
+            agentDecision = LEARNING_AGENT.decide({
+              symbol: m.symbol,
+              direction: m.topCell.direction,
+              barrier: m.topCell.barrier,
+              durationSec: m.topCell.durationSecEquiv,
+              stake: this.settings.stake,
+              ask: m.topCell.askPrice,
+              payout: m.topCell.payout,
+              breakEven: m.topCell.breakEvenWinProb,
+              fptProb: m.topCell.fptSurvivalProb,
+              posteriorProb: m.topCell.posteriorSurvivalProb,
+              blendedProb: m.topCell.blendedSurvivalProb,
+              ev: m.topCell.expectedValuePerDollar,
+              kelly: m.topCell.kellyFraction,
+              elapsedSec: chrono.elapsedSec,
+              volRatio: m.recon.volRatio,
+              hurst: m.recon.hurstExponent,
+              driftPerSec: m.recon.driftPerSec,
+              tickVelocity: m.recon.tickVelocity,
+              approvals: m.council.approvals,
+              hardVetoes: m.council.hardVetoes,
+              weightedSurvivalProb: m.council.weightedSurvivalProb,
+              linucbScore,
+              councilVerdict: m.council.consensusVerdict,
+              armWinRate: topArm?.meanWinRate,
+              armTrials: topArm ? topArm.cfTrials + topArm.ptTrials : 0,
+              patternScore,
+              digitEdge,
+            });
+            if (!agentDecision.approve) {
+              this.pushDebate(
+                chrono.windowId,
+                chrono.elapsedSec,
+                21,
+                'Universal Learning Agent · Final Arbiter',
+                'VETO',
+                `[${m.symbol} ${m.topCell.barrier}] ${agentDecision.rationale}`
+              );
+              continue;
+            }
+          }
+          executable.push({
+            ...m,
+            agentDecision,
+            patternScore,
+            digitEdge,
+            armWinRate: topArm?.meanWinRate,
+            armTrials: topArm ? topArm.cfTrials + topArm.ptTrials : 0,
+            linucbScore,
+          });
+        }
+
+        if (executable.length > 0 && slots === 0) {
           this.pushDebate(
             chrono.windowId,
             chrono.elapsedSec,
             20,
-            'Agent 20 · Execution Rejected',
-            'VETO',
-            `[${acctTag}] Deriv rejected buy for ${winner.topCell.symbol} (${winner.topCell.barrier}): ${buyErr instanceof Error ? buyErr.message : 'Unknown execution error'}`
+            'Agent 20 · Position Limit Guard',
+            'HOLD',
+            `[${acctTag}] ${executable.length} executable position(s) blocked: ${openPositionsNow}/${strictCap} open positions already at the saved strict cap.`
+          );
+        }
+
+        // Fill every free slot in parallel so each candidate is bought on its own fresh quote.
+        const candidates: Candidate[] = [];
+        let blockedDuplicates = 0;
+        for (const candidate of executable) {
+          if (candidates.length >= slots) break;
+          if (this.hasOpenPositionFor(candidate.topCell.symbol, candidate.topCell.barrier, candidate.topCell.spot)) {
+            blockedDuplicates += 1;
+            continue;
+          }
+          candidates.push(candidate);
+        }
+
+        let executed = 0;
+        const settlements = await Promise.allSettled(
+          candidates.map((candidate) => bridge.buyContract(candidate.topQuote.proposalId, candidate.topQuote.askPrice))
+        );
+        settlements.forEach((settlement, idx) => {
+          const candidate = candidates[idx];
+          if (settlement.status === 'fulfilled') {
+            const bought = settlement.value;
+            executed += 1;
+            tradedCount += 1;
+            this.tradesInWindow.set(chrono.windowId, tradedCount);
+            try {
+              const contractId = String(bought.contract_id ?? '');
+              const agentVotes: Record<number, number> = {};
+              for (const vote of candidate.council.votes) {
+                agentVotes[vote.agentId] = vote.survivalProb;
+              }
+              TRADE_LEDGER.recordDecision({
+                mode: 'live',
+                account: activeAccount.loginid,
+                contractId: contractId || null,
+                symbol: candidate.topCell.symbol,
+                direction: candidate.topCell.direction,
+                barrier: candidate.topCell.barrier,
+                barrierLevel:
+                  candidate.topCell.direction === 'UPPER'
+                    ? candidate.topCell.spot + candidate.topCell.barrierDistance
+                    : candidate.topCell.spot - candidate.topCell.barrierDistance,
+                durationSec: candidate.topCell.durationSecEquiv,
+                stake: this.settings.stake,
+                ask: candidate.topCell.askPrice,
+                payout: candidate.topCell.payout,
+                yieldPct: candidate.topCell.yieldPct,
+                breakEven: candidate.topCell.breakEvenWinProb,
+                fptProb: candidate.topCell.fptSurvivalProb,
+                posteriorProb: candidate.topCell.posteriorSurvivalProb,
+                blendedProb: candidate.topCell.blendedSurvivalProb,
+                ev: candidate.topCell.expectedValuePerDollar,
+                kelly: candidate.topCell.kellyFraction,
+                councilVerdict: candidate.council.consensusVerdict,
+                councilApprovals: candidate.council.approvals,
+                councilVetoes: candidate.council.hardVetoes,
+                windowId: chrono.windowId,
+                entryElapsedSec: chrono.elapsedSec,
+                context: {
+                  windowId: chrono.windowId,
+                  entryElapsedSec: chrono.elapsedSec,
+                  volRatio: candidate.recon.volRatio,
+                  hurst: candidate.recon.hurstExponent,
+                  driftPerSec: candidate.recon.driftPerSec,
+                  tickVelocity: candidate.recon.tickVelocity,
+                  reconHigh: candidate.recon.reconHigh,
+                  reconLow: candidate.recon.reconLow,
+                  approvals: candidate.council.approvals,
+                  hardVetoes: candidate.council.hardVetoes,
+                  weightedSurvivalProb: candidate.council.weightedSurvivalProb,
+                  linucbScore: candidate.linucbScore,
+                  armWinRate: candidate.armWinRate,
+                  armTrials: candidate.armTrials,
+                  patternScore: candidate.patternScore,
+                  digitEdge: candidate.digitEdge,
+                  agentVotes,
+                  agent: candidate.agentDecision
+                    ? {
+                        verdict: candidate.agentDecision.verdict,
+                        pWin: candidate.agentDecision.pWin,
+                        confidence: candidate.agentDecision.confidence,
+                        modelVersion: candidate.agentDecision.modelVersion,
+                        rationale: candidate.agentDecision.rationale,
+                        experts: candidate.agentDecision.experts,
+                      }
+                    : undefined,
+                },
+              });
+            } catch (ledgerErr) {
+              console.error(
+                '[TradeLedger] Failed to record live execution:',
+                ledgerErr instanceof Error ? ledgerErr.message : ledgerErr
+              );
+            }
+            this.pushDebate(
+              chrono.windowId,
+              chrono.elapsedSec,
+              20,
+              'Agent 20 · Live Deriv Execution',
+              'EXECUTED',
+              `[${acctTag}] Bought NOTOUCH #${String(bought.contract_id)} on ${candidate.topCell.symbol} (${candidate.topCell.barrier} ${candidate.topCell.durationVal}${candidate.topCell.durationUnit}) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} (buy @ ${String(bought.buy_price)}) · position ${Math.min(openPositionsNow + executed, strictCap)}/${strictCap}.`
+            );
+          } else {
+            this.pushDebate(
+              chrono.windowId,
+              chrono.elapsedSec,
+              20,
+              'Agent 20 · Execution Rejected',
+              'VETO',
+              `[${acctTag}] Deriv rejected buy for ${candidate.topCell.symbol} (${candidate.topCell.barrier}): ${
+                settlement.reason instanceof Error ? settlement.reason.message : 'Unknown execution error'
+              }`
+            );
+          }
+        });
+
+        if (executed > 0) {
+          this.pushDebate(
+            chrono.windowId,
+            chrono.elapsedSec,
+            20,
+            'Agent 20 · Position Fill Summary',
+            'EXECUTED',
+            `[${acctTag}] Opened ${executed} position(s) at ${this.settings.stake.toFixed(2)} ${activeAccount.currency} each (strict cap ${this.settings.maxOpenPositions})${blockedDuplicates > 0 ? ` · ${blockedDuplicates} duplicate market/barrier entr${blockedDuplicates === 1 ? 'y' : 'ies'} skipped` : ''}.`
           );
         }
       }
@@ -835,6 +1271,13 @@ class WarRoomManager {
       this.controllers.set(sessionId, ctrl);
     }
     return ctrl;
+  }
+
+  public reloadPersistedStrictSettings(): void {
+    this.previewController.reloadStrictSettings();
+    for (const ctrl of this.controllers.values()) {
+      ctrl.reloadStrictSettings();
+    }
   }
 }
 

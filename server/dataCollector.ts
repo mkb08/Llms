@@ -151,6 +151,12 @@ export class SyndicateDataCollector {
         evaluations INTEGER NOT NULL DEFAULT 0,
         updated_at REAL NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS system_settings (
+        setting_key TEXT PRIMARY KEY,
+        setting_json TEXT NOT NULL,
+        updated_at REAL NOT NULL
+      );
     `);
   }
 
@@ -238,6 +244,12 @@ export class SyndicateDataCollector {
           evaluations INTEGER NOT NULL DEFAULT 0,
           updated_at DOUBLE PRECISION NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS system_settings (
+          setting_key TEXT PRIMARY KEY,
+          setting_json TEXT NOT NULL,
+          updated_at DOUBLE PRECISION NOT NULL
+        );
       `);
 
       // Hydrate beta priors from Neon into local SQLite
@@ -280,6 +292,24 @@ export class SyndicateDataCollector {
       `);
       for (const w of weights.rows) {
         upsertWeight.run(Number(w.agent_id), w.agent_name, Number(w.weight), Number(w.evaluations), Number(w.updated_at));
+      }
+
+      // Hydrate saved strict settings (stake / max open positions) — newest write wins
+      const settings = await this.pgPool.query<{
+        setting_key: string;
+        setting_json: string;
+        updated_at: number;
+      }>('SELECT setting_key, setting_json, updated_at FROM system_settings');
+      const upsertSetting = this.db.prepare(`
+        INSERT INTO system_settings (setting_key, setting_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(setting_key) DO UPDATE SET
+          setting_json = excluded.setting_json,
+          updated_at = excluded.updated_at
+        WHERE excluded.updated_at > system_settings.updated_at
+      `);
+      for (const s of settings.rows) {
+        upsertSetting.run(s.setting_key, s.setting_json, Number(s.updated_at));
       }
 
       // Hydrate recent post-mortems if SQLite is empty
@@ -342,6 +372,29 @@ export class SyndicateDataCollector {
 
   public isPostgresActive(): boolean {
     return this.pgReady && this.pgPool !== null;
+  }
+
+  /** Shared SQLite handle for the learning-stack tables (ledger, lab, lessons, patterns). */
+  public getDb(): DatabaseSync {
+    return this.db;
+  }
+
+  /** Postgres pool when the cloud database is configured and healthy. */
+  public getPgPoolIfReady(): Pool | null {
+    return this.isPostgresActive() ? this.pgPool : null;
+  }
+
+  /** Mirror a hand-written statement to Postgres (same contract as internal mirror writes). */
+  public mirrorWrite(text: string, values: unknown[]): void {
+    this.mirrorQuery(text, values);
+  }
+
+  /** Latest stored recon summary for a closed window (used by the matrix lab). */
+  public getWindowSummary(windowId: number, symbol: string): Record<string, unknown> | null {
+    const row = this.db
+      .prepare('SELECT * FROM windows WHERE window_id = ? AND symbol = ?')
+      .get(windowId, symbol) as Record<string, unknown> | undefined;
+    return row ?? null;
   }
 
   public getStorageMode(): 'neon-postgres' | 'sqlite-local' {
@@ -722,6 +775,41 @@ export class SyndicateDataCollector {
     return this.db
       .prepare('SELECT agent_id, agent_name, weight FROM agent_weights ORDER BY agent_id ASC')
       .all() as { agent_id: number; agent_name: string; weight: number }[];
+  }
+
+  public saveSystemSetting(key: string, value: unknown): void {
+    const json = JSON.stringify(value);
+    const now = Date.now() / 1000;
+    this.db
+      .prepare(
+        `INSERT INTO system_settings (setting_key, setting_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(setting_key) DO UPDATE SET
+           setting_json = excluded.setting_json,
+           updated_at = excluded.updated_at`
+      )
+      .run(key, json, now);
+
+    this.mirrorQuery(
+      `INSERT INTO system_settings (setting_key, setting_json, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (setting_key) DO UPDATE SET
+         setting_json = EXCLUDED.setting_json,
+         updated_at = EXCLUDED.updated_at`,
+      [key, json, now]
+    );
+  }
+
+  public loadSystemSetting<T>(key: string): T | null {
+    const row = this.db.prepare('SELECT setting_json FROM system_settings WHERE setting_key = ?').get(key) as
+      | { setting_json: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.setting_json) as T;
+    } catch {
+      return null;
+    }
   }
 
   public recordPostMortem(pm: {

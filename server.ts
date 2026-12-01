@@ -19,6 +19,14 @@ import { DATA_COLLECTOR } from './server/dataCollector.ts';
 import { LEARNING_ENGINE } from './server/selfLearningEngine.ts';
 import { evaluateAll20Agents } from './server/agentsNotouch.ts';
 import { ensureBridgeTickIngestion, WAR_ROOM_MANAGER } from './server/warRoomCouncil.ts';
+import { LEARNING_ORCHESTRATOR } from './server/learningOrchestrator.ts';
+import { LEARNING_AGENT } from './server/learningAgent.ts';
+import { TRADE_LEDGER } from './server/tradeLedger.ts';
+import { MATRIX_LAB } from './server/matrixLab.ts';
+import { PATTERN_LAB } from './server/patternLab.ts';
+import { RL_POLICY } from './server/rlPolicy.ts';
+import { STRATEGY_DISCOVERY } from './server/strategyDiscovery.ts';
+import { LESSON_STORE } from './server/lessonStore.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -59,6 +67,10 @@ function resolveAppBaseUrl(req: Request): string {
 
 async function startServer() {
   await LEARNING_ENGINE.init();
+  // Saved stake / max-open-positions may have been hydrated from the cloud DB during init.
+  WAR_ROOM_MANAGER.reloadPersistedStrictSettings();
+  // Trade ledger, matrix lab, patterns, RL, strategy search, lessons, learning agent.
+  await LEARNING_ORCHESTRATOR.init();
 
   const app = express();
   app.set('trust proxy', true);
@@ -431,7 +443,14 @@ async function startServer() {
   });
 
   app.get('/api/learning/state', (_req: Request, res: Response) => {
-    res.json(LEARNING_ENGINE.getStateSummary());
+    const base = LEARNING_ENGINE.getStateSummary();
+    res.json({
+      ...base,
+      learningAgent: LEARNING_AGENT.getDiagnostics().config,
+      ledger: TRADE_LEDGER.getStats(),
+      lab: { arms: MATRIX_LAB.getSummary().arms, shadowOpen: MATRIX_LAB.getSummary().shadowOpen },
+      lessons: LESSON_STORE.getCounts(),
+    });
   });
 
   app.post('/api/learning/replay', async (req: Request, res: Response) => {
@@ -494,8 +513,12 @@ async function startServer() {
       return;
     }
     const ctrl = WAR_ROOM_MANAGER.getController(sid, bridge);
-    const next = ctrl.updateSettings(req.body ?? {});
-    res.json(next);
+    try {
+      const next = ctrl.updateSettings(req.body ?? {});
+      res.json(next);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid War Room settings.' });
+    }
   });
 
   app.post('/api/war-room/pulse', async (req: Request, res: Response) => {
@@ -531,6 +554,98 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'BrainRouter evaluation error.' });
     }
+  });
+
+  app.get('/api/learning/agent', (_req: Request, res: Response) => {
+    res.json(LEARNING_AGENT.getDiagnostics());
+  });
+
+  app.post('/api/learning/agent', (req: Request, res: Response) => {
+    const enabled = req.body?.enabled;
+    if (typeof enabled !== 'boolean') {
+      res.status(400).json({ error: 'Body must include { enabled: boolean }.' });
+      return;
+    }
+    const config = LEARNING_AGENT.setEnabled(enabled);
+    res.json({ config, diagnostics: LEARNING_AGENT.getDiagnostics() });
+  });
+
+  app.get('/api/learning/ledger', (req: Request, res: Response) => {
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit ?? 50) || 50));
+    const mode = req.query.mode === 'live' || req.query.mode === 'shadow' ? req.query.mode : undefined;
+    const rows = TRADE_LEDGER.getRecent(limit, mode).map((row) => {
+      let context: unknown = null;
+      try {
+        context = row.context_json ? JSON.parse(String(row.context_json)) : null;
+      } catch {
+        context = null;
+      }
+      const { context_json: _omit, ...rest } = row;
+      return { ...rest, context };
+    });
+    res.json({ stats: TRADE_LEDGER.getStats(), trades: rows });
+  });
+
+  app.get('/api/learning/lab', (req: Request, res: Response) => {
+    const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim() : '';
+    res.json({
+      summary: MATRIX_LAB.getSummary(),
+      arms: symbol ? MATRIX_LAB.getArmStats(symbol, 25) : [],
+    });
+  });
+
+  app.get('/api/learning/patterns', (_req: Request, res: Response) => {
+    res.json(PATTERN_LAB.getSummary());
+  });
+
+  app.get('/api/learning/strategies', (_req: Request, res: Response) => {
+    res.json(STRATEGY_DISCOVERY.getSummary());
+  });
+
+  app.get('/api/learning/rl', (_req: Request, res: Response) => {
+    res.json(RL_POLICY.getSummary());
+  });
+
+  app.get('/api/learning/lessons', (req: Request, res: Response) => {
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit ?? 25) || 25));
+    res.json({ lessons: LESSON_STORE.getRecent(limit), counts: LESSON_STORE.getCounts() });
+  });
+
+  app.get('/api/learning/research', (_req: Request, res: Response) => {
+    res.json({ sources: LESSON_STORE.getResearch(20), allowlist: LESSON_STORE.getAllowlist() });
+  });
+
+  app.post('/api/learning/research', async (req: Request, res: Response) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!url) {
+      res.status(400).json({ error: 'Body must include { url }.' });
+      return;
+    }
+    try {
+      const source = await LESSON_STORE.ingestUrl(url);
+      res.json({ source, allowlist: LESSON_STORE.getAllowlist() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Research ingestion failed.' });
+    }
+  });
+
+  app.post('/api/learning/research/status', (req: Request, res: Response) => {
+    const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    const status = req.body?.status;
+    if (!id || (status !== 'validated' && status !== 'rejected' && status !== 'unverified')) {
+      res.status(400).json({ error: 'Body must include { id, status: validated|rejected|unverified }.' });
+      return;
+    }
+    LESSON_STORE.setResearchStatus(id, status);
+    res.json({ sources: LESSON_STORE.getResearch(20) });
+  });
+
+  app.get('/api/learning/worker', (_req: Request, res: Response) => {
+    res.json(LEARNING_ORCHESTRATOR.getStats());
+  });
+
+  app.get('/api/learning/stack', (_req: Request, res: Response) => {
+    res.json(LEARNING_ORCHESTRATOR.getDiagnostics());
   });
 
   if (IS_PROD) {
