@@ -228,9 +228,17 @@ export interface WarRoomStateSnapshot {
     autoSelectMarket: boolean;
     stake: number;
     mode: WarRoomMode;
+    /** Strict saved cap on concurrent open positions. */
+    maxOpenPositions: number;
+    /** Mirrors maxOpenPositions (legacy field). */
     maxTradesPerWindow: number;
     takeProfitRatio: number;
     rescueDistanceRatio: number;
+  };
+  strictSettings?: {
+    stake: number;
+    maxOpenPositions: number;
+    savedAt: number | null;
   };
   chrono: ChronometerState;
   recon: ReconSummary;
@@ -239,9 +247,26 @@ export interface WarRoomStateSnapshot {
   marketRankings: MarketCandidateRank[];
   debateLog: DebateMessage[];
   tradesInCurrentWindow: number;
+  openPositions?: number;
+  learningAgent?: LearningAgentSnapshot;
   sessionExpired?: boolean;
   /** Server timestamp (ms) when snapshot was generated. */
   serverTs?: number;
+}
+
+export interface LearningAgentSnapshot {
+  enabled: boolean;
+  authority: string;
+  samples: number;
+  accuracy: number;
+  lastDecision: {
+    verdict: string;
+    pWin: number;
+    confidence: number;
+    rationale: string;
+    symbol: string;
+    at: number;
+  } | null;
 }
 
 export type WorkspaceTab = 'overview' | 'warroom' | 'deriv' | 'matrix' | 'council' | 'deploy';
