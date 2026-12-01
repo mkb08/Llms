@@ -1,3 +1,4 @@
+import MarketPolicyControls from './MarketPolicyControls';
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
@@ -282,6 +283,7 @@ export function LearningEngineSection() {
 
   return (
     <div className="space-y-6">
+      <MarketPolicyControls learning />
       {/* Guard toggle + agent summary */}
       <section className="border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
@@ -292,7 +294,7 @@ export function LearningEngineSection() {
             <h2 className="text-xl font-semibold text-slate-900 dark:text-slate-50">Universal Learning Agent</h2>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
               An online meta-learner over the 20-agent council, Bayes posteriors, the matrix-lab bandit, RL timing
-              and pattern evidence. It learns from every closed trade the moment it settles. When the guard is ON it is
+              and pattern evidence. It learns from eligible closed trades when they settle. When the guard is ON it is
               the <strong>final arbiter</strong> for every live signal; hard risk rules always sit outside it.
             </p>
           </div>

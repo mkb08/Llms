@@ -1,3 +1,4 @@
+import { learningMarketFilter } from './marketPolicy.ts';
 import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 
@@ -96,15 +97,16 @@ export class PayoutModel {
    * Payout falls as the barrier gets safer (larger z), so slope is expected negative.
    */
   public fitFromArchive(limit = 400): PayoutCalibration {
+    const { sql, params } = learningMarketFilter();
     const db = DATA_COLLECTOR.getDb();
     const rows = db
       .prepare(
         `SELECT spot, barrier, duration_sec, ask_price, payout, fpt_prob
          FROM matrix_snapshots
-         WHERE ask_price > 0 AND payout > ask_price AND duration_sec > 0
+         WHERE ask_price > 0 AND payout > ask_price AND duration_sec > 0 ${sql}
          ORDER BY id DESC LIMIT ?`
       )
-      .all(limit) as {
+      .all(...params, limit) as {
       spot: number;
       barrier: string;
       duration_sec: number;

@@ -1,3 +1,4 @@
+import { canLearnMarket, getMarketPolicy } from './marketPolicy.ts';
 import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 
@@ -168,7 +169,9 @@ export class StrategyDiscovery {
     let trials = 0;
     let wins = 0;
     let pnl = 0;
+    const scope = getMarketPolicy();
     for (const arm of arms) {
+      if (!canLearnMarket(arm.symbol, scope)) continue;
       let cfg: { entryBucket: number; barrierPct: number; durationSec: number; direction: string };
       try {
         cfg = JSON.parse(arm.config_json);

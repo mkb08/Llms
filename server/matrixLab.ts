@@ -1,3 +1,4 @@
+import { canLearnMarket, getMarketPolicy } from './marketPolicy.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
 import { PAPER_BROKER, PAYOUT_MODEL, ShadowContract } from './shadowBroker.ts';
@@ -153,6 +154,7 @@ export class MatrixLab {
 
   /** Dense counterfactual replay of every arm over one closed window. */
   public evaluateWindow(windowId: number, symbol: string, deep: boolean): number {
+    if (!canLearnMarket(symbol)) return 0;
     this.init();
     const rows = DATA_COLLECTOR.getTicksForWindow(windowId, symbol);
     if (rows.length < 8) return 0;
@@ -411,7 +413,8 @@ export class MatrixLab {
 
     const bucket = Math.floor(chrono.elapsedSec / 10) * 10;
     let opened = 0;
-    for (const symbol of DEEP_SYMBOLS) {
+    const policy = getMarketPolicy();
+    for (const symbol of policy.learnAllMarkets ? [...new Set([...DEEP_SYMBOLS, ...policy.autoTradeMarkets])] : policy.autoTradeMarkets) {
       if (PAPER_BROKER.getOpenContracts().length >= MAX_SHADOW_OPEN) break;
       const recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
       if (recon.tickCount < 6 || recon.currentPrice <= 0) continue;
@@ -526,7 +529,7 @@ export class MatrixLab {
   }
 
   private updateArmOutcome(contract: ShadowContract): void {
-    if (!contract.armKey) return;
+    if (!contract.armKey || !canLearnMarket(contract.symbol)) return;
     const won = contract.status === 'won';
     const profit = Number(contract.profit ?? 0);
     const db = DATA_COLLECTOR.getDb();
