@@ -20,6 +20,12 @@ import {
   RECON_TRACKER,
   type WindowToggleConfig,
 } from './server/windowMatrix.ts';
+import {
+  type ContractToggleConfig,
+  type ContractTypeId,
+  normalizeContractToggles,
+  normalizeContractType,
+} from './server/contractTypes.ts';
 import { DATA_COLLECTOR } from './server/dataCollector.ts';
 import { LEARNING_ENGINE } from './server/selfLearningEngine.ts';
 import { evaluateAll20Agents } from './server/agentsNotouch.ts';
@@ -200,6 +206,26 @@ function resolveWindowToggles(
     },
     Boolean(base.allowFull5mWindow)
   );
+}
+
+function resolveContractToggles(
+  base: Partial<ContractToggleConfig>,
+  input?: Record<string, unknown> | null
+): ContractToggleConfig {
+  const nested =
+    input?.contractToggles && typeof input.contractToggles === 'object'
+      ? (input.contractToggles as Record<string, unknown>)
+      : {};
+  const pick = (k: keyof ContractToggleConfig) =>
+    parseBoolParam(input?.[k]) ?? parseBoolParam(nested[k]) ?? base[k];
+  return normalizeContractToggles({
+    allowNotouch: pick('allowNotouch'),
+    allowOnetouch: pick('allowOnetouch'),
+    allowRangeDual: pick('allowRangeDual'),
+    allowExpiryDual: pick('allowExpiryDual'),
+    allowCallPut: pick('allowCallPut'),
+    allowAccu: pick('allowAccu'),
+  });
 }
 
 /** Restore the account's full memory on every successful sign-in / account switch. */
@@ -593,9 +619,17 @@ async function startServer() {
       const durations = Array.isArray(req.body?.durations)
         ? (req.body.durations as { duration: number; durationUnit: string }[]).slice(0, 6)
         : [{ duration: 2, durationUnit: 'm' }];
+      const contractType = req.body?.contractType ? normalizeContractType(req.body.contractType) : undefined;
       const pairs = Array.isArray(req.body?.pairs)
-        ? (req.body.pairs as { barrier: string; duration: number; durationUnit: string }[])
-            .filter((p) => p && typeof p.barrier === 'string' && Number(p.duration) > 0)
+        ? (req.body.pairs as {
+            contractType?: ContractTypeId;
+            barrier: string;
+            barrier2?: string;
+            growthRate?: number;
+            duration: number;
+            durationUnit: string;
+          }[])
+            .filter((p) => p && (typeof p.barrier === 'string' || p.contractType === 'ACCU' || contractType === 'ACCU') && Number(p.duration) > 0)
             .slice(0, 12)
         : undefined;
 
@@ -607,12 +641,12 @@ async function startServer() {
         res.status(400).json({ error: 'Stake must be between 0.35 and 50000.' });
         return;
       }
-      if (barriers.length === 0 && (!pairs || pairs.length === 0)) {
+      if (barriers.length === 0 && (!pairs || pairs.length === 0) && contractType !== 'ACCU') {
         res.status(400).json({ error: 'Provide at least one barrier offset.' });
         return;
       }
 
-      const quotes = await bridge.priceProposalMatrix({ symbol, stake, barriers, durations, pairs });
+      const quotes = await bridge.priceProposalMatrix({ symbol, stake, contractType, barriers, durations, pairs });
       res.json({ quotes });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Proposal matrix failed.' });
@@ -706,9 +740,13 @@ async function startServer() {
       const bridge = sid ? SESSION_MANAGER.getSession(sid) : undefined;
       const ctrlSnap = WAR_ROOM_MANAGER.getController(sid, bridge).getSnapshot();
       const windowToggles = resolveWindowToggles(ctrlSnap.settings, req.body as Record<string, unknown>);
+      const contractToggles = resolveContractToggles(ctrlSnap.settings, req.body as Record<string, unknown>);
       const quotes = Array.isArray(req.body?.quotes)
         ? (req.body.quotes as {
+            contractType?: ContractTypeId | string;
             barrier: string;
+            barrier2?: string;
+            growthRate?: number;
             duration: number;
             durationUnit: string;
             spot: number;
@@ -722,19 +760,24 @@ async function startServer() {
       const cells: MatrixCellEvaluation[] = quotes
         .filter((q) => q && q.askPrice > 0 && q.payout > 0)
         .map((q) => {
-          const direction = String(q.barrier).startsWith('+') ? 'UPPER' : 'LOWER';
+          const ct = normalizeContractType(q.contractType ?? 'NOTOUCH');
+          const direction = ct === 'PUTE' || String(q.barrier).startsWith('-') ? 'LOWER' : 'UPPER';
           const durSec = durationToSeconds(Number(q.duration), String(q.durationUnit));
           const horizonRecon =
             durSec > 300
               ? RECON_TRACKER.summarizeForHorizon(symbol, chrono.windowId, durSec, windowToggles.allowFull5mWindow)
               : recon;
-          const bucket = LEARNING_ENGINE.buildBucketKey(symbol, chrono.elapsedSec, direction, horizonRecon.volRatio, durSec);
+          const rawBucket = LEARNING_ENGINE.buildBucketKey(symbol, chrono.elapsedSec, direction, horizonRecon.volRatio, durSec);
+          const bucket = ct === 'NOTOUCH' ? rawBucket : `${ct}:${rawBucket}`;
           const posterior = LEARNING_ENGINE.getPosterior(bucket);
           const cell = evaluateMatrixCell({
             chrono,
             recon: horizonRecon,
             symbol,
+            contractType: ct,
             barrier: String(q.barrier),
+            barrier2: q.barrier2 !== undefined ? String(q.barrier2) : undefined,
+            growthRate: q.growthRate !== undefined ? Number(q.growthRate) : undefined,
             durationVal: Number(q.duration),
             durationUnit: String(q.durationUnit),
             spot: Number(q.spot || horizonRecon.currentPrice || 100),
@@ -763,13 +806,16 @@ async function startServer() {
               hurst: horizonRecon.hurstExponent,
               fptProb: cell.fptSurvivalProb,
               yieldNorm: cell.yieldPct / 100,
+              contractType: ct,
+              barrier2: cell.barrier2,
+              growthRate: cell.growthRate,
             },
           });
           return cell;
         })
         .sort((a, b) => b.score - a.score);
 
-      res.json({ chrono, recon, cells, windowToggles });
+      res.json({ chrono, recon, cells, windowToggles, contractToggles });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Matrix evaluation error.' });
     }
@@ -819,6 +865,7 @@ async function startServer() {
       const snap = bridge?.getSnapshot();
       const ctrlSnap = WAR_ROOM_MANAGER.getController(sid, bridge).getSnapshot();
       const windowToggles = resolveWindowToggles(ctrlSnap.settings, req.body as Record<string, unknown>);
+      const contractToggles = resolveContractToggles(ctrlSnap.settings, req.body as Record<string, unknown>);
 
       const chrono = getChronometerState(undefined, windowToggles);
       const durSec =
@@ -838,6 +885,7 @@ async function startServer() {
         accountBalance: snap?.activeAccount?.balance ?? 0,
         stake,
         windowToggles,
+        contractToggles,
       });
 
       res.json({
@@ -845,6 +893,7 @@ async function startServer() {
         recon,
         allowFull5mWindow: windowToggles.allowFull5mWindow,
         windowToggles,
+        contractToggles,
         ...evaluation,
       });
     } catch (err) {

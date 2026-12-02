@@ -24,6 +24,18 @@ import {
   parseMaxOpenPositions,
 } from './positionLimits.ts';
 import {
+  activeContractLabels,
+  anyContractEnabled,
+  type ContractToggleConfig,
+  type ContractTypeId,
+  DEFAULT_CONTRACT_TOGGLES,
+  getEnabledContractTypes,
+  isDualBarrierContract,
+  loadScopedContractToggles,
+  normalizeContractToggles,
+  normalizeContractType,
+} from './contractTypes.ts';
+import {
   activeWindowLabels,
   anyWindowEnabled,
   type ChronometerState,
@@ -41,7 +53,7 @@ import {
 
 export type WarRoomMode = 'STANDBY' | 'SHADOW' | 'AUTONOMOUS';
 
-export interface WarRoomSettings extends WindowToggleConfig {
+export interface WarRoomSettings extends WindowToggleConfig, ContractToggleConfig {
   symbol: string;
   autoSelectMarket: boolean;
   stake: number;
@@ -68,6 +80,12 @@ export interface PersistedRunState {
   allow30mWindow?: boolean;
   allow1hWindow?: boolean;
   allow4hWindow?: boolean;
+  allowNotouch?: boolean;
+  allowOnetouch?: boolean;
+  allowRangeDual?: boolean;
+  allowExpiryDual?: boolean;
+  allowCallPut?: boolean;
+  allowAccu?: boolean;
   stoppedByUser: boolean;
   updatedAt: number;
 }
@@ -81,6 +99,12 @@ export interface StrictSettingsSnapshot {
   allow30mWindow: boolean;
   allow1hWindow: boolean;
   allow4hWindow: boolean;
+  allowNotouch: boolean;
+  allowOnetouch: boolean;
+  allowRangeDual: boolean;
+  allowExpiryDual: boolean;
+  allowCallPut: boolean;
+  allowAccu: boolean;
   savedAt: number | null;
 }
 
@@ -88,6 +112,7 @@ export interface MarketCandidateRank {
   symbol: string;
   tickCount: number;
   volRatio: number;
+  bestContractType?: ContractTypeId;
   bestBarrier: string;
   bestDuration: string;
   bestEvPct: number;
@@ -169,7 +194,7 @@ export function ensureBridgeTickIngestion(bridge: DerivSessionBridge): void {
         const { chrono, summary, closedWindow } = RECON_TRACKER.ingestTick(sym, quote, epoch);
         DATA_COLLECTOR.recordTick(chrono.windowId, sym, epoch, quote, chrono.elapsedSec);
         DATA_COLLECTOR.upsertWindowSummary(summary);
-        if (closedWindow) {
+        if (closedWindow && anyContractEnabled(loadScopedContractToggles())) {
           LEARNING_ENGINE.runCounterfactualReplay(closedWindow.windowId, closedWindow.symbol);
           LEARNING_ORCHESTRATOR.onWindowClosed(closedWindow.windowId, closedWindow.symbol);
         }
@@ -281,6 +306,7 @@ export function scoreSignalProfitability(params: {
 
 export interface ExistingOpenContractRef {
   symbol: string;
+  contractType?: ContractTypeId;
   barrierLevel: number | null;
   direction?: 'UPPER' | 'LOWER' | null;
   durationSec?: number | null;
@@ -306,24 +332,33 @@ export function isDuplicateSignalForPortfolio(
   existingOpen: ExistingOpenContractRef[],
   selectedInCycle: PortfolioCandidate[]
 ): boolean {
+  const candCt = normalizeContractType(candidate.cell.contractType ?? 'NOTOUCH');
   const candLevel = resolveBarrierLevel(candidate.cell.barrier, candidate.cell.spot);
-  if (candLevel === null) return false;
   const candDur = candidate.cell.durationSecEquiv;
   const levelTolerance = Math.max(
     0.005,
-    Math.abs(candLevel) * 1e-6,
+    candLevel !== null ? Math.abs(candLevel) * 1e-6 : 0.01,
     candidate.cell.barrierDistance * 0.12
   );
 
   for (const prev of selectedInCycle) {
     if (prev.symbol !== candidate.symbol) continue;
+    const prevCt = normalizeContractType(prev.cell.contractType ?? 'NOTOUCH');
+    if (prevCt !== candCt) continue;
+    if (candCt === 'ACCU') return true;
     if (prev.cell.direction !== candidate.cell.direction) continue;
     const prevLevel = resolveBarrierLevel(prev.cell.barrier, prev.cell.spot);
-    if (prevLevel !== null && Math.abs(prevLevel - candLevel) <= levelTolerance && Math.abs(prev.cell.durationSecEquiv - candDur) <= 20) {
+    if (
+      candLevel !== null &&
+      prevLevel !== null &&
+      Math.abs(prevLevel - candLevel) <= levelTolerance &&
+      Math.abs(prev.cell.durationSecEquiv - candDur) <= 20
+    ) {
       return true;
     }
     if (
       prev.cell.barrier === candidate.cell.barrier &&
+      (prev.cell.barrier2 || '') === (candidate.cell.barrier2 || '') &&
       Math.abs(prev.cell.durationSecEquiv - candDur) <= 20
     ) {
       return true;
@@ -332,6 +367,10 @@ export function isDuplicateSignalForPortfolio(
 
   for (const ref of existingOpen) {
     if (ref.symbol !== candidate.symbol) continue;
+    const refCt = normalizeContractType(ref.contractType ?? 'NOTOUCH');
+    if (refCt !== candCt) continue;
+    if (candCt === 'ACCU') return true;
+    if (candLevel === null) continue;
     if (ref.direction && ref.direction !== candidate.cell.direction) continue;
     if (ref.barrierLevel === null || !Number.isFinite(ref.barrierLevel)) continue;
     const sameBarrier = Math.abs(ref.barrierLevel - candLevel) <= levelTolerance;
@@ -465,6 +504,7 @@ export class WarRoomController {
     takeProfitRatio: 0.14,
     rescueDistanceRatio: 0.2,
     ...DEFAULT_WINDOW_TOGGLES,
+    ...DEFAULT_CONTRACT_TOGGLES,
   };
   private strictSettingsSavedAt: number | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -491,7 +531,10 @@ export class WarRoomController {
     {
       quotes: {
         proposalId: string;
+        contractType?: ContractTypeId;
         barrier: string;
+        barrier2?: string;
+        growthRate?: number;
         duration: number;
         durationUnit: string;
         spot: number;
@@ -503,8 +546,29 @@ export class WarRoomController {
       fetchedAt: number;
     }
   >();
-  private cachedBarriers = new Map<string, { barriers: string[]; minSec: number; maxSec: number; fetchedAt: number }>();
-  private barrierInFlight = new Map<string, Promise<{ barriers: string[]; minSec: number; maxSec: number }>>();
+  private cachedBarriers = new Map<
+    string,
+    {
+      barriers: string[];
+      dualBarriers: number[];
+      supportedTypes: ContractTypeId[];
+      growthRates: number[];
+      minSec: number;
+      maxSec: number;
+      fetchedAt: number;
+    }
+  >();
+  private barrierInFlight = new Map<
+    string,
+    Promise<{
+      barriers: string[];
+      dualBarriers: number[];
+      supportedTypes: ContractTypeId[];
+      growthRates: number[];
+      minSec: number;
+      maxSec: number;
+    }>
+  >();
   private cachedRankings: { data: ReturnType<typeof getMarketRankings>; fetchedAt: number; scope: string } | null = null;
   private lastStreamedKey = '';
   private lastStreamSyncAt = 0;
@@ -516,6 +580,10 @@ export class WarRoomController {
 
   private getWindowToggles(): WindowToggleConfig {
     return normalizeWindowToggles(this.settings, this.settings.allowFull5mWindow);
+  }
+
+  private getContractToggles(): ContractToggleConfig {
+    return normalizeContractToggles(this.settings);
   }
 
   private currentChronometer(timestampSec?: number): ChronometerState {
@@ -592,7 +660,7 @@ export class WarRoomController {
     }
   }
 
-  /** Restores the last saved strict inputs (stake + max open positions + window scope) from the database. */
+  /** Restores the last saved strict inputs (stake + max open positions + window & contract scope) from the database. */
   private loadPersistedStrictSettings(): void {
     const saved = DATA_COLLECTOR.loadSystemSetting<{
       stake?: unknown;
@@ -603,6 +671,12 @@ export class WarRoomController {
       allow30mWindow?: unknown;
       allow1hWindow?: unknown;
       allow4hWindow?: unknown;
+      allowNotouch?: unknown;
+      allowOnetouch?: unknown;
+      allowRangeDual?: unknown;
+      allowExpiryDual?: unknown;
+      allowCallPut?: unknown;
+      allowAccu?: unknown;
       savedAt?: unknown;
     }>(STRICT_SETTINGS_KEY);
     if (!saved) return;
@@ -621,6 +695,12 @@ export class WarRoomController {
     if (typeof saved.allow30mWindow === 'boolean') this.settings.allow30mWindow = saved.allow30mWindow;
     if (typeof saved.allow1hWindow === 'boolean') this.settings.allow1hWindow = saved.allow1hWindow;
     if (typeof saved.allow4hWindow === 'boolean') this.settings.allow4hWindow = saved.allow4hWindow;
+    if (typeof saved.allowNotouch === 'boolean') this.settings.allowNotouch = saved.allowNotouch;
+    if (typeof saved.allowOnetouch === 'boolean') this.settings.allowOnetouch = saved.allowOnetouch;
+    if (typeof saved.allowRangeDual === 'boolean') this.settings.allowRangeDual = saved.allowRangeDual;
+    if (typeof saved.allowExpiryDual === 'boolean') this.settings.allowExpiryDual = saved.allowExpiryDual;
+    if (typeof saved.allowCallPut === 'boolean') this.settings.allowCallPut = saved.allowCallPut;
+    if (typeof saved.allowAccu === 'boolean') this.settings.allowAccu = saved.allowAccu;
     this.strictSettingsSavedAt = Number(saved.savedAt) > 0 ? Number(saved.savedAt) : null;
   }
 
@@ -636,6 +716,12 @@ export class WarRoomController {
       allow30mWindow: this.settings.allow30mWindow,
       allow1hWindow: this.settings.allow1hWindow,
       allow4hWindow: this.settings.allow4hWindow,
+      allowNotouch: this.settings.allowNotouch,
+      allowOnetouch: this.settings.allowOnetouch,
+      allowRangeDual: this.settings.allowRangeDual,
+      allowExpiryDual: this.settings.allowExpiryDual,
+      allowCallPut: this.settings.allowCallPut,
+      allowAccu: this.settings.allowAccu,
       savedAt,
     });
   }
@@ -653,6 +739,12 @@ export class WarRoomController {
       allow30mWindow: this.settings.allow30mWindow,
       allow1hWindow: this.settings.allow1hWindow,
       allow4hWindow: this.settings.allow4hWindow,
+      allowNotouch: this.settings.allowNotouch,
+      allowOnetouch: this.settings.allowOnetouch,
+      allowRangeDual: this.settings.allowRangeDual,
+      allowExpiryDual: this.settings.allowExpiryDual,
+      allowCallPut: this.settings.allowCallPut,
+      allowAccu: this.settings.allowAccu,
       stoppedByUser,
       updatedAt: Date.now(),
     };
@@ -678,6 +770,12 @@ export class WarRoomController {
       if (typeof saved.allow30mWindow === 'boolean') this.settings.allow30mWindow = saved.allow30mWindow;
       if (typeof saved.allow1hWindow === 'boolean') this.settings.allow1hWindow = saved.allow1hWindow;
       if (typeof saved.allow4hWindow === 'boolean') this.settings.allow4hWindow = saved.allow4hWindow;
+      if (typeof saved.allowNotouch === 'boolean') this.settings.allowNotouch = saved.allowNotouch;
+      if (typeof saved.allowOnetouch === 'boolean') this.settings.allowOnetouch = saved.allowOnetouch;
+      if (typeof saved.allowRangeDual === 'boolean') this.settings.allowRangeDual = saved.allowRangeDual;
+      if (typeof saved.allowExpiryDual === 'boolean') this.settings.allowExpiryDual = saved.allowExpiryDual;
+      if (typeof saved.allowCallPut === 'boolean') this.settings.allowCallPut = saved.allowCallPut;
+      if (typeof saved.allowAccu === 'boolean') this.settings.allowAccu = saved.allowAccu;
       if (typeof saved.takeProfitRatio === 'number' && saved.takeProfitRatio >= 0.03 && saved.takeProfitRatio <= 0.95) {
         this.settings.takeProfitRatio = saved.takeProfitRatio;
       }
@@ -692,6 +790,7 @@ export class WarRoomController {
         : 'SHADOW';
       this.settings.mode = targetMode;
       const winLabels = activeWindowLabels(this.getWindowToggles()).join(', ') || 'None';
+      const ctLabels = activeContractLabels(this.getContractToggles()).join(', ') || 'None';
       if (saved.mode === 'AUTONOMOUS' && !this.bridge) {
         this.pushLog(
           'WARN',
@@ -707,7 +806,7 @@ export class WarRoomController {
         this.pushLog(
           'INFO',
           'RESTORE',
-          `Restored War Room in ${targetMode} mode (${this.settings.symbol}, stake ${this.settings.stake.toFixed(2)}, max ${this.settings.maxOpenPositions} pos, Windows: ${winLabels}).`,
+          `Restored War Room in ${targetMode} mode (${this.settings.symbol}, stake ${this.settings.stake.toFixed(2)}, max ${this.settings.maxOpenPositions} pos, Windows: ${winLabels}, Contracts: ${ctLabels}).`,
           { throttleKey: `restore:${targetMode}`, throttleMs: 10_000 }
         );
       }
@@ -750,6 +849,12 @@ export class WarRoomController {
       allow30mWindow: this.settings.allow30mWindow,
       allow1hWindow: this.settings.allow1hWindow,
       allow4hWindow: this.settings.allow4hWindow,
+      allowNotouch: this.settings.allowNotouch,
+      allowOnetouch: this.settings.allowOnetouch,
+      allowRangeDual: this.settings.allowRangeDual,
+      allowExpiryDual: this.settings.allowExpiryDual,
+      allowCallPut: this.settings.allowCallPut,
+      allowAccu: this.settings.allowAccu,
       savedAt: this.strictSettingsSavedAt,
     };
   }
@@ -888,17 +993,29 @@ export class WarRoomController {
     this.emitState();
   }
 
-  public updateSettings(next: Partial<WarRoomSettings> & { windowToggles?: Partial<WindowToggleConfig> }): WarRoomStateSnapshot {
+  public updateSettings(
+    next: Partial<WarRoomSettings> & {
+      windowToggles?: Partial<WindowToggleConfig>;
+      contractToggles?: Partial<ContractToggleConfig>;
+    }
+  ): WarRoomStateSnapshot {
     return runWithAccount(this.scopeAccount(), () => this.updateSettingsScoped(next));
   }
 
-  private updateSettingsScoped(next: Partial<WarRoomSettings> & { windowToggles?: Partial<WindowToggleConfig> }): WarRoomStateSnapshot {
+  private updateSettingsScoped(
+    next: Partial<WarRoomSettings> & {
+      windowToggles?: Partial<WindowToggleConfig>;
+      contractToggles?: Partial<ContractToggleConfig>;
+    }
+  ): WarRoomStateSnapshot {
     const prevSymbol = this.settings.symbol;
     const prevAuto = this.settings.autoSelectMarket;
     const prevMode = this.settings.mode;
     const prevToggles = this.getWindowToggles();
+    const prevContractToggles = this.getContractToggles();
     let strictInputsTouched = false;
     let windowScopeChanged = false;
+    let contractScopeChanged = false;
 
     if (typeof next.symbol === 'string' && /^[A-Za-z0-9_.-]{2,32}$/.test(next.symbol.trim())) {
       this.settings.symbol = next.symbol.trim();
@@ -933,6 +1050,32 @@ export class WarRoomController {
       }
     }
 
+    const incomingContractToggles: Partial<ContractToggleConfig> = {
+      ...(next.contractToggles ?? {}),
+      ...(typeof next.allowNotouch === 'boolean' ? { allowNotouch: next.allowNotouch } : {}),
+      ...(typeof next.allowOnetouch === 'boolean' ? { allowOnetouch: next.allowOnetouch } : {}),
+      ...(typeof next.allowRangeDual === 'boolean' ? { allowRangeDual: next.allowRangeDual } : {}),
+      ...(typeof next.allowExpiryDual === 'boolean' ? { allowExpiryDual: next.allowExpiryDual } : {}),
+      ...(typeof next.allowCallPut === 'boolean' ? { allowCallPut: next.allowCallPut } : {}),
+      ...(typeof next.allowAccu === 'boolean' ? { allowAccu: next.allowAccu } : {}),
+    };
+    const contractToggleKeys: (keyof ContractToggleConfig)[] = [
+      'allowNotouch',
+      'allowOnetouch',
+      'allowRangeDual',
+      'allowExpiryDual',
+      'allowCallPut',
+      'allowAccu',
+    ];
+    for (const k of contractToggleKeys) {
+      const val = incomingContractToggles[k];
+      if (typeof val === 'boolean' && val !== prevContractToggles[k]) {
+        this.settings[k] = val;
+        contractScopeChanged = true;
+        strictInputsTouched = true;
+      }
+    }
+
     if (typeof next.stake === 'number' && !Number.isNaN(next.stake) && next.stake >= 0.35 && next.stake <= 50000) {
       const normalizedStake = Number(next.stake.toFixed(2));
       this.settings.stake = normalizedStake;
@@ -961,12 +1104,22 @@ export class WarRoomController {
     }
 
     const activeLabelsNow = activeWindowLabels(this.getWindowToggles());
+    const activeContractsNow = activeContractLabels(this.getContractToggles());
     if (windowScopeChanged) {
       this.lastReconBeatWindow = -1;
       this.lastLiveQuotes.clear();
       const scopeLabel = activeLabelsNow.length > 0 ? activeLabelsNow.join(' + ') : 'ALL WINDOWS OFF';
       const chrono = this.currentChronometer();
       this.pushLog('INFO', 'CONFIG', `Execution Windows updated: ${scopeLabel}.`, {
+        windowId: chrono.windowId,
+        elapsedSec: chrono.elapsedSec,
+      });
+    }
+    if (contractScopeChanged) {
+      this.lastLiveQuotes.clear();
+      const cLabel = activeContractsNow.length > 0 ? activeContractsNow.join(' + ') : 'ALL CONTRACTS OFF';
+      const chrono = this.currentChronometer();
+      this.pushLog('INFO', 'CONFIG', `Contract Types & Learning Programs updated: ${cLabel}.`, {
         windowId: chrono.windowId,
         elapsedSec: chrono.elapsedSec,
       });
@@ -1008,7 +1161,8 @@ export class WarRoomController {
       if (prevMode !== this.settings.mode) {
         const chrono = this.currentChronometer();
         const winText = activeLabelsNow.length > 0 ? activeLabelsNow.join('+') : 'None';
-        const startSummary = `${this.settings.mode === 'AUTONOMOUS' ? 'Live Auto-Trading' : 'Shadow Research'} started on ${accountLabel} · ${marketLabel} · Fixed stake $${this.settings.stake.toFixed(2)} · Max ${this.settings.maxOpenPositions} pos · Windows: ${winText}.`;
+        const ctText = activeContractsNow.length > 0 ? activeContractsNow.join('+') : 'None';
+        const startSummary = `${this.settings.mode === 'AUTONOMOUS' ? 'Live Auto-Trading' : 'Shadow Research'} started on ${accountLabel} · ${marketLabel} · Fixed stake $${this.settings.stake.toFixed(2)} · Max ${this.settings.maxOpenPositions} pos · Windows: ${winText} · Contracts: ${ctText}.`;
         this.pushDebate(
           chrono.windowId,
           chrono.elapsedSec,
@@ -1021,7 +1175,7 @@ export class WarRoomController {
           windowId: chrono.windowId,
           elapsedSec: chrono.elapsedSec,
         });
-      } else if (strictInputsTouched && !windowScopeChanged) {
+      } else if (strictInputsTouched && !windowScopeChanged && !contractScopeChanged) {
         this.pushLog(
           'INFO',
           'CONFIG',
@@ -1194,12 +1348,32 @@ export class WarRoomController {
     return fallbackSec;
   }
 
-  private refreshAdaptiveBarriers(symbol: string): Promise<{ barriers: string[]; minSec: number; maxSec: number }> {
+  private refreshAdaptiveBarriers(symbol: string): Promise<{
+    barriers: string[];
+    dualBarriers: number[];
+    supportedTypes: ContractTypeId[];
+    growthRates: number[];
+    minSec: number;
+    maxSec: number;
+  }> {
     const existing = this.barrierInFlight.get(symbol);
     if (existing) return existing;
 
     const promise = (async () => {
       let barriers = ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'];
+      let dualBarriers = [0.85, 1.35];
+      let supportedTypes: ContractTypeId[] = [
+        'NOTOUCH',
+        'ONETOUCH',
+        'RANGE',
+        'UPORDOWN',
+        'EXPIRYRANGE',
+        'EXPIRYMISS',
+        'CALLE',
+        'PUTE',
+        'ACCU',
+      ];
+      let growthRates = [0.01, 0.02, 0.03];
       let minSec = 120;
       let maxSec = 3600;
       if (this.bridge) {
@@ -1207,11 +1381,48 @@ export class WarRoomController {
           const cfRes = await this.bridge.request({ contracts_for: symbol }, 4000);
           const cf = (cfRes.contracts_for as Record<string, unknown>) || {};
           const avail = Array.isArray(cf.available) ? (cf.available as Record<string, unknown>[]) : [];
-          const notouchContracts = avail.filter((c) => c.contract_type === 'NOTOUCH');
-          const intradayNotouch =
+          if (avail.length > 0) {
+            const discoveredSet = new Set<ContractTypeId>();
+            const dualAbs: number[] = [];
+            const discoveredRates: number[] = [];
+            for (const item of avail) {
+              const rawCt = String(item.contract_type || '').toUpperCase();
+              const norm = normalizeContractType(rawCt);
+              if (
+                rawCt === 'NOTOUCH' ||
+                rawCt === 'ONETOUCH' ||
+                rawCt === 'RANGE' ||
+                rawCt === 'UPORDOWN' ||
+                rawCt === 'EXPIRYRANGE' ||
+                rawCt === 'EXPIRYMISS' ||
+                rawCt === 'CALLE' ||
+                rawCt === 'PUTE' ||
+                rawCt === 'ACCU'
+              ) {
+                discoveredSet.add(norm);
+              }
+              if ((rawCt === 'RANGE' || rawCt === 'EXPIRYRANGE') && item.high_barrier) {
+                const v = Math.abs(Number(item.high_barrier));
+                if (Number.isFinite(v) && v > 0 && !dualAbs.includes(v)) dualAbs.push(v);
+              }
+              if (rawCt === 'ACCU' && Array.isArray(item.growth_rate_range)) {
+                for (const gr of item.growth_rate_range) {
+                  const gNum = Number(gr);
+                  if (Number.isFinite(gNum) && gNum >= 0.01 && gNum <= 0.05 && !discoveredRates.includes(gNum)) {
+                    discoveredRates.push(gNum);
+                  }
+                }
+              }
+            }
+            if (discoveredSet.size > 0) supportedTypes = Array.from(discoveredSet);
+            if (dualAbs.length > 0) dualBarriers = dualAbs.slice(0, 3);
+            if (discoveredRates.length > 0) growthRates = discoveredRates.slice(0, 4);
+          }
+          const notouchContracts = avail.filter((c) => c.contract_type === 'NOTOUCH' || c.contract_type === 'ONETOUCH');
+          const intradayContract =
             notouchContracts.find((c) => String(c.expiry_type || '') === 'intraday') ?? notouchContracts[0];
-          if (intradayNotouch && typeof intradayNotouch.barrier === 'string') {
-            const rawStr = intradayNotouch.barrier.trim();
+          if (intradayContract && typeof intradayContract.barrier === 'string') {
+            const rawStr = intradayContract.barrier.trim();
             const num = Math.abs(Number(rawStr));
             if (!Number.isNaN(num) && num > 0) {
               const decMatch = rawStr.split('.')[1];
@@ -1227,6 +1438,9 @@ export class WarRoomController {
                 formatBarrierOffset(b3, decimals),
                 formatBarrierOffset(-b3, decimals),
               ];
+              if (dualBarriers.length === 2 && dualBarriers[0] === 0.85) {
+                dualBarriers = [Number((b1 * 1.35).toFixed(decimals)), Number((b2 * 1.35).toFixed(decimals))];
+              }
             }
           }
           if (notouchContracts.length > 0) {
@@ -1245,8 +1459,9 @@ export class WarRoomController {
           // Use fallback barriers
         }
       }
-      this.cachedBarriers.set(symbol, { barriers, minSec, maxSec, fetchedAt: Date.now() });
-      return { barriers, minSec, maxSec };
+      const entry = { barriers, dualBarriers, supportedTypes, growthRates, minSec, maxSec, fetchedAt: Date.now() };
+      this.cachedBarriers.set(symbol, entry);
+      return { barriers, dualBarriers, supportedTypes, growthRates, minSec, maxSec };
     })().finally(() => {
       this.barrierInFlight.delete(symbol);
     });
@@ -1255,22 +1470,50 @@ export class WarRoomController {
     return promise;
   }
 
-  private async resolveAdaptiveBarriers(symbol: string): Promise<{ barriers: string[]; minSec: number; maxSec: number }> {
+  private async resolveAdaptiveBarriers(symbol: string): Promise<{
+    barriers: string[];
+    dualBarriers: number[];
+    supportedTypes: ContractTypeId[];
+    growthRates: number[];
+    minSec: number;
+    maxSec: number;
+  }> {
     const cached = this.cachedBarriers.get(symbol);
     if (cached) {
       if (Date.now() - cached.fetchedAt >= 5 * 60 * 1000) {
         void this.refreshAdaptiveBarriers(symbol);
       }
-      return { barriers: cached.barriers, minSec: cached.minSec, maxSec: cached.maxSec };
+      return {
+        barriers: cached.barriers,
+        dualBarriers: cached.dualBarriers,
+        supportedTypes: cached.supportedTypes,
+        growthRates: cached.growthRates,
+        minSec: cached.minSec,
+        maxSec: cached.maxSec,
+      };
     }
-    const fallback = { barriers: ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'], minSec: 120, maxSec: 3600 };
+    const fallback = {
+      barriers: ['+0.60', '-0.60', '+0.90', '-0.90', '+1.25', '-1.25'],
+      dualBarriers: [0.85, 1.35],
+      supportedTypes: [
+        'NOTOUCH',
+        'ONETOUCH',
+        'RANGE',
+        'UPORDOWN',
+        'EXPIRYRANGE',
+        'EXPIRYMISS',
+        'CALLE',
+        'PUTE',
+        'ACCU',
+      ] as ContractTypeId[],
+      growthRates: [0.01, 0.02, 0.03],
+      minSec: 120,
+      maxSec: 3600,
+    };
     if (!this.bridge) return fallback;
-    // Cap first-time contracts_for wait to 700ms so execution is never stalled
     return await Promise.race([
       this.refreshAdaptiveBarriers(symbol),
-      new Promise<{ barriers: string[]; minSec: number; maxSec: number }>((resolve) =>
-        setTimeout(() => resolve(fallback), 700)
-      ),
+      new Promise<typeof fallback>((resolve) => setTimeout(() => resolve(fallback), 700)),
     ]);
   }
 
@@ -1382,12 +1625,16 @@ export class WarRoomController {
     const payout = Number(poc.payout ?? 0);
     const profit = Number(poc.profit ?? 0);
     const spot = Number(poc.current_spot ?? 0);
-    const barrierVal = poc.barrier ? Number(poc.barrier) : 0;
+    const barrierVal = poc.barrier ? Number(poc.barrier) : poc.high_barrier ? Number(poc.high_barrier) : 0;
+    const barrier2Val = poc.barrier2 ? Number(poc.barrier2) : poc.low_barrier ? Number(poc.low_barrier) : 0;
+    const contractType = poc.contract_type ? normalizeContractType(poc.contract_type) : 'NOTOUCH';
 
     let curDist = 1;
     let initDist = 1;
     if (barrierVal > 0 && spot > 0 && !Number.isNaN(barrierVal)) {
-      curDist = Math.abs(barrierVal - spot);
+      const dist1 = Math.abs(barrierVal - spot);
+      const dist2 = barrier2Val > 0 && !Number.isNaN(barrier2Val) ? Math.abs(barrier2Val - spot) : dist1;
+      curDist = Math.min(dist1, dist2);
       if (!this.initialDistances.has(cid)) {
         this.initialDistances.set(cid, curDist);
       }
@@ -1411,6 +1658,7 @@ export class WarRoomController {
 
     const dynamicExit = evaluateDynamicExit({
       contractId: cid,
+      contractType,
       buyPrice,
       bidPrice,
       payout,
@@ -1464,7 +1712,8 @@ export class WarRoomController {
     if (!this.bridge) return [];
     return this.bridge.getSnapshot().openContracts.map((c) => {
       const symbol = String(c.underlying_symbol || c.underlying || c.symbol || '');
-      const rawBarrier = c.barrier;
+      const contractType = c.contract_type ? normalizeContractType(c.contract_type) : 'NOTOUCH';
+      const rawBarrier = c.barrier ?? c.high_barrier;
       const barrierLevel =
         rawBarrier !== undefined && rawBarrier !== null && rawBarrier !== '' && Number.isFinite(Number(rawBarrier))
           ? Number(rawBarrier)
@@ -1481,7 +1730,7 @@ export class WarRoomController {
       const startSec = Number(c.date_start ?? c.purchase_time ?? 0);
       const endSec = Number(c.date_expiry ?? c.expiry_time ?? 0);
       const durationSec = startSec > 0 && endSec > startSec ? Math.round(endSec - startSec) : null;
-      return { symbol, barrierLevel, direction, durationSec };
+      return { symbol, contractType, barrierLevel, direction, durationSec };
     });
   }
 
@@ -1495,6 +1744,12 @@ export class WarRoomController {
         allow30mWindow?: unknown;
         allow1hWindow?: unknown;
         allow4hWindow?: unknown;
+        allowNotouch?: unknown;
+        allowOnetouch?: unknown;
+        allowRangeDual?: unknown;
+        allowExpiryDual?: unknown;
+        allowCallPut?: unknown;
+        allowAccu?: unknown;
         savedAt?: unknown;
       }>(STRICT_SETTINGS_KEY);
       const savedAt = Number(saved?.savedAt ?? 0);
@@ -1509,9 +1764,16 @@ export class WarRoomController {
         if (typeof saved?.allow30mWindow === 'boolean') this.settings.allow30mWindow = saved.allow30mWindow;
         if (typeof saved?.allow1hWindow === 'boolean') this.settings.allow1hWindow = saved.allow1hWindow;
         if (typeof saved?.allow4hWindow === 'boolean') this.settings.allow4hWindow = saved.allow4hWindow;
+        if (typeof saved?.allowNotouch === 'boolean') this.settings.allowNotouch = saved.allowNotouch;
+        if (typeof saved?.allowOnetouch === 'boolean') this.settings.allowOnetouch = saved.allowOnetouch;
+        if (typeof saved?.allowRangeDual === 'boolean') this.settings.allowRangeDual = saved.allowRangeDual;
+        if (typeof saved?.allowExpiryDual === 'boolean') this.settings.allowExpiryDual = saved.allowExpiryDual;
+        if (typeof saved?.allowCallPut === 'boolean') this.settings.allowCallPut = saved.allowCallPut;
+        if (typeof saved?.allowAccu === 'boolean') this.settings.allowAccu = saved.allowAccu;
         this.strictSettingsSavedAt = savedAt;
       }
       const toggles = this.getWindowToggles();
+      const contractToggles = this.getContractToggles();
       return {
         account: this.scopeAccount(),
         stake: this.settings.stake,
@@ -1521,6 +1783,7 @@ export class WarRoomController {
         running: this.settings.mode !== 'STANDBY',
         allowFull5mWindow: toggles.allowFull5mWindow,
         windowToggles: toggles,
+        contractToggles,
       };
     });
   }
@@ -1636,8 +1899,29 @@ export class WarRoomController {
         (marketScores.get(b) ?? 0) - (marketScores.get(a) ?? 0);
 
       const toggles = this.getWindowToggles();
+      const cToggles = this.getContractToggles();
+      const enabledContractTypes = getEnabledContractTypes(cToggles);
       const winLabels = activeWindowLabels(toggles);
       const winSummaryLabel = winLabels.join(' + ') || 'Locked';
+
+      if (!anyContractEnabled(cToggles)) {
+        this.marketRankings = [];
+        this.latestMatrix = [];
+        this.latestVotes = [];
+        this.pushLog(
+          'SKIP',
+          'CONTRACT_LOCK',
+          'All contract types are turned OFF. Enable NOTOUCH, ONETOUCH, RANGE/UPORDOWN, EXPIRY DUAL, CALLE/PUTE, or ACCU to scan, execute, and learn.',
+          {
+            windowId: chrono.windowId,
+            elapsedSec: chrono.elapsedSec,
+            throttleKey: 'all-contracts-off',
+            throttleMs: 20_000,
+          }
+        );
+        this.emitState();
+        return this.getSnapshot();
+      }
 
       if (!anyWindowEnabled(toggles)) {
         this.marketRankings = [];
@@ -1667,6 +1951,7 @@ export class WarRoomController {
               symbol: sym,
               tickCount: r.tickCount,
               volRatio: r.volRatio,
+              bestContractType: enabledContractTypes[0] ?? 'NOTOUCH',
               bestBarrier: '-',
               bestDuration: winSummaryLabel,
               bestEvPct: 0,
@@ -1694,7 +1979,7 @@ export class WarRoomController {
           const lockMsg =
             chrono.elapsedSec >= 295
               ? `Settlement buffer active (t=${chrono.elapsedSec.toFixed(0)}s >= 295s). New entries locked until next 5-min window.`
-              : `Min 0–2 Reconnaissance active across ${activeUniverse.length} selected Deriv NOTOUCH market${activeUniverse.length === 1 ? '' : 's'}. Execution gate opens at t=120s (${Math.max(0, Math.round(120 - chrono.elapsedSec))}s remaining).`;
+              : `Min 0–2 Reconnaissance active across ${activeUniverse.length} selected Deriv market${activeUniverse.length === 1 ? '' : 's'} (${activeContractLabels(cToggles).join(' / ')}). Execution gate opens at t=120s (${Math.max(0, Math.round(120 - chrono.elapsedSec))}s remaining).`;
           this.pushDebate(
             chrono.windowId,
             chrono.elapsedSec,
@@ -1766,7 +2051,10 @@ export class WarRoomController {
 
       type QuotedCell = {
         proposalId: string;
+        contractType?: ContractTypeId;
         barrier: string;
+        barrier2?: string;
+        growthRate?: number;
         duration: number;
         durationUnit: string;
         spot: number;
@@ -1798,6 +2086,13 @@ export class WarRoomController {
         toggles.allow30mWindow ? 1 : 0,
         toggles.allow1hWindow ? 1 : 0,
         toggles.allow4hWindow ? 1 : 0,
+        '|',
+        cToggles.allowNotouch ? 1 : 0,
+        cToggles.allowOnetouch ? 1 : 0,
+        cToggles.allowRangeDual ? 1 : 0,
+        cToggles.allowExpiryDual ? 1 : 0,
+        cToggles.allowCallPut ? 1 : 0,
+        cToggles.allowAccu ? 1 : 0,
       ].join('');
       const LIVE_QUOTE_TTL_MS = 12_000;
       const MAX_CACHE_USE_MS = 25_000;
@@ -1846,7 +2141,8 @@ export class WarRoomController {
           const cachedSym = this.lastLiveQuotes.get(candSym);
 
           if (this.bridge && connectedReady && symbolsToRefreshLive.has(candSym)) {
-            const { barriers, minSec, maxSec } = await this.resolveAdaptiveBarriers(candSym);
+            const { barriers, dualBarriers, supportedTypes, growthRates, minSec, maxSec } =
+              await this.resolveAdaptiveBarriers(candSym);
             const full5m = toggles.allowFull5mWindow;
             const shortWindowActive =
               chrono.elapsedSec < 295 && (toggles.allowLast3mWindow || full5m) && (chrono.elapsedSec >= 120 || full5m);
@@ -1889,7 +2185,10 @@ export class WarRoomController {
               horizonDurations.push({ duration: fallbackMin, durationUnit: 'm', sec: fallbackMin * 60 });
             }
 
-            // Strategy 6: Local yield-surface pre-screening before spending Deriv's 20/min proposal quota
+            const symContracts = enabledContractTypes.filter((ct) => supportedTypes.includes(ct));
+            const contractsForQuery = symContracts.length > 0 ? symContracts : enabledContractTypes;
+
+            // Strategy 6: Local yield-surface pre-screening across enabled contract types
             const coreBarriers = barriers.slice(0, 6);
             const preRanked = preRankProposalPairs({
               symbol: candSym,
@@ -1910,10 +2209,16 @@ export class WarRoomController {
               barriers: coreBarriers,
               durations: horizonDurations,
               predictYield: (args) => PAYOUT_MODEL.predictYield(args),
-              maxPairs: 8,
+              contractTypes: contractsForQuery,
+              dualBarrierAbsList: dualBarriers,
+              growthRates,
+              maxPairs: Math.min(12, Math.max(8, contractsForQuery.length * 2)),
             });
             const pairs = preRanked.map((p) => ({
+              contractType: p.contractType ?? 'NOTOUCH',
               barrier: p.barrier,
+              barrier2: p.barrier2,
+              growthRate: p.growthRate,
               duration: p.duration,
               durationUnit: p.durationUnit,
             }));
@@ -1938,7 +2243,10 @@ export class WarRoomController {
               .filter((q) => !q.error && q.askPrice > 0 && q.proposalId)
               .map((q) => ({
                 proposalId: q.proposalId,
+                contractType: normalizeContractType(q.contractType ?? 'NOTOUCH'),
                 barrier: q.barrier,
+                barrier2: q.barrier2,
+                growthRate: q.growthRate,
                 duration: q.duration,
                 durationUnit: q.durationUnit,
                 spot: q.spot,
@@ -1975,42 +2283,73 @@ export class WarRoomController {
           if (rawQuotes.length === 0 && forcePreview && candSym === symbolsToQuote[0]) {
             const spot = candRecon.currentPrice > 0 ? candRecon.currentPrice : 360;
             const st = this.settings.stake;
-            if (toggles.allowLast3mWindow || toggles.allowFull5mWindow) {
+            if (cToggles.allowNotouch) {
+              if (toggles.allowLast3mWindow || toggles.allowFull5mWindow) {
+                rawQuotes.push(
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '+0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.48 },
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '-0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.46 },
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '+0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '-0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 }
+                );
+              }
+              if (toggles.allowFull5mWindow) {
+                rawQuotes.push(
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '+1.25', duration: 5, durationUnit: 'm', spot, askPrice: st, payout: st * 1.32 },
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '-1.25', duration: 5, durationUnit: 'm', spot, askPrice: st, payout: st * 1.31 }
+                );
+              }
+              if (toggles.allow15mWindow) {
+                rawQuotes.push(
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '+2.20', duration: 15, durationUnit: 'm', spot, askPrice: st, payout: st * 1.28 },
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '-2.20', duration: 15, durationUnit: 'm', spot, askPrice: st, payout: st * 1.27 }
+                );
+              }
+              if (toggles.allow30mWindow) {
+                rawQuotes.push(
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '+3.10', duration: 30, durationUnit: 'm', spot, askPrice: st, payout: st * 1.26 },
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '-3.10', duration: 30, durationUnit: 'm', spot, askPrice: st, payout: st * 1.25 }
+                );
+              }
+              if (toggles.allow1hWindow) {
+                rawQuotes.push(
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '+4.40', duration: 60, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '-4.40', duration: 60, durationUnit: 'm', spot, askPrice: st, payout: st * 1.23 }
+                );
+              }
+              if (toggles.allow4hWindow) {
+                rawQuotes.push(
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '+8.50', duration: 240, durationUnit: 'm', spot, askPrice: st, payout: st * 1.21 },
+                  { proposalId: '', contractType: 'NOTOUCH', barrier: '-8.50', duration: 240, durationUnit: 'm', spot, askPrice: st, payout: st * 1.20 }
+                );
+              }
+            }
+            if (cToggles.allowOnetouch) {
               rawQuotes.push(
-                { proposalId: '', barrier: '+0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.48 },
-                { proposalId: '', barrier: '-0.60', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.46 },
-                { proposalId: '', barrier: '+0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
-                { proposalId: '', barrier: '-0.90', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 }
+                { proposalId: '', contractType: 'ONETOUCH', barrier: '+0.45', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 2.15 },
+                { proposalId: '', contractType: 'ONETOUCH', barrier: '-0.45', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 2.12 }
               );
             }
-            if (toggles.allowFull5mWindow) {
+            if (cToggles.allowRangeDual) {
               rawQuotes.push(
-                { proposalId: '', barrier: '+1.25', duration: 5, durationUnit: 'm', spot, askPrice: st, payout: st * 1.32 },
-                { proposalId: '', barrier: '-1.25', duration: 5, durationUnit: 'm', spot, askPrice: st, payout: st * 1.31 }
+                { proposalId: '', contractType: 'RANGE', barrier: '+0.95', barrier2: '-0.95', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.45 },
+                { proposalId: '', contractType: 'UPORDOWN', barrier: '+0.75', barrier2: '-0.75', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 2.25 }
               );
             }
-            if (toggles.allow15mWindow) {
+            if (cToggles.allowExpiryDual) {
               rawQuotes.push(
-                { proposalId: '', barrier: '+2.20', duration: 15, durationUnit: 'm', spot, askPrice: st, payout: st * 1.28 },
-                { proposalId: '', barrier: '-2.20', duration: 15, durationUnit: 'm', spot, askPrice: st, payout: st * 1.27 }
+                { proposalId: '', contractType: 'EXPIRYRANGE', barrier: '+0.85', barrier2: '-0.85', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 1.48 },
+                { proposalId: '', contractType: 'EXPIRYMISS', barrier: '+0.65', barrier2: '-0.65', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 2.18 }
               );
             }
-            if (toggles.allow30mWindow) {
+            if (cToggles.allowCallPut) {
               rawQuotes.push(
-                { proposalId: '', barrier: '+3.10', duration: 30, durationUnit: 'm', spot, askPrice: st, payout: st * 1.26 },
-                { proposalId: '', barrier: '-3.10', duration: 30, durationUnit: 'm', spot, askPrice: st, payout: st * 1.25 }
+                { proposalId: '', contractType: 'CALLE', barrier: '+0.35', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 2.1 },
+                { proposalId: '', contractType: 'PUTE', barrier: '-0.35', duration: 2, durationUnit: 'm', spot, askPrice: st, payout: st * 2.1 }
               );
             }
-            if (toggles.allow1hWindow) {
+            if (cToggles.allowAccu) {
               rawQuotes.push(
-                { proposalId: '', barrier: '+4.40', duration: 60, durationUnit: 'm', spot, askPrice: st, payout: st * 1.24 },
-                { proposalId: '', barrier: '-4.40', duration: 60, durationUnit: 'm', spot, askPrice: st, payout: st * 1.23 }
-              );
-            }
-            if (toggles.allow4hWindow) {
-              rawQuotes.push(
-                { proposalId: '', barrier: '+8.50', duration: 240, durationUnit: 'm', spot, askPrice: st, payout: st * 1.21 },
-                { proposalId: '', barrier: '-8.50', duration: 240, durationUnit: 'm', spot, askPrice: st, payout: st * 1.20 }
+                { proposalId: '', contractType: 'ACCU', barrier: '2%', growthRate: 0.02, duration: 8, durationUnit: 't', spot, askPrice: st, payout: Number((st * Math.pow(1.02, 8)).toFixed(2)) }
               );
             }
           }
@@ -2019,26 +2358,32 @@ export class WarRoomController {
 
           const cellEvaluations: CellEvalEntry[] = rawQuotes
             .map((q) => {
-              const direction = q.barrier.startsWith('+') ? 'UPPER' : 'LOWER';
+              const ct = normalizeContractType(q.contractType ?? 'NOTOUCH');
+              const direction: 'UPPER' | 'LOWER' =
+                ct === 'PUTE' || q.barrier.startsWith('-') ? 'LOWER' : 'UPPER';
               const durSec = durationToSeconds(q.duration, q.durationUnit);
               const horizonRecon =
                 durSec > 300
                   ? RECON_TRACKER.summarizeForHorizon(candSym, chrono.windowId, durSec, toggles.allowFull5mWindow)
                   : candRecon;
-              const bucket = LEARNING_ENGINE.buildBucketKey(
+              const rawBucket = LEARNING_ENGINE.buildBucketKey(
                 candSym,
                 chrono.elapsedSec,
                 direction,
                 horizonRecon.volRatio,
                 durSec
               );
+              const bucket = ct === 'NOTOUCH' ? rawBucket : `${ct}:${rawBucket}`;
               const post = LEARNING_ENGINE.getPosterior(bucket);
               const candMacro = evaluateMacroCalendar(candSym, chrono.nowTs);
               const cell = evaluateMatrixCell({
                 chrono,
                 recon: horizonRecon,
                 symbol: candSym,
+                contractType: ct,
                 barrier: q.barrier,
+                barrier2: q.barrier2,
+                growthRate: q.growthRate,
                 durationVal: q.duration,
                 durationUnit: q.durationUnit,
                 spot: q.spot,
@@ -2068,6 +2413,9 @@ export class WarRoomController {
                   hurst: horizonRecon.hurstExponent,
                   fptProb: cell.fptSurvivalProb,
                   yieldNorm: cell.yieldPct / 100,
+                  contractType: ct,
+                  barrier2: cell.barrier2,
+                  growthRate: cell.growthRate,
                 },
               });
               const council = evaluateAll20Agents({
@@ -2081,6 +2429,7 @@ export class WarRoomController {
                 crossAssetShock: candMacro.macroShock,
                 minEvRequired: riskState.minEvRequired,
                 windowToggles: toggles,
+                contractToggles: cToggles,
               });
               const scored = scoreSignalProfitability({
                 cell,
@@ -2162,7 +2511,7 @@ export class WarRoomController {
           3,
           'Agent 03 · Auto-Market Scanner',
           'MARKET_SWITCH',
-          `Auto-selected best market ${winner.symbol} (EV ${(winner.topCell.expectedValuePerDollar * 100).toFixed(2)}%, FPT ${(winner.topCell.fptSurvivalProb * 100).toFixed(1)}%, ${winner.council.approvals}/19 approvals) across ${activeUniverse.length} selected Deriv NOTOUCH markets.`
+          `Auto-selected best market ${winner.symbol} [${winner.topCell.contractType || 'NOTOUCH'}] (EV ${(winner.topCell.expectedValuePerDollar * 100).toFixed(2)}%, P_win ${(winner.topCell.fptSurvivalProb * 100).toFixed(1)}%, ${winner.council.approvals}/19 approvals) across ${activeUniverse.length} selected markets.`
         );
       }
 
@@ -2171,7 +2520,8 @@ export class WarRoomController {
           symbol: m.symbol,
           tickCount: m.recon.tickCount,
           volRatio: m.recon.volRatio,
-          bestBarrier: m.topCell.barrier,
+          bestContractType: m.topCell.contractType ?? 'NOTOUCH',
+          bestBarrier: m.topCell.barrier2 ? `${m.topCell.barrier}/${m.topCell.barrier2}` : m.topCell.barrier,
           bestDuration: `${m.topCell.durationVal}${m.topCell.durationUnit}`,
           bestEvPct: Number((m.topCell.expectedValuePerDollar * 100).toFixed(2)),
           bestFptProb: m.topCell.fptSurvivalProb,
@@ -2298,22 +2648,29 @@ export class WarRoomController {
             continue;
           }
 
+          const entryCt = normalizeContractType(entry.cell.contractType ?? 'NOTOUCH');
           const patternScore = entry.cell.direction === 'UPPER' ? patternUpper : patternLower;
           const matchedArm =
             symbolArms.find(
               (a) =>
+                normalizeContractType((a as { contractType?: string }).contractType ?? 'NOTOUCH') === entryCt &&
                 a.entryBucket === armBucket &&
                 a.direction === entry.cell.direction &&
                 Math.abs(a.durationSec - entry.cell.durationSecEquiv) <= 15
             ) ??
             symbolArms.find(
               (a) =>
+                normalizeContractType((a as { contractType?: string }).contractType ?? 'NOTOUCH') === entryCt &&
                 a.direction === entry.cell.direction &&
                 Math.abs(a.durationSec - entry.cell.durationSecEquiv) <= 15
             );
 
+          const linucbKey =
+            entryCt === 'NOTOUCH'
+              ? `${m.symbol}:${entry.cell.durationVal}${entry.cell.durationUnit}:${entry.cell.direction}`
+              : `${entryCt}:${m.symbol}:${entry.cell.durationVal}${entry.cell.durationUnit}:${entry.cell.direction}`;
           const linucbScore = LEARNING_ENGINE.scoreLinUCB(
-            `${m.symbol}:${entry.cell.durationVal}${entry.cell.durationUnit}:${entry.cell.direction}`,
+            linucbKey,
             {
               elapsedSec: chrono.elapsedSec,
               volRatio: m.recon.volRatio,
@@ -2582,6 +2939,7 @@ export class WarRoomController {
         let executed = 0;
         const settlements = await Promise.allSettled(
           candidates.map(async (candidate) => {
+            const candCt = normalizeContractType(candidate.cell.contractType ?? candidate.quote.contractType ?? 'NOTOUCH');
             let activeProposalId = candidate.quote.proposalId;
             let activeAskPrice = candidate.quote.askPrice;
             let activeSpot = candidate.cell.spot;
@@ -2591,18 +2949,24 @@ export class WarRoomController {
               const refreshed = await bridge.priceProposalMatrix({
                 symbol: candidate.cell.symbol,
                 stake: this.settings.stake,
+                contractType: candCt,
                 barriers: [candidate.cell.barrier],
                 durations: [{ duration: candidate.quote.duration, durationUnit: candidate.quote.durationUnit }],
                 pairs: [
                   {
+                    contractType: candCt,
                     barrier: candidate.cell.barrier,
+                    barrier2: candidate.cell.barrier2,
+                    growthRate: candidate.cell.growthRate,
                     duration: candidate.quote.duration,
                     durationUnit: candidate.quote.durationUnit,
                   },
                 ],
                 forceFresh: true,
               });
-              const q = refreshed.find((x) => !x.error && x.proposalId && x.askPrice > 0 && x.payout > x.askPrice);
+              const q = refreshed.find(
+                (x) => !x.error && x.proposalId && x.askPrice > 0 && (candCt === 'ACCU' || x.payout > x.askPrice)
+              );
               if (q) {
                 activeProposalId = q.proposalId;
                 activeAskPrice = q.askPrice;
@@ -2610,10 +2974,13 @@ export class WarRoomController {
               }
             }
 
+            const barLabel = candidate.cell.barrier2
+              ? `${candidate.cell.barrier}/${candidate.cell.barrier2}`
+              : candidate.cell.barrier;
             this.pushLog(
               'SIGNAL',
               'ORDER_SUBMIT',
-              `[${acctTag}] Submitting NOTOUCH buy on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, stake ${this.settings.stake.toFixed(2)}, ask ${activeAskPrice.toFixed(2)}, EV +${(candidate.expectedEv * 100).toFixed(1)}%).`,
+              `[${acctTag}] Submitting ${candCt} buy on ${candidate.cell.symbol} (${barLabel} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, stake ${this.settings.stake.toFixed(2)}, ask ${activeAskPrice.toFixed(2)}, EV +${(candidate.expectedEv * 100).toFixed(1)}%).`,
               {
                 symbol: candidate.cell.symbol,
                 windowId: chrono.windowId,
@@ -2622,8 +2989,11 @@ export class WarRoomController {
             );
             try {
               return await bridge.buyContract(activeProposalId, activeAskPrice, {
+                contractType: candCt,
                 symbol: candidate.cell.symbol,
                 barrier: candidate.cell.barrier,
+                barrier2: candidate.cell.barrier2,
+                growthRate: candidate.cell.growthRate,
                 durationSec: candidate.cell.durationSecEquiv,
                 spot: activeSpot,
               });
@@ -2634,7 +3004,7 @@ export class WarRoomController {
                 this.pushLog(
                   'WARN',
                   'ORDER_RETRY',
-                  `Re-quoting ${candidate.cell.symbol} ${candidate.cell.barrier} after Deriv price/offer move: ${msg}`,
+                  `Re-quoting [${candCt}] ${candidate.cell.symbol} ${barLabel} after Deriv price/offer move: ${msg}`,
                   {
                     symbol: candidate.cell.symbol,
                     windowId: chrono.windowId,
@@ -2644,22 +3014,31 @@ export class WarRoomController {
                 const fresh = await bridge.priceProposalMatrix({
                   symbol: candidate.cell.symbol,
                   stake: this.settings.stake,
+                  contractType: candCt,
                   barriers: [candidate.cell.barrier],
                   durations: [{ duration: candidate.quote.duration, durationUnit: candidate.quote.durationUnit }],
                   pairs: [
                     {
+                      contractType: candCt,
                       barrier: candidate.cell.barrier,
+                      barrier2: candidate.cell.barrier2,
+                      growthRate: candidate.cell.growthRate,
                       duration: candidate.quote.duration,
                       durationUnit: candidate.quote.durationUnit,
                     },
                   ],
                   forceFresh: true,
                 });
-                const q = fresh.find((x) => !x.error && x.proposalId && x.askPrice > 0 && x.payout > x.askPrice);
+                const q = fresh.find(
+                  (x) => !x.error && x.proposalId && x.askPrice > 0 && (candCt === 'ACCU' || x.payout > x.askPrice)
+                );
                 if (q) {
                   return await bridge.buyContract(q.proposalId, q.askPrice, {
+                    contractType: candCt,
                     symbol: candidate.cell.symbol,
                     barrier: candidate.cell.barrier,
+                    barrier2: candidate.cell.barrier2,
+                    growthRate: candidate.cell.growthRate,
                     durationSec: candidate.cell.durationSecEquiv,
                     spot: q.spot,
                   });
@@ -2676,6 +3055,7 @@ export class WarRoomController {
 
         settlements.forEach((settlement, idx) => {
           const candidate = candidates[idx];
+          const candCt = normalizeContractType(candidate.cell.contractType ?? 'NOTOUCH');
           if (settlement.status === 'fulfilled') {
             const bought = settlement.value;
             const buyLatencyMs = candidate.quote.quotedAt ? Math.max(0, Date.now() - candidate.quote.quotedAt) : null;
@@ -2696,9 +3076,11 @@ export class WarRoomController {
                 direction: candidate.cell.direction,
                 barrier: candidate.cell.barrier,
                 barrierLevel:
-                  candidate.cell.direction === 'UPPER'
-                    ? candidate.cell.spot + candidate.cell.barrierDistance
-                    : candidate.cell.spot - candidate.cell.barrierDistance,
+                  isDualBarrierContract(candCt) || candCt === 'NOTOUCH' || candCt === 'ONETOUCH' || candCt === 'CALLE' || candCt === 'PUTE'
+                    ? candidate.cell.direction === 'UPPER'
+                      ? candidate.cell.spot + candidate.cell.barrierDistance
+                      : candidate.cell.spot - candidate.cell.barrierDistance
+                    : null,
                 durationSec: candidate.cell.durationSecEquiv,
                 stake: this.settings.stake,
                 ask: candidate.cell.askPrice,
@@ -2732,8 +3114,14 @@ export class WarRoomController {
                   armTrials: candidate.armTrials,
                   patternScore: candidate.patternScore,
                   digitEdge: candidate.digitEdge,
+                  contractType: candCt,
+                  barrier2: candidate.cell.barrier2,
+                  growthRate: candidate.cell.growthRate,
                   agentVotes,
                   extra: {
+                    contractType: candCt,
+                    barrier2: candidate.cell.barrier2 ?? null,
+                    growthRate: candidate.cell.growthRate ?? null,
                     profitUtility: candidate.profitUtility,
                     expectedNetProfit: candidate.expectedNetProfit,
                     quoteToBuyMs: buyLatencyMs,
@@ -2756,7 +3144,10 @@ export class WarRoomController {
                 ledgerErr instanceof Error ? ledgerErr.message : ledgerErr
               );
             }
-            const fillSummary = `[${acctTag}] Bought NOTOUCH #${String(bought.contract_id)} on ${candidate.cell.symbol} (${candidate.cell.barrier} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, E[Profit]=+${candidate.expectedNetProfit.toFixed(2)} ${activeAccount.currency} / +${(candidate.expectedEv * 100).toFixed(1)}%, P_win=${(candidate.pCalibrated * 100).toFixed(1)}%${buyLatencyMs !== null ? `, fill=${buyLatencyMs}ms` : ''}) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} · position ${Math.min(openPositionsNow + executed, strictCap)}/${strictCap}.`;
+            const barTag = candidate.cell.barrier2
+              ? `${candidate.cell.barrier}/${candidate.cell.barrier2}`
+              : candidate.cell.barrier;
+            const fillSummary = `[${acctTag}] Bought ${candCt} #${String(bought.contract_id)} on ${candidate.cell.symbol} (${barTag} ${candidate.cell.durationVal}${candidate.cell.durationUnit}, E[Profit]=+${candidate.expectedNetProfit.toFixed(2)} ${activeAccount.currency} / +${(candidate.expectedEv * 100).toFixed(1)}%, P_win=${(candidate.pCalibrated * 100).toFixed(1)}%${buyLatencyMs !== null ? `, fill=${buyLatencyMs}ms` : ''}) with fixed stake ${this.settings.stake.toFixed(2)} ${activeAccount.currency} · position ${Math.min(openPositionsNow + executed, strictCap)}/${strictCap}.`;
             this.pushDebate(
               chrono.windowId,
               chrono.elapsedSec,

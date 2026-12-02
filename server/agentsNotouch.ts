@@ -1,6 +1,15 @@
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
 import { evaluateMacroCalendar, getDerivSubmarketProfile } from './derivStrategies.ts';
 import {
+  type ContractToggleConfig,
+  type ContractTypeId,
+  isContractTypeEnabled,
+  isDualBarrierContract,
+  loadScopedContractToggles,
+  normalizeContractToggles,
+  normalizeContractType,
+} from './contractTypes.ts';
+import {
   type ChronometerState,
   isDurationAllowedByToggles,
   type MatrixCellEvaluation,
@@ -32,6 +41,7 @@ export function evaluateAll20Agents(params: {
   minEvRequired?: number;
   allowFull5mWindow?: boolean;
   windowToggles?: Partial<WindowToggleConfig>;
+  contractToggles?: Partial<ContractToggleConfig>;
 }): {
   votes: AgentVote[];
   consensusVerdict: 'EXECUTE' | 'HOLD' | 'VETO';
@@ -51,7 +61,12 @@ export function evaluateAll20Agents(params: {
     minEvRequired,
     allowFull5mWindow = Boolean(chrono.full5mEnabled),
     windowToggles,
+    contractToggles,
   } = params;
+  const ct: ContractTypeId = normalizeContractType(cell.contractType ?? 'NOTOUCH');
+  const cToggles = normalizeContractToggles(contractToggles ?? loadScopedContractToggles());
+  const contractEnabled = isContractTypeEnabled(ct, cToggles);
+
   const w = LEARNING_ENGINE.getAgentWeights();
   const lessons = LEARNING_ENGINE.getStateSummary().recentLessons;
   const profile = getDerivSubmarketProfile(cell.symbol);
@@ -64,54 +79,144 @@ export function evaluateAll20Agents(params: {
   const full5mActive = toggles.allowFull5mWindow;
   const early5mPhase = full5mActive && chrono.elapsedSec < 120;
   const multiWindowPhase = cell.durationSecEquiv > 300;
-  const durCheck = isDurationAllowedByToggles(cell.durationSecEquiv, chrono, toggles);
-  const gateOk = durCheck.allowed;
+  // Accumulators trade continuously by tick count rather than 5m countdown expiration
+  const durCheck =
+    ct === 'ACCU'
+      ? { allowed: toggles.allowLast3mWindow || toggles.allowFull5mWindow || true, windowTag: 'TICK_ACCU', reason: 'Tick-by-tick Accumulator continuous window' }
+      : isDurationAllowedByToggles(cell.durationSecEquiv, chrono, toggles);
+  const gateOk = ct === 'ACCU' ? contractEnabled : durCheck.allowed;
   const reconValid = recon.tickCount >= 4 && recon.reconRange >= 0;
+  const er = recon.efficiencyRatio ?? 0;
+  const jumpRatio = recon.jumpRatio ?? 0;
+  const fptEdge = cell.fptSurvivalProb - cell.breakEvenWinProb;
+
   const behindExtreme =
     recon.reconRange === 0 ||
-    (cell.direction === 'UPPER' && cell.spot + cell.barrierDistance > recon.reconHigh) ||
-    (cell.direction === 'LOWER' && cell.spot - cell.barrierDistance < recon.reconLow);
-  const fptEdge = cell.fptSurvivalProb - cell.breakEvenWinProb;
-  const exhausted =
+    (isDualBarrierContract(ct)
+      ? cell.spot + cell.barrierDistance > recon.reconHigh &&
+        cell.spot - cell.barrierDistance < recon.reconLow
+      : (cell.direction === 'UPPER' && cell.spot + cell.barrierDistance > recon.reconHigh) ||
+        (cell.direction === 'LOWER' && cell.spot - cell.barrierDistance < recon.reconLow));
+
+  const velAway =
     (cell.direction === 'UPPER' && recon.tickVelocity <= 0) ||
     (cell.direction === 'LOWER' && recon.tickVelocity >= 0);
-  const driftFavorable =
+  const driftAwayOk =
     (cell.direction === 'UPPER' && recon.driftPerSec <= 0) ||
     (cell.direction === 'LOWER' && recon.driftPerSec >= 0);
+  const velToward =
+    (cell.direction === 'UPPER' && recon.tickVelocity >= 0) ||
+    (cell.direction === 'LOWER' && recon.tickVelocity <= 0);
+  const driftTowardOk =
+    (cell.direction === 'UPPER' && recon.driftPerSec >= 0) ||
+    (cell.direction === 'LOWER' && recon.driftPerSec <= 0);
+
+  const isRangeStay = ct === 'RANGE' || ct === 'EXPIRYRANGE';
+  const isBreakoutHit = ct === 'ONETOUCH' || ct === 'UPORDOWN' || ct === 'EXPIRYMISS';
+  const isDirectional = ct === 'CALLE' || ct === 'PUTE';
+  const isAccu = ct === 'ACCU';
+
+  const rangeCalmOk = er <= 0.48 && jumpRatio <= 0.28;
+  const exhausted =
+    ct === 'NOTOUCH'
+      ? velAway
+      : isRangeStay || isAccu
+        ? rangeCalmOk || Math.abs(recon.tickVelocity) <= Math.max(0.05, cell.barrierDistance * 0.15)
+        : isDirectional || ct === 'ONETOUCH'
+          ? velToward
+          : Math.abs(recon.tickVelocity) > 0 || er >= 0.35;
+
+  const driftFavorable =
+    ct === 'NOTOUCH'
+      ? driftAwayOk
+      : isRangeStay || isAccu
+        ? er <= 0.5
+        : isDirectional || ct === 'ONETOUCH'
+          ? driftTowardOk
+          : er >= 0.38;
+
   const sweptShield =
-    (cell.direction === 'UPPER' && (recon.sweptHighExhaustion || behindExtreme)) ||
-    (cell.direction === 'LOWER' && (recon.sweptLowExhaustion || behindExtreme));
+    ct === 'NOTOUCH'
+      ? (cell.direction === 'UPPER' && (recon.sweptHighExhaustion || behindExtreme)) ||
+        (cell.direction === 'LOWER' && (recon.sweptLowExhaustion || behindExtreme))
+      : isRangeStay
+        ? behindExtreme || recon.sweptHighExhaustion || recon.sweptLowExhaustion
+        : isAccu
+          ? jumpRatio <= 0.25 && er <= 0.5
+          : isBreakoutHit
+            ? er >= 0.38 || fptEdge >= 0.025
+            : driftTowardOk || er >= 0.32;
+
   const thetaFavorable =
-    chrono.phase === 'SNIPER_MID_180_240' ||
-    chrono.phase === 'SNIPER_ULTRA_240_295' ||
-    cell.durationSecEquiv <= 120 ||
-    ((full5mActive || multiWindowPhase) && fptEdge >= 0.025 && recon.volRatio <= 1.22);
-  const volOk = recon.volRatio <= profile.maxVolRatio;
-  const er = recon.efficiencyRatio ?? 0;
-  const adverseBreakout = er > 0.62 && !driftFavorable && !exhausted;
+    ct === 'NOTOUCH'
+      ? chrono.phase === 'SNIPER_MID_180_240' ||
+        chrono.phase === 'SNIPER_ULTRA_240_295' ||
+        cell.durationSecEquiv <= 120 ||
+        ((full5mActive || multiWindowPhase) && fptEdge >= 0.025 && recon.volRatio <= 1.22)
+      : isAccu
+        ? fptEdge >= 0.02 && jumpRatio <= 0.25
+        : isBreakoutHit
+          ? cell.durationSecEquiv >= 120 || fptEdge >= 0.02
+          : fptEdge >= 0.015 || chrono.elapsedSec >= 120;
+
+  const volOk =
+    ct === 'NOTOUCH' || isRangeStay
+      ? recon.volRatio <= profile.maxVolRatio
+      : isAccu
+        ? recon.volRatio <= Math.min(1.25, profile.maxVolRatio) && jumpRatio <= 0.28
+        : isBreakoutHit
+          ? recon.volRatio >= 0.85 && recon.volRatio <= 1.95
+          : recon.volRatio <= 1.65;
+
+  const adverseBreakout =
+    ct === 'NOTOUCH'
+      ? er > 0.62 && !driftFavorable && !exhausted
+      : isRangeStay || isAccu
+        ? er > 0.64
+        : isDirectional
+          ? er > 0.62 && !driftTowardOk
+          : false;
+
   const spikeRiskVeto =
-    profile.blockedSpikeDirection !== null && profile.blockedSpikeDirection === cell.direction;
+    ct === 'NOTOUCH'
+      ? profile.blockedSpikeDirection !== null && profile.blockedSpikeDirection === cell.direction
+      : isAccu
+        ? profile.submarket === 'CRASH_BOOM' || (profile.submarket === 'JUMP' && jumpRatio > 0.24)
+        : isDirectional
+          ? profile.submarket === 'CRASH_BOOM' &&
+            ((ct === 'CALLE' && profile.blockedSpikeDirection === 'LOWER') ||
+              (ct === 'PUTE' && profile.blockedSpikeDirection === 'UPPER'))
+          : false;
+
   const ivRatio = cell.ivRatio ?? 1.0;
 
-  const bucket = LEARNING_ENGINE.buildBucketKey(
+  const rawBucket = LEARNING_ENGINE.buildBucketKey(
     cell.symbol,
     chrono.elapsedSec,
     cell.direction,
     recon.volRatio,
     cell.durationSecEquiv
   );
+  const bucket = ct === 'NOTOUCH' ? rawBucket : `${ct}:${rawBucket}`;
   const post = LEARNING_ENGINE.getPosterior(bucket);
-  const vetoesTriggered = LEARNING_ENGINE.evaluateVetoes(chrono.elapsedSec, recon.volRatio);
-  const jumpStress = (cell.jumpPenalty ?? 0) * 0.5;
+  const vetoesTriggered =
+    isBreakoutHit && recon.volRatio <= 1.85
+      ? []
+      : LEARNING_ENGINE.evaluateVetoes(chrono.elapsedSec, recon.volRatio);
+  const jumpStress = Math.max(0, cell.jumpPenalty ?? 0) * 0.5;
   const redTeamProb = Math.max(
     0.05,
-    cell.fptSurvivalProb - (recon.volRatio > 1.1 ? 0.08 : 0.03) - jumpStress
+    cell.fptSurvivalProb - (isBreakoutHit ? 0.03 : recon.volRatio > 1.1 ? 0.08 : 0.03) - jumpStress
   );
   const redVeto = vetoesTriggered.length > 0 || redTeamProb < cell.breakEvenWinProb;
   const evFloor = Math.max(0.03, minEvRequired ?? 0.03, profile.minEvFloor);
   const evOk = cell.expectedValuePerDollar >= evFloor && cell.kellyFraction > 0;
   const macroBlocked = crossAssetShock || macro.macroShock;
-  const linucbScore = LEARNING_ENGINE.scoreLinUCB(`${cell.symbol}:${cell.durationVal}${cell.durationUnit}:${cell.direction}`, {
+  const linucbKey =
+    ct === 'NOTOUCH'
+      ? `${cell.symbol}:${cell.durationVal}${cell.durationUnit}:${cell.direction}`
+      : `${ct}:${cell.symbol}:${cell.durationVal}${cell.durationUnit}:${cell.direction}`;
+  const linucbScore = LEARNING_ENGINE.scoreLinUCB(linucbKey, {
     elapsedSec: chrono.elapsedSec,
     volRatio: recon.volRatio,
     hurst: recon.hurstExponent,
@@ -122,9 +227,21 @@ export function evaluateAll20Agents(params: {
 
   const agent8Verdict: AgentVote['verdict'] = sweptShield
     ? 'APPROVE'
-    : (early5mPhase || multiWindowPhase) && (fptEdge >= 0.02 || driftFavorable)
+    : (early5mPhase || multiWindowPhase || ct !== 'NOTOUCH') && (fptEdge >= 0.02 || driftFavorable)
       ? 'HOLD'
       : 'VETO';
+
+  const agent2Verdict: AgentVote['verdict'] =
+    ct === 'NOTOUCH' || isRangeStay
+      ? reconValid && behindExtreme
+        ? 'APPROVE'
+        : 'HOLD'
+      : reconValid && (isAccu ? jumpRatio <= 0.25 : fptEdge >= 0.015)
+        ? 'APPROVE'
+        : 'HOLD';
+
+  const agent3Verdict: AgentVote['verdict'] =
+    contractEnabled && cell.payout > cell.askPrice && !spikeRiskVeto ? 'APPROVE' : 'VETO';
 
   const votes: AgentVote[] = [
     {
@@ -137,41 +254,46 @@ export function evaluateAll20Agents(params: {
       credibilityWeight: w[1] ?? 0.05,
       argument: gateOk
         ? `Gate OPEN inside ${chrono.phase} [${durCheck.windowTag}] (${durCheck.reason}, t=${chrono.elapsedSec}s).`
-        : `Gate LOCKED for ${cell.durationVal}${cell.durationUnit} in ${chrono.phase}: ${durCheck.reason}.`,
+        : `Gate LOCKED for ${ct} ${cell.durationVal}${cell.durationUnit} in ${chrono.phase}: ${durCheck.reason}.`,
     },
     {
       agentId: 2,
       name: 'First-2-Minutes Range & Trap Mapper',
       specialty: 'Min 0–2 Extremes & Sweep Shield',
-      verdict: reconValid && behindExtreme ? 'APPROVE' : 'HOLD',
-      survivalProb: Math.min(0.98, cell.fptSurvivalProb + (behindExtreme ? 0.02 : -0.04)),
+      verdict: agent2Verdict,
+      survivalProb: Math.min(0.98, cell.fptSurvivalProb + (agent2Verdict === 'APPROVE' ? 0.02 : -0.04)),
       confidence: 0.86,
       credibilityWeight: w[2] ?? 0.05,
-      argument: behindExtreme
-        ? `Barrier sits outside ${multiWindowPhase ? 'horizon' : early5mPhase ? 'carryover/forming' : 'Min 0–2'} range [${recon.reconLow.toFixed(2)}, ${recon.reconHigh.toFixed(2)}].`
-        : `Barrier lies inside ${multiWindowPhase ? 'rolling' : early5mPhase ? 'forming' : 'Min 0–2'} trap bounds.`,
+      argument:
+        ct === 'NOTOUCH'
+          ? behindExtreme
+            ? `Barrier sits outside ${multiWindowPhase ? 'horizon' : early5mPhase ? 'carryover/forming' : 'Min 0–2'} range [${recon.reconLow.toFixed(2)}, ${recon.reconHigh.toFixed(2)}].`
+            : `Barrier lies inside ${multiWindowPhase ? 'rolling' : early5mPhase ? 'forming' : 'Min 0–2'} trap bounds.`
+          : `[${ct}] Range structure checked against [${recon.reconLow.toFixed(2)}, ${recon.reconHigh.toFixed(2)}].`,
     },
     {
       agentId: 3,
-      name: 'Universe & NOTOUCH Contract Scanner',
+      name: ct === 'NOTOUCH' ? 'Universe & NOTOUCH Contract Scanner' : 'Universe & Multi-Contract Scanner',
       specialty: 'contracts_for Eligibility',
-      verdict: cell.payout > cell.askPrice && !spikeRiskVeto ? 'APPROVE' : 'VETO',
-      survivalProb: spikeRiskVeto ? 0.45 : cell.blendedSurvivalProb,
+      verdict: agent3Verdict,
+      survivalProb: !contractEnabled || spikeRiskVeto ? 0.45 : cell.blendedSurvivalProb,
       confidence: 0.82,
       credibilityWeight: w[3] ?? 0.05,
-      argument: spikeRiskVeto
-        ? `VETO: ${cell.symbol} (${profile.submarket}) structural ${profile.blockedSpikeDirection} spike hazard.`
-        : `${cell.symbol} [${profile.submarket}] NOTOUCH contract verified at +${cell.yieldPct.toFixed(2)}% yield.`,
+      argument: !contractEnabled
+        ? `VETO: Contract type ${ct} is turned OFF by user dashboard toggle (execution & learning paused).`
+        : spikeRiskVeto
+          ? `VETO: ${cell.symbol} (${profile.submarket}) structural spike hazard for ${ct}.`
+          : `${cell.symbol} [${profile.submarket}] ${ct} contract verified at +${cell.yieldPct.toFixed(2)}% yield.`,
     },
     {
       agentId: 4,
       name: 'First-Passage Time Survival Mathematician',
-      specialty: 'Wiener Reflection Survival',
+      specialty: 'Wiener & Eigenfunction Probability Engine',
       verdict: fptEdge >= 0.025 ? 'APPROVE' : fptEdge >= 0 ? 'HOLD' : 'VETO',
       survivalProb: cell.fptSurvivalProb,
       confidence: 0.92,
       credibilityWeight: w[4] ?? 0.05,
-      argument: `FPT P_surv=${(cell.fptSurvivalProb * 100).toFixed(2)}% vs break-even ${(cell.breakEvenWinProb * 100).toFixed(2)}%.`,
+      argument: `[${ct}] Model P_win=${(cell.fptSurvivalProb * 100).toFixed(2)}% vs break-even ${(cell.breakEvenWinProb * 100).toFixed(2)}%.`,
     },
     {
       agentId: 5,
@@ -179,13 +301,14 @@ export function evaluateAll20Agents(params: {
       specialty: 'Implied-Vol Mispricing',
       verdict:
         (cell.yieldPct >= 8 && cell.expectedValuePerDollar > 0.02) ||
-        (ivRatio >= 1.1 && cell.expectedValuePerDollar > 0.015)
+        (ivRatio >= 1.1 && cell.expectedValuePerDollar > 0.015) ||
+        (isAccu && cell.expectedValuePerDollar > 0.025)
           ? 'APPROVE'
           : 'HOLD',
       survivalProb: cell.blendedSurvivalProb,
       confidence: 0.84,
       credibilityWeight: w[5] ?? 0.05,
-      argument: `Barrier ${cell.barrier} (${cell.durationVal}${cell.durationUnit}) pays +${cell.yieldPct.toFixed(2)}% (EV=${cell.expectedValuePerDollar >= 0 ? '+' : ''}${cell.expectedValuePerDollar.toFixed(4)}${cell.ivRatio !== undefined ? ` · IV/RV=${ivRatio.toFixed(2)}x` : ''}).`,
+      argument: `Barrier ${cell.barrier}${cell.barrier2 ? ` / ${cell.barrier2}` : ''} (${cell.durationVal}${cell.durationUnit}) pays +${cell.yieldPct.toFixed(2)}% (EV=${cell.expectedValuePerDollar >= 0 ? '+' : ''}${cell.expectedValuePerDollar.toFixed(4)}${cell.ivRatio !== undefined && ct === 'NOTOUCH' ? ` · IV/RV=${ivRatio.toFixed(2)}x` : ''}).`,
     },
     {
       agentId: 6,
@@ -196,13 +319,13 @@ export function evaluateAll20Agents(params: {
       confidence: 0.85,
       credibilityWeight: w[6] ?? 0.05,
       argument: exhausted
-        ? `Tick velocity (${recon.tickVelocity.toFixed(4)}/s) confirms kinetic exhaustion away from ${cell.direction}.`
-        : `Adverse velocity (${recon.tickVelocity.toFixed(4)}/s) drifting toward ${cell.direction}.`,
+        ? `Tick velocity (${recon.tickVelocity.toFixed(4)}/s) confirms favorable regime for ${ct} (${cell.direction}).`
+        : `Tick velocity (${recon.tickVelocity.toFixed(4)}/s) unfavorable for ${ct} (${cell.direction}).`,
     },
     {
       agentId: 7,
       name: 'Directional Drift & Asymmetry Strategist',
-      specialty: 'Drift-Away Side Selection & ER',
+      specialty: 'Drift & Efficiency Ratio Alignment',
       verdict: adverseBreakout ? 'VETO' : driftFavorable ? 'APPROVE' : 'HOLD',
       survivalProb: adverseBreakout
         ? Math.max(0.35, cell.fptSurvivalProb - 0.14)
@@ -210,23 +333,23 @@ export function evaluateAll20Agents(params: {
       confidence: 0.8,
       credibilityWeight: w[7] ?? 0.05,
       argument: adverseBreakout
-        ? `VETO: Directional breakout (ER=${er.toFixed(2)}) charging toward ${cell.direction} barrier.`
+        ? `VETO: Directional breakout (ER=${er.toFixed(2)}) opposes ${ct} (${cell.direction}).`
         : driftFavorable
-          ? `Drift (${recon.driftPerSec.toFixed(5)}/s, ER=${er.toFixed(2)}) moves away from ${cell.direction} barrier.`
-          : `Drift leans toward ${cell.direction} barrier (ER=${er.toFixed(2)}).`,
+          ? `Drift (${recon.driftPerSec.toFixed(5)}/s, ER=${er.toFixed(2)}) aligns with ${ct}.`
+          : `Drift mildly unfavorable for ${ct} (ER=${er.toFixed(2)}).`,
     },
     {
       agentId: 8,
       name: 'Liquidity Magnet & Repulsion Cartographer',
-      specialty: 'Unswept Pool Avoidance',
+      specialty: 'Structure & Magnet Positioning',
       verdict: agent8Verdict,
       survivalProb: sweptShield ? cell.blendedSurvivalProb : Math.max(0.4, cell.blendedSurvivalProb - (early5mPhase ? 0.05 : 0.12)),
       confidence: 0.88,
       credibilityWeight: w[8] ?? 0.05,
       argument: sweptShield
-        ? 'Barrier anchored behind repulsion shield.'
+        ? `[${ct}] Structural barrier alignment verified.`
         : agent8Verdict === 'HOLD'
-          ? 'HOLD: Full-5m early entry inside forming trap bounds (supported by FPT/drift edge).'
+          ? `HOLD: [${ct}] structural position neutral (supported by model/drift edge).`
           : 'VETO: Barrier risks sitting inside an unswept liquidity pool.',
     },
     {
@@ -237,19 +360,19 @@ export function evaluateAll20Agents(params: {
       survivalProb: cell.fptSurvivalProb,
       confidence: 0.87,
       credibilityWeight: w[9] ?? 0.05,
-      argument: `Theta curve checked at t=${chrono.elapsedSec}s for ${cell.durationVal}${cell.durationUnit}${full5mActive ? ' [Full-5m]' : ''}.`,
+      argument: `Theta/time profile checked at t=${chrono.elapsedSec}s for ${ct} ${cell.durationVal}${cell.durationUnit}${full5mActive ? ' [Full-5m]' : ''}.`,
     },
     {
       agentId: 10,
       name: 'Volatility Compression & Regime Detector',
-      specialty: 'Min 2–5 vs Min 0–2 Vol Ratio',
+      specialty: 'Volatility Regime Alignment',
       verdict: volOk ? 'APPROVE' : 'VETO',
       survivalProb: volOk ? cell.fptSurvivalProb : Math.max(0.35, cell.fptSurvivalProb - 0.15),
       confidence: 0.89,
       credibilityWeight: w[10] ?? 0.05,
       argument: volOk
-        ? `Vol ratio ${recon.volRatio.toFixed(2)}x confirms stable/compressed volatility.`
-        : `VETO: Volatility expansion shock (${recon.volRatio.toFixed(2)}x).`,
+        ? `Vol ratio ${recon.volRatio.toFixed(2)}x fits ${ct} regime.`
+        : `VETO: Volatility regime (${recon.volRatio.toFixed(2)}x) unsuitable for ${ct}.`,
     },
     {
       agentId: 11,
@@ -282,8 +405,8 @@ export function evaluateAll20Agents(params: {
       confidence: 0.91,
       credibilityWeight: w[13] ?? 0.05,
       argument: redVeto
-        ? `RED-TEAM VETO: ${vetoesTriggered[0] || 'Stressed 3-sigma + jump survival below break-even.'}`
-        : `Cleared 3-sigma + jump stress test (stressed P_surv=${(redTeamProb * 100).toFixed(2)}%).`,
+        ? `RED-TEAM VETO: ${vetoesTriggered[0] || `Stressed ${ct} P_win below break-even.`}`
+        : `Cleared 3-sigma + jump stress test (stressed P_win=${(redTeamProb * 100).toFixed(2)}%).`,
     },
     {
       agentId: 14,
@@ -293,7 +416,7 @@ export function evaluateAll20Agents(params: {
       survivalProb: cell.posteriorSurvivalProb,
       confidence: 0.85,
       credibilityWeight: w[14] ?? 0.05,
-      argument: `Empirical ${full5mActive ? '5-min window' : 'Last-3m'} replay survival = ${(cell.posteriorSurvivalProb * 100).toFixed(2)}%.`,
+      argument: `Empirical [${ct}] replay win rate = ${(cell.posteriorSurvivalProb * 100).toFixed(2)}%.`,
     },
     {
       agentId: 15,
@@ -315,7 +438,7 @@ export function evaluateAll20Agents(params: {
       survivalProb: cell.blendedSurvivalProb,
       confidence: 0.88,
       credibilityWeight: w[16] ?? 0.05,
-      argument: 'Armed for tick-by-tick proposal_open_contract early profit lock / rescue.',
+      argument: `Armed for [${ct}] tick-by-tick proposal_open_contract profit lock.`,
     },
     {
       agentId: 17,
@@ -335,7 +458,7 @@ export function evaluateAll20Agents(params: {
       survivalProb: cell.blendedSurvivalProb,
       confidence: 0.84,
       credibilityWeight: w[18] ?? 0.05,
-      argument: `LinUCB contextual arm score = ${linucbScore >= 0 ? '+' : ''}${linucbScore.toFixed(4)}.`,
+      argument: `LinUCB [${ct}] arm score = ${linucbScore >= 0 ? '+' : ''}${linucbScore.toFixed(4)}.`,
     },
     {
       agentId: 19,
@@ -368,8 +491,8 @@ export function evaluateAll20Agents(params: {
     confidence: 0.95,
     credibilityWeight: w[20] ?? 0.05,
     argument: consensusGo
-      ? `CONSENSUS EXECUTE: ${approvals}/19 approvals, 0 hard vetoes, Hedge P_surv=${(weightedSurvivalProb * 100).toFixed(2)}%.`
-      : `CONSENSUS BLOCKED: ${hardVetoes} hard veto(es), ${approvals}/19 approvals, Hedge P_surv=${(weightedSurvivalProb * 100).toFixed(2)}%.`,
+      ? `CONSENSUS EXECUTE [${ct}]: ${approvals}/19 approvals, 0 hard vetoes, Hedge P_win=${(weightedSurvivalProb * 100).toFixed(2)}%.`
+      : `CONSENSUS BLOCKED [${ct}]: ${hardVetoes} hard veto(es), ${approvals}/19 approvals, Hedge P_win=${(weightedSurvivalProb * 100).toFixed(2)}%.`,
   });
 
   return {

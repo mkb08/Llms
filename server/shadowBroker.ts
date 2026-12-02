@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { SYSTEM_SCOPE, isValidLoginid, writeAccount } from './accountScope.ts';
 import { TRADE_LEDGER } from './tradeLedger.ts';
+import { normalizeContractType, type ContractTypeId } from './contractTypes.ts';
 
 /**
  * Way 3 — Digital twin / paper broker.
@@ -43,6 +44,10 @@ export interface ShadowContract {
   windowId: number;
   entryElapsedSec: number;
   armKey: string | null;
+  contractType?: ContractTypeId;
+  barrier2Level?: number | null;
+  growthRate?: number | null;
+  targetTicks?: number | null;
   status: 'open' | 'won' | 'lost';
   profit: number | null;
   closedAt: number | null;
@@ -309,17 +314,23 @@ export class PaperBroker {
     windowId: number;
     entryElapsedSec: number;
     armKey?: string | null;
+    contractType?: ContractTypeId;
+    barrier2Level?: number | null;
+    growthRate?: number | null;
+    targetTicks?: number | null;
     nowSec?: number;
     account?: string | null;
   }): ShadowContract {
     const openedAt = params.nowSec ?? Date.now() / 1000;
     const payout = Number((params.stake * (1 + params.yieldPct)).toFixed(2));
+    const contractType = normalizeContractType(params.contractType ?? 'NOTOUCH');
     const contract: ShadowContract = {
       id: `shd_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
       account: isValidLoginid(params.account) ? params.account : writeAccount(),
       symbol: params.symbol,
       direction: params.direction,
       barrierLevel: params.barrierLevel,
+      barrier2Level: params.barrier2Level ?? null,
       barrierLabel: params.barrierLabel,
       barrierPct: params.barrierPct,
       stake: Number(params.stake.toFixed(2)),
@@ -331,6 +342,9 @@ export class PaperBroker {
       windowId: params.windowId,
       entryElapsedSec: params.entryElapsedSec,
       armKey: params.armKey ?? null,
+      contractType,
+      growthRate: params.growthRate ?? null,
+      targetTicks: params.targetTicks ?? null,
       status: 'open',
       profit: null,
       closedAt: null,
@@ -341,8 +355,7 @@ export class PaperBroker {
   }
 
   /**
-   * Settle one contract against observed ticks. A NOTOUCH contract loses the
-   * moment the barrier is touched and wins if it expires untouched.
+   * Settle one contract against observed ticks across all supported Deriv contract types.
    *
    * `requireTicks` (used for contracts recovered after a restart) refuses to
    * declare a win when no tick was observed during the contract's life — an
@@ -355,26 +368,95 @@ export class PaperBroker {
     options: { requireTicks?: boolean } = {}
   ): { changed: boolean; contract: ShadowContract } {
     if (contract.status !== 'open') return { changed: false, contract };
-    const relevant = ticks.filter((t) => t.epoch >= contract.openedAt && t.epoch <= Math.min(nowSec, contract.expiresAt));
+    const relevant = ticks
+      .filter((t) => t.epoch >= contract.openedAt && t.epoch <= Math.min(nowSec, contract.expiresAt))
+      .sort((a, b) => a.epoch - b.epoch);
     if (options.requireTicks && relevant.length === 0) return { changed: false, contract };
-    const touched = relevant.some((t) =>
-      contract.direction === 'UPPER' ? t.quote >= contract.barrierLevel : t.quote <= contract.barrierLevel
-    );
 
-    if (touched) {
-      contract.status = 'lost';
-      contract.profit = Number((-contract.stake).toFixed(2));
-      contract.closedAt = nowSec;
-      this.forgetPersisted(contract);
-      return { changed: true, contract };
-    }
-    if (nowSec >= contract.expiresAt) {
+    const ct = normalizeContractType(contract.contractType ?? 'NOTOUCH');
+    const winResult = (): { changed: true; contract: ShadowContract } => {
       contract.status = 'won';
       contract.profit = Number((contract.payout - contract.stake).toFixed(2));
       contract.closedAt = nowSec;
       this.forgetPersisted(contract);
       return { changed: true, contract };
+    };
+    const loseResult = (): { changed: true; contract: ShadowContract } => {
+      contract.status = 'lost';
+      contract.profit = Number((-contract.stake).toFixed(2));
+      contract.closedAt = nowSec;
+      this.forgetPersisted(contract);
+      return { changed: true, contract };
+    };
+
+    if (ct === 'ACCU') {
+      if (relevant.length === 0) {
+        return { changed: false, contract };
+      }
+      const firstQuote = relevant[0].quote;
+      const koBand =
+        contract.barrierLevel > 0 && (firstQuote <= 0 || contract.barrierLevel < firstQuote * 0.25)
+          ? contract.barrierLevel
+          : Math.max(1e-6, firstQuote * Math.max(1e-5, contract.barrierPct));
+      for (let i = 1; i < relevant.length; i++) {
+        if (Math.abs(relevant[i].quote - relevant[i - 1].quote) > koBand) {
+          return loseResult();
+        }
+      }
+      const survivedTicks = Math.max(0, relevant.length - 1);
+      if ((contract.targetTicks && survivedTicks >= contract.targetTicks) || nowSec >= contract.expiresAt) {
+        return winResult();
+      }
+      return { changed: false, contract };
     }
+
+    if (ct === 'RANGE' || ct === 'UPORDOWN' || ct === 'EXPIRYRANGE' || ct === 'EXPIRYMISS') {
+      const inferredLow =
+        contract.barrier2Level !== null && contract.barrier2Level !== undefined
+          ? contract.barrier2Level
+          : (contract.barrierLevel / (1 + Math.max(1e-5, contract.barrierPct))) *
+            (1 - Math.max(1e-5, contract.barrierPct));
+      const hi = Math.max(contract.barrierLevel, inferredLow);
+      const lo = Math.min(contract.barrierLevel, inferredLow);
+
+      if (ct === 'RANGE') {
+        if (relevant.some((t) => t.quote >= hi || t.quote <= lo)) return loseResult();
+        if (nowSec >= contract.expiresAt) return winResult();
+        return { changed: false, contract };
+      }
+      if (ct === 'UPORDOWN') {
+        if (relevant.some((t) => t.quote >= hi || t.quote <= lo)) return winResult();
+        if (nowSec >= contract.expiresAt) return loseResult();
+        return { changed: false, contract };
+      }
+      // EXPIRYRANGE & EXPIRYMISS are terminal-only
+      if (nowSec < contract.expiresAt || relevant.length === 0) return { changed: false, contract };
+      const finalQuote = relevant[relevant.length - 1].quote;
+      const inside = finalQuote > lo && finalQuote < hi;
+      if (ct === 'EXPIRYRANGE') return inside ? winResult() : loseResult();
+      return !inside ? winResult() : loseResult();
+    }
+
+    if (ct === 'CALLE' || ct === 'PUTE') {
+      if (nowSec < contract.expiresAt || relevant.length === 0) return { changed: false, contract };
+      const finalQuote = relevant[relevant.length - 1].quote;
+      const won = ct === 'CALLE' ? finalQuote > contract.barrierLevel : finalQuote < contract.barrierLevel;
+      return won ? winResult() : loseResult();
+    }
+
+    const touched = relevant.some((t) =>
+      contract.direction === 'UPPER' ? t.quote >= contract.barrierLevel : t.quote <= contract.barrierLevel
+    );
+
+    if (ct === 'ONETOUCH') {
+      if (touched) return winResult();
+      if (nowSec >= contract.expiresAt) return loseResult();
+      return { changed: false, contract };
+    }
+
+    // Default: NOTOUCH
+    if (touched) return loseResult();
+    if (nowSec >= contract.expiresAt) return winResult();
     return { changed: false, contract };
   }
 

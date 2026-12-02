@@ -14,6 +14,24 @@ import { STRICT_SETTINGS_KEY } from './positionLimits.ts';
 import { TRADE_LEDGER, type TradeRow } from './tradeLedger.ts';
 import { PATTERN_LAB } from './patternLab.ts';
 import { runWithAccount, sqliteScope, writeAccount } from './accountScope.ts';
+import { getDerivSubmarketProfile } from './derivStrategies.ts';
+import {
+  ACCU_GROWTH_RATES,
+  accumulatorMetrics,
+  ALL_CONTRACT_TYPES,
+  anyContractEnabled,
+  type ContractToggleConfig,
+  type ContractTypeId,
+  evaluateContractProbability,
+  extractContractTogglesFromSettings,
+  getEnabledContractTypes,
+  isContractTypeEnabled,
+  isDualBarrierContract,
+  loadScopedContractToggles,
+  normalizeContractToggles,
+  normalizeContractType,
+  predictContractShadowYield,
+} from './contractTypes.ts';
 
 /**
  * Way 2 — Global matrix bandit lab, scoped per Deriv account.
@@ -38,6 +56,7 @@ import { runWithAccount, sqliteScope, writeAccount } from './accountScope.ts';
 export interface ArmStats {
   armKey: string;
   symbol: string;
+  contractType?: ContractTypeId;
   entryBucket: number;
   barrierPct: number;
   durationSec: number;
@@ -54,10 +73,12 @@ export interface ArmStats {
 
 interface ArmConfig {
   symbol: string;
+  contractType?: ContractTypeId;
   entryBucket: number;
   barrierPct: number;
   durationSec: number;
   direction: 'UPPER' | 'LOWER';
+  growthRate?: number;
 }
 
 /** Raw arm row as stored (one per account scope). */
@@ -103,6 +124,7 @@ export interface ActiveShadowTarget {
   running: boolean;
   allowFull5mWindow?: boolean;
   windowToggles?: WindowToggleConfig;
+  contractToggles?: ContractToggleConfig;
 }
 
 export interface RunShadowCycleOptions {
@@ -113,10 +135,15 @@ export interface RunShadowCycleOptions {
   selectedMarkets?: string[];
   allowFull5mWindow?: boolean;
   windowToggles?: Partial<WindowToggleConfig>;
+  contractToggles?: Partial<ContractToggleConfig>;
 }
 
 export function armKeyOf(cfg: ArmConfig): string {
-  return `${cfg.symbol}|${cfg.entryBucket}|${cfg.barrierPct}|${cfg.durationSec}|${cfg.direction}`;
+  const ct = cfg.contractType ? normalizeContractType(cfg.contractType) : 'NOTOUCH';
+  if (ct === 'NOTOUCH') {
+    return `${cfg.symbol}|${cfg.entryBucket}|${cfg.barrierPct}|${cfg.durationSec}|${cfg.direction}`;
+  }
+  return `${ct}|${cfg.symbol}|${cfg.entryBucket}|${cfg.barrierPct}|${cfg.durationSec}|${cfg.direction}`;
 }
 
 function num(v: unknown): number {
@@ -264,9 +291,16 @@ export class MatrixLab {
     return processed;
   }
 
-  /** Dense counterfactual replay of every arm over one closed window. */
-  public evaluateWindow(windowId: number, symbol: string, deep: boolean): number {
+  /** Dense counterfactual replay of every enabled arm over one closed window. */
+  public evaluateWindow(
+    windowId: number,
+    symbol: string,
+    deep: boolean,
+    options?: { contractToggles?: Partial<ContractToggleConfig> }
+  ): number {
     if (!canLearnMarket(symbol)) return 0;
+    const cToggles = normalizeContractToggles(options?.contractToggles ?? loadScopedContractToggles());
+    if (!anyContractEnabled(cToggles)) return 0;
     this.init();
     const rows = DATA_COLLECTOR.getTicksForWindow(windowId, symbol);
     if (rows.length < 8) return 0;
@@ -287,6 +321,8 @@ export class MatrixLab {
     const summary = DATA_COLLECTOR.getWindowSummary(windowId, symbol);
     const sigma = Math.max(0.01, Number(summary?.last3m_sigma ?? 0) || this.estimateSigma(bySecond));
     const volRatio = Math.max(0.2, Math.min(3, Number(summary?.vol_ratio ?? 1) || 1));
+    const hurst = Number(summary?.hurst ?? 0.5);
+    const profile = getDerivSubmarketProfile(symbol);
 
     const entryBuckets = deep ? ENTRY_BUCKETS_DEEP : ENTRY_BUCKETS_LIGHT;
     const barrierPcts = deep ? BARRIER_PCTS_DEEP : BARRIER_PCTS_LIGHT;
@@ -296,54 +332,230 @@ export class MatrixLab {
     let totalArms = 0;
     let survivedCount = 0;
 
-    for (const entry of entryBuckets) {
-      const spot = bySecond[entry];
-      if (!Number.isFinite(spot) || spot <= 0) continue;
-      for (const pct of barrierPcts) {
-        for (const direction of ['UPPER', 'LOWER'] as const) {
-          const level = direction === 'UPPER' ? spot * (1 + pct) : spot * (1 - pct);
-          for (const duration of durations) {
-            const horizon = Math.min(duration, 300 - entry);
-            if (horizon < 20) continue;
-            let survived = true;
-            for (let s = entry; s <= entry + horizon; s++) {
+    if (cToggles.allowNotouch) {
+      for (const entry of entryBuckets) {
+        const spot = bySecond[entry];
+        if (!Number.isFinite(spot) || spot <= 0) continue;
+        for (const pct of barrierPcts) {
+          for (const direction of ['UPPER', 'LOWER'] as const) {
+            const level = direction === 'UPPER' ? spot * (1 + pct) : spot * (1 - pct);
+            for (const duration of durations) {
+              const horizon = Math.min(duration, 300 - entry);
+              if (horizon < 20) continue;
+              let survived = true;
+              for (let s = entry; s <= entry + horizon; s++) {
+                const q = bySecond[s];
+                if (Number.isNaN(q)) continue;
+                if (direction === 'UPPER' ? q >= level : q <= level) {
+                  survived = false;
+                  break;
+                }
+              }
+              const cfg: ArmConfig = {
+                symbol,
+                contractType: 'NOTOUCH',
+                entryBucket: entry,
+                barrierPct: pct,
+                durationSec: duration,
+                direction,
+              };
+              const key = armKeyOf(cfg);
+              const yieldPct = PAYOUT_MODEL.predictYield({ distance: spot * pct, sigmaPerSqrtSec: sigma, durationSec: duration });
+              const realized = survived ? yieldPct : -1;
+              const existing = updates.get(key) ?? { cfg, trials: 0, wins: 0, pnl: 0 };
+              existing.trials += 1;
+              existing.wins += survived ? 1 : 0;
+              existing.pnl += realized;
+              updates.set(key, existing);
+              totalArms += 1;
+              if (survived) survivedCount += 1;
+            }
+          }
+        }
+      }
+      const ntWinRate = totalArms > 0 ? survivedCount / totalArms : 0.5;
+      const bucket = LEARNING_ENGINE.buildBucketKey(symbol, 180, 'UPPER', volRatio);
+      LEARNING_ENGINE.updateBeta(bucket, ntWinRate >= 0.5, 0.15);
+    }
+
+    const otherTypes = getEnabledContractTypes(cToggles).filter((t) => t !== 'NOTOUCH');
+    const evalEntries = deep ? ENTRY_BUCKETS_LIGHT : [0, 60, 120, 180, 240];
+    const evalPcts = deep ? [0.0008, 0.0015, 0.0025, 0.004] : [0.0015, 0.0025];
+    const evalDurs = deep ? [60, 120, 180, 240] : [120, 180];
+
+    for (const ct of otherTypes) {
+      let ctTrials = 0;
+      let ctWins = 0;
+
+      if (ct === 'ACCU') {
+        if (profile.submarket === 'CRASH_BOOM') continue;
+        const targetTicks = 8;
+        for (const entry of evalEntries) {
+          const spot = bySecond[entry];
+          if (!Number.isFinite(spot) || spot <= 0 || 300 - entry < 15) continue;
+          for (const g of [ACCU_GROWTH_RATES[0], ACCU_GROWTH_RATES[1], ACCU_GROWTH_RATES[2]]) {
+            const acc = accumulatorMetrics({
+              symbol,
+              spot,
+              growthRate: g,
+              targetTicks,
+              sigmaPerSqrtSec: sigma,
+              hurstExponent: hurst,
+            });
+            const koBand = acc.knockOutBandPrice;
+            const endSec = Math.min(300, entry + targetTicks * Math.max(1, profile.tickIntervalSec));
+            let survived = endSec > entry;
+            let prevQ = spot;
+            for (let s = entry + 1; s <= endSec; s++) {
               const q = bySecond[s];
               if (Number.isNaN(q)) continue;
-              if (direction === 'UPPER' ? q >= level : q <= level) {
+              if (Math.abs(q - prevQ) > koBand) {
                 survived = false;
                 break;
               }
+              prevQ = q;
             }
+            const barrierPct = Number((koBand / Math.max(1e-6, spot)).toFixed(6));
             const cfg: ArmConfig = {
               symbol,
+              contractType: 'ACCU',
               entryBucket: entry,
-              barrierPct: pct,
-              durationSec: duration,
-              direction,
+              barrierPct,
+              durationSec: acc.durationSecEquiv,
+              direction: 'UPPER',
+              growthRate: g,
             };
             const key = armKeyOf(cfg);
-            const yieldPct = PAYOUT_MODEL.predictYield({ distance: spot * pct, sigmaPerSqrtSec: sigma, durationSec: duration });
-            const realized = survived ? yieldPct : -1;
+            const yieldPct = predictContractShadowYield({
+              contractType: 'ACCU',
+              winProb: acc.winProb,
+              distance: koBand,
+              sigmaPerSqrtSec: sigma,
+              durationSec: acc.durationSecEquiv,
+              growthRate: g,
+              targetTicks,
+            });
             const existing = updates.get(key) ?? { cfg, trials: 0, wins: 0, pnl: 0 };
             existing.trials += 1;
             existing.wins += survived ? 1 : 0;
-            existing.pnl += realized;
+            existing.pnl += survived ? yieldPct : -1;
             updates.set(key, existing);
+            ctTrials += 1;
+            if (survived) ctWins += 1;
             totalArms += 1;
             if (survived) survivedCount += 1;
           }
         }
+      } else {
+        const dirs: ('UPPER' | 'LOWER')[] =
+          ct === 'ONETOUCH' ? ['UPPER', 'LOWER'] : ct === 'PUTE' ? ['LOWER'] : ['UPPER'];
+        for (const entry of evalEntries) {
+          const spot = bySecond[entry];
+          if (!Number.isFinite(spot) || spot <= 0) continue;
+          for (const rawPct of evalPcts) {
+            const pct = ct === 'CALLE' || ct === 'PUTE' ? Number((rawPct * 0.45).toFixed(5)) : rawPct;
+            for (const direction of dirs) {
+              const dist = spot * pct;
+              const hi = spot + dist;
+              const lo = spot - dist;
+              const singleLevel = direction === 'UPPER' ? hi : lo;
+              for (const duration of evalDurs) {
+                const horizon = Math.min(duration, 300 - entry);
+                if (horizon < 20) continue;
+                let finalQ = bySecond[entry + horizon];
+                if (Number.isNaN(finalQ)) {
+                  for (let s = entry + horizon; s >= entry; s--) {
+                    if (!Number.isNaN(bySecond[s])) {
+                      finalQ = bySecond[s];
+                      break;
+                    }
+                  }
+                }
+                if (Number.isNaN(finalQ)) continue;
+
+                let won = false;
+                if (ct === 'ONETOUCH') {
+                  for (let s = entry; s <= entry + horizon; s++) {
+                    const q = bySecond[s];
+                    if (Number.isNaN(q)) continue;
+                    if (direction === 'UPPER' ? q >= singleLevel : q <= singleLevel) {
+                      won = true;
+                      break;
+                    }
+                  }
+                } else if (ct === 'RANGE' || ct === 'UPORDOWN') {
+                  let touchedAny = false;
+                  for (let s = entry; s <= entry + horizon; s++) {
+                    const q = bySecond[s];
+                    if (Number.isNaN(q)) continue;
+                    if (q >= hi || q <= lo) {
+                      touchedAny = true;
+                      break;
+                    }
+                  }
+                  won = ct === 'RANGE' ? !touchedAny : touchedAny;
+                } else if (ct === 'EXPIRYRANGE') {
+                  won = finalQ > lo && finalQ < hi;
+                } else if (ct === 'EXPIRYMISS') {
+                  won = finalQ >= hi || finalQ <= lo;
+                } else if (ct === 'CALLE') {
+                  won = finalQ > singleLevel;
+                } else if (ct === 'PUTE') {
+                  won = finalQ < singleLevel;
+                }
+
+                const probEst = evaluateContractProbability({
+                  contractType: ct,
+                  symbol,
+                  spot,
+                  barrier: `${direction === 'UPPER' ? '+' : '-'}${dist.toFixed(4)}`,
+                  barrier2: isDualBarrierContract(ct) ? `-${dist.toFixed(4)}` : undefined,
+                  durationSec: horizon,
+                  driftPerSec: 0,
+                  sigmaPerSqrtSec: sigma,
+                  hurstExponent: hurst,
+                });
+                const yieldPct = predictContractShadowYield({
+                  contractType: ct,
+                  winProb: probEst.winProb,
+                  distance: dist,
+                  sigmaPerSqrtSec: sigma,
+                  durationSec: duration,
+                });
+
+                const cfg: ArmConfig = {
+                  symbol,
+                  contractType: ct,
+                  entryBucket: entry,
+                  barrierPct: pct,
+                  durationSec: duration,
+                  direction,
+                };
+                const key = armKeyOf(cfg);
+                const existing = updates.get(key) ?? { cfg, trials: 0, wins: 0, pnl: 0 };
+                existing.trials += 1;
+                existing.wins += won ? 1 : 0;
+                existing.pnl += won ? yieldPct : -1;
+                updates.set(key, existing);
+                ctTrials += 1;
+                if (won) ctWins += 1;
+                totalArms += 1;
+                if (won) survivedCount += 1;
+              }
+            }
+          }
+        }
+      }
+
+      if (ctTrials > 0) {
+        const ctDir = ct === 'PUTE' ? 'LOWER' : 'UPPER';
+        const ctBucket = `${ct}:${LEARNING_ENGINE.buildBucketKey(symbol, 180, ctDir, volRatio)}`;
+        LEARNING_ENGINE.updateBeta(ctBucket, ctWins >= ctTrials * 0.5, 0.15);
       }
     }
 
     this.persistUpdates(updates);
     this.lastReplay = { windowId, symbol, arms: totalArms, survived: survivedCount, at: Date.now() };
-
-    // Feed the hierarchical bucket learner (per direction/regime) with the window outcome
-    const winRate = totalArms > 0 ? survivedCount / totalArms : 0.5;
-    const bucket = LEARNING_ENGINE.buildBucketKey(symbol, 180, 'UPPER', volRatio);
-    LEARNING_ENGINE.updateBeta(bucket, winRate >= 0.5, 0.15);
-
     return totalArms;
   }
 
@@ -462,6 +674,12 @@ export class MatrixLab {
 
   private toStats(row: ScopedArmRow): ArmStats {
     const cfg = JSON.parse(String(row.config_json)) as ArmConfig;
+    const keyFirst = String(row.arm_key).split('|')[0];
+    const inferredCt = cfg.contractType
+      ? normalizeContractType(cfg.contractType)
+      : ALL_CONTRACT_TYPES.includes(keyFirst as ContractTypeId)
+        ? (keyFirst as ContractTypeId)
+        : 'NOTOUCH';
     const wins = num(row.cf_wins) + num(row.pt_wins);
     const trials = num(row.cf_trials) + num(row.pt_trials);
     const mean = num(row.beta_alpha) / Math.max(1e-9, num(row.beta_alpha) + num(row.beta_beta));
@@ -470,6 +688,7 @@ export class MatrixLab {
     return {
       armKey: String(row.arm_key),
       symbol: String(row.symbol),
+      contractType: inferredCt,
       entryBucket: cfg.entryBucket,
       barrierPct: cfg.barrierPct,
       durationSec: cfg.durationSec,
@@ -518,17 +737,7 @@ export class MatrixLab {
 
     let targets: ActiveShadowTarget[] = [];
     if (options.force) {
-      const settings = DATA_COLLECTOR.loadSystemSetting<{
-        stake?: unknown;
-        maxOpenPositions?: unknown;
-        allowLast3mWindow?: unknown;
-        allowFull5mWindow?: unknown;
-        allow15mWindow?: unknown;
-        allow30mWindow?: unknown;
-        allow1hWindow?: unknown;
-        allow4hWindow?: unknown;
-        savedAt?: unknown;
-      }>(STRICT_SETTINGS_KEY);
+      const settings = DATA_COLLECTOR.loadSystemSetting<Record<string, unknown>>(STRICT_SETTINGS_KEY);
       const savedStake = Math.max(0.35, Number(options.stake ?? settings?.stake ?? 10));
       const toggles = normalizeWindowToggles(
         {
@@ -553,6 +762,10 @@ export class MatrixLab {
         },
         Boolean(options.allowFull5mWindow ?? settings?.allowFull5mWindow)
       );
+      const cToggles = normalizeContractToggles({
+        ...extractContractTogglesFromSettings(settings),
+        ...(options.contractToggles ?? {}),
+      });
       targets = [
         {
           account: options.account ?? writeAccount(),
@@ -565,6 +778,7 @@ export class MatrixLab {
           running: true,
           allowFull5mWindow: toggles.allowFull5mWindow,
           windowToggles: toggles,
+          contractToggles: cToggles,
         },
       ];
     } else if (this.activeTargetsProvider) {
@@ -595,6 +809,10 @@ export class MatrixLab {
 
     const toggles = normalizeWindowToggles(target.windowToggles, Boolean(target.allowFull5mWindow));
     if (!anyWindowEnabled(toggles)) return 0;
+    const strictSaved = DATA_COLLECTOR.loadSystemSetting<Record<string, unknown>>(STRICT_SETTINGS_KEY);
+    const cToggles = normalizeContractToggles(target.contractToggles ?? extractContractTogglesFromSettings(strictSaved));
+    if (!anyContractEnabled(cToggles)) return 0;
+    const enabledContracts = getEnabledContractTypes(cToggles);
     const chrono = getChronometerState(undefined, toggles);
     const selectedMarkets = Array.from(
       new Set(target.selectedMarkets.map((s) => s.trim()).filter(Boolean))
@@ -603,7 +821,6 @@ export class MatrixLab {
 
     // Strictly enforce the user's saved War Room stake: newer persisted strict settings
     // always override any stale in-memory target value.
-    const strictSaved = DATA_COLLECTOR.loadSystemSetting<{ stake?: unknown; savedAt?: unknown }>(STRICT_SETTINGS_KEY);
     const strictSavedStake = Number(strictSaved?.stake);
     const strictSavedAt = Number(strictSaved?.savedAt ?? 0);
     const targetSavedAt = Number(target.savedAt ?? 0);
@@ -693,11 +910,17 @@ export class MatrixLab {
 
       type MatrixShadowCandidate = {
         armKey: string;
+        contractType: ContractTypeId;
         barrierPct: number;
         durationSec: number;
         direction: 'UPPER' | 'LOWER';
         distance: number;
         level: number;
+        barrier2Level: number | null;
+        barrierLabel: string;
+        barrier2Label: string | null;
+        growthRate: number | null;
+        targetTicks: number | null;
         yieldPct: number;
         fptProb: number;
         posteriorProb: number;
@@ -711,84 +934,226 @@ export class MatrixLab {
         score: number;
       };
 
+      const profile = getDerivSubmarketProfile(symbol);
+      const micro =
+        recon.jumpRatio !== undefined
+          ? {
+              efficiencyRatio: recon.efficiencyRatio ?? 0,
+              jumpRatio: recon.jumpRatio ?? 0,
+              jumpIntensityPerSec: recon.jumpIntensityPerSec ?? 0,
+              meanReversionTheta: recon.meanReversionTheta ?? 0,
+              equilibriumPrice: recon.equilibriumPrice ?? 0,
+            }
+          : undefined;
       const candidates: MatrixShadowCandidate[] = [];
       const evaluateBarriers = (pcts: number[]) => {
-        for (const baseBarrierPct of pcts) {
-          for (const durationSec of durations) {
-            const horizonScale = durationSec > 300 ? Math.sqrt(durationSec / 150) : 1;
-            const barrierPct = Number((baseBarrierPct * horizonScale).toFixed(5));
-            const distance = spot * barrierPct;
-            const yieldPct = PAYOUT_MODEL.predictYield({
-              distance,
-              sigmaPerSqrtSec: sigma,
-              durationSec,
-            });
-            if (yieldPct < 0.03) continue;
+        for (const ct of enabledContracts) {
+          if (ct === 'ACCU') {
+            if (profile.submarket === 'CRASH_BOOM') continue;
+            for (const g of [ACCU_GROWTH_RATES[0], ACCU_GROWTH_RATES[1], ACCU_GROWTH_RATES[2]]) {
+              for (const targetTicks of [6, 10]) {
+                const acc = accumulatorMetrics({
+                  symbol,
+                  spot,
+                  growthRate: g,
+                  targetTicks,
+                  sigmaPerSqrtSec: sigma,
+                  hurstExponent: recon.hurstExponent,
+                  micro,
+                });
+                const barrierPct = Number((acc.knockOutBandPrice / Math.max(1e-6, spot)).toFixed(6));
+                const yieldPct = Number((acc.yieldPct / 100).toFixed(4));
+                if (yieldPct < 0.03) continue;
+                const cfg: ArmConfig = {
+                  symbol,
+                  contractType: 'ACCU',
+                  entryBucket,
+                  barrierPct,
+                  durationSec: acc.durationSecEquiv,
+                  direction: 'UPPER',
+                  growthRate: g,
+                };
+                const key = armKeyOf(cfg);
+                const alreadyOpenExact = openForSymbolList.some(
+                  (c) =>
+                    (c.armKey === key && c.windowId === chrono.windowId) ||
+                    (normalizeContractType(c.contractType ?? 'NOTOUCH') === 'ACCU' &&
+                      c.growthRate === g &&
+                      c.durationSec === acc.durationSecEquiv)
+                );
+                if (alreadyOpenExact) continue;
 
-            for (const direction of ['UPPER', 'LOWER'] as const) {
-              const cfg: ArmConfig = {
-                symbol,
-                entryBucket,
-                barrierPct,
-                durationSec,
-                direction,
-              };
-              const key = armKeyOf(cfg);
-              const alreadyOpenExact = openForSymbolList.some(
-                (c) =>
-                  (c.armKey === key && c.windowId === chrono.windowId) ||
-                  (c.direction === direction &&
-                    Math.abs(c.barrierPct - barrierPct) < 1e-6 &&
-                    c.durationSec === durationSec)
-              );
-              if (alreadyOpenExact) continue;
+                const bucket = `ACCU:${LEARNING_ENGINE.buildBucketKey(
+                  symbol,
+                  chrono.elapsedSec,
+                  'UPPER',
+                  recon.volRatio,
+                  acc.durationSecEquiv
+                )}`;
+                const posteriorProb = LEARNING_ENGINE.getPosterior(bucket).mean;
+                const stats = existingStatsByKey.get(key);
+                const ptTrials = stats?.ptTrials ?? 0;
+                const totalTrials = (stats?.cfTrials ?? 0) + ptTrials;
+                const meanWinRate = stats ? stats.meanWinRate : 0.5 * acc.winProb + 0.5 * posteriorProb;
+                const ucb = stats ? stats.ucb : Math.min(0.99, acc.winProb + 0.08);
+                const lcb = stats ? stats.lcb : Math.max(0.05, acc.winProb - 0.12);
+                const blendedProb = Number((0.55 * acc.winProb + 0.45 * (stats ? meanWinRate : posteriorProb)).toFixed(6));
+                if (acc.winProb < 0.18 && totalTrials > 2) continue;
 
-              const driftAway = direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec;
-              const fptProb = firstPassageSurvivalProb(distance, driftAway, sigma, durationSec);
-              const bucket = LEARNING_ENGINE.buildBucketKey(
-                symbol,
-                chrono.elapsedSec,
-                direction,
-                recon.volRatio,
-                durationSec
-              );
-              const posteriorProb = LEARNING_ENGINE.getPosterior(bucket).mean;
-              const stats = existingStatsByKey.get(key);
-              const ptTrials = stats?.ptTrials ?? 0;
-              const totalTrials = (stats?.cfTrials ?? 0) + ptTrials;
-              const meanWinRate = stats ? stats.meanWinRate : 0.5 * fptProb + 0.5 * posteriorProb;
-              const ucb = stats ? stats.ucb : Math.min(0.99, fptProb + 0.08);
-              const lcb = stats ? stats.lcb : Math.max(0.05, fptProb - 0.12);
-              const blendedProb = Number((0.55 * fptProb + 0.45 * (stats ? meanWinRate : posteriorProb)).toFixed(6));
+                const ev = blendedProb * (1 + yieldPct) - 1;
+                const ucbEv = ucb * (1 + yieldPct) - 1;
+                const exploreBonus = ptTrials === 0 ? 0.52 : 0.28 / Math.sqrt(1 + ptTrials);
+                const score = 0.55 * ev + 0.45 * ucbEv + exploreBonus;
 
-              const ev = blendedProb * (1 + yieldPct) - 1;
-              const ucbEv = ucb * (1 + yieldPct) - 1;
-              // Skip mathematically hopeless ultra-close suicidal configurations unless under-tested at sane survival
-              if (fptProb < 0.25 && totalTrials > 2) continue;
+                candidates.push({
+                  armKey: key,
+                  contractType: 'ACCU',
+                  barrierPct,
+                  durationSec: acc.durationSecEquiv,
+                  direction: 'UPPER',
+                  distance: acc.knockOutBandPrice,
+                  level: acc.knockOutBandPrice,
+                  barrier2Level: null,
+                  barrierLabel: `ACCU ${(g * 100).toFixed(0)}%/${targetTicks}t`,
+                  barrier2Label: null,
+                  growthRate: g,
+                  targetTicks,
+                  yieldPct,
+                  fptProb: acc.winProb,
+                  posteriorProb,
+                  blendedProb,
+                  ev,
+                  ptTrials,
+                  totalTrials,
+                  meanWinRate,
+                  ucb,
+                  lcb,
+                  score,
+                });
+              }
+            }
+            continue;
+          }
 
-              const exploreBonus = ptTrials === 0 ? 0.52 : 0.28 / Math.sqrt(1 + ptTrials);
-              const score = 0.55 * ev + 0.45 * ucbEv + exploreBonus;
-              const level = direction === 'UPPER' ? spot + distance : spot - distance;
+          const dirs: ('UPPER' | 'LOWER')[] =
+            isDualBarrierContract(ct) || ct === 'CALLE' ? ['UPPER'] : ct === 'PUTE' ? ['LOWER'] : ['UPPER', 'LOWER'];
 
-              candidates.push({
-                armKey: key,
-                barrierPct,
-                durationSec,
-                direction,
-                distance,
-                level,
-                yieldPct,
-                fptProb,
-                posteriorProb,
-                blendedProb,
-                ev,
-                ptTrials,
-                totalTrials,
-                meanWinRate,
-                ucb,
-                lcb,
-                score,
-              });
+          for (const baseBarrierPct of pcts) {
+            for (const durationSec of durations) {
+              const horizonScale = durationSec > 300 ? Math.sqrt(durationSec / 150) : 1;
+              const adjPct = ct === 'CALLE' || ct === 'PUTE' ? baseBarrierPct * 0.45 : baseBarrierPct;
+              const barrierPct = Number((adjPct * horizonScale).toFixed(5));
+              const distance = spot * barrierPct;
+
+              for (const direction of dirs) {
+                const cfg: ArmConfig = {
+                  symbol,
+                  contractType: ct,
+                  entryBucket,
+                  barrierPct,
+                  durationSec,
+                  direction,
+                };
+                const key = armKeyOf(cfg);
+                const alreadyOpenExact = openForSymbolList.some(
+                  (c) =>
+                    (c.armKey === key && c.windowId === chrono.windowId) ||
+                    (normalizeContractType(c.contractType ?? 'NOTOUCH') === ct &&
+                      c.direction === direction &&
+                      Math.abs(c.barrierPct - barrierPct) < 1e-6 &&
+                      c.durationSec === durationSec)
+                );
+                if (alreadyOpenExact) continue;
+
+                let fptProb: number;
+                let yieldPct: number;
+                const level = direction === 'UPPER' ? spot + distance : spot - distance;
+                const barrier2Level = isDualBarrierContract(ct) ? spot - distance : null;
+                const barrierLabel = `${direction === 'UPPER' ? '+' : '-'}${(barrierPct * 100).toFixed(2)}%`;
+                const barrier2Label = isDualBarrierContract(ct) ? `-${(barrierPct * 100).toFixed(2)}%` : null;
+
+                if (ct === 'NOTOUCH') {
+                  const driftAway = direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec;
+                  fptProb = firstPassageSurvivalProb(distance, driftAway, sigma, durationSec);
+                  yieldPct = PAYOUT_MODEL.predictYield({
+                    distance,
+                    sigmaPerSqrtSec: sigma,
+                    durationSec,
+                  });
+                } else {
+                  const probRes = evaluateContractProbability({
+                    contractType: ct,
+                    symbol,
+                    spot,
+                    barrier: `${direction === 'UPPER' ? '+' : '-'}${distance.toFixed(4)}`,
+                    barrier2: isDualBarrierContract(ct) ? `-${distance.toFixed(4)}` : undefined,
+                    durationSec,
+                    driftPerSec: recon.driftPerSec,
+                    sigmaPerSqrtSec: sigma,
+                    hurstExponent: recon.hurstExponent,
+                    micro,
+                  });
+                  fptProb = probRes.winProb;
+                  yieldPct = predictContractShadowYield({
+                    contractType: ct,
+                    winProb: fptProb,
+                    distance,
+                    sigmaPerSqrtSec: sigma,
+                    durationSec,
+                  });
+                }
+                if (yieldPct < 0.03) continue;
+
+                const baseBucket = LEARNING_ENGINE.buildBucketKey(
+                  symbol,
+                  chrono.elapsedSec,
+                  direction,
+                  recon.volRatio,
+                  durationSec
+                );
+                const bucket = ct === 'NOTOUCH' ? baseBucket : `${ct}:${baseBucket}`;
+                const posteriorProb = LEARNING_ENGINE.getPosterior(bucket).mean;
+                const stats = existingStatsByKey.get(key);
+                const ptTrials = stats?.ptTrials ?? 0;
+                const totalTrials = (stats?.cfTrials ?? 0) + ptTrials;
+                const meanWinRate = stats ? stats.meanWinRate : 0.5 * fptProb + 0.5 * posteriorProb;
+                const ucb = stats ? stats.ucb : Math.min(0.99, fptProb + 0.08);
+                const lcb = stats ? stats.lcb : Math.max(0.05, fptProb - 0.12);
+                const blendedProb = Number((0.55 * fptProb + 0.45 * (stats ? meanWinRate : posteriorProb)).toFixed(6));
+
+                const ev = blendedProb * (1 + yieldPct) - 1;
+                const ucbEv = ucb * (1 + yieldPct) - 1;
+                if (fptProb < (ct === 'NOTOUCH' ? 0.25 : 0.15) && totalTrials > 2) continue;
+
+                const exploreBonus = ptTrials === 0 ? 0.52 : 0.28 / Math.sqrt(1 + ptTrials);
+                const score = 0.55 * ev + 0.45 * ucbEv + exploreBonus;
+
+                candidates.push({
+                  armKey: key,
+                  contractType: ct,
+                  barrierPct,
+                  durationSec,
+                  direction,
+                  distance,
+                  level,
+                  barrier2Level,
+                  barrierLabel,
+                  barrier2Label,
+                  growthRate: null,
+                  targetTicks: null,
+                  yieldPct,
+                  fptProb,
+                  posteriorProb,
+                  blendedProb,
+                  ev,
+                  ptTrials,
+                  totalTrials,
+                  meanWinRate,
+                  ucb,
+                  lcb,
+                  score,
+                });
+              }
             }
           }
         }
@@ -808,12 +1173,15 @@ export class MatrixLab {
       // Slot 1: Best overall (EV + UCB + exploration frontier)
       picks.push(candidates[0]);
 
-      // Slot 2+: Rotate systematically through orthogonal directions / untested matrix cells
+      // Slot 2+: Rotate systematically through orthogonal contract types / directions / untested matrix cells
       const cursor = this.matrixCursor.get(symbol) ?? 0;
       const untestedOrDiffDir = candidates.filter(
         (c) =>
           c.armKey !== candidates[0].armKey &&
-          (c.direction !== candidates[0].direction || c.ptTrials === 0 || c.durationSec !== candidates[0].durationSec)
+          (c.contractType !== candidates[0].contractType ||
+            c.direction !== candidates[0].direction ||
+            c.ptTrials === 0 ||
+            c.durationSec !== candidates[0].durationSec)
       );
       if (untestedOrDiffDir.length > 0 && picks.length < symSlotBudget) {
         const idx = cursor % Math.min(untestedOrDiffDir.length, 6);
@@ -824,7 +1192,12 @@ export class MatrixLab {
         const pick3 = candidates.find(
           (c) =>
             !picks.some((p) => p.armKey === c.armKey) &&
-            !picks.some((p) => p.durationSec === c.durationSec && p.barrierPct === c.barrierPct)
+            !picks.some(
+              (p) =>
+                p.contractType === c.contractType &&
+                p.durationSec === c.durationSec &&
+                p.barrierPct === c.barrierPct
+            )
         );
         if (pick3) picks.push(pick3);
       }
@@ -836,7 +1209,8 @@ export class MatrixLab {
           symbol,
           direction: cand.direction,
           barrierLevel: cand.level,
-          barrierLabel: `${cand.direction === 'UPPER' ? '+' : '-'}${(cand.barrierPct * 100).toFixed(2)}%`,
+          barrier2Level: cand.barrier2Level,
+          barrierLabel: cand.barrierLabel,
           barrierPct: cand.barrierPct,
           stake,
           yieldPct: cand.yieldPct,
@@ -844,20 +1218,24 @@ export class MatrixLab {
           windowId: chrono.windowId,
           entryElapsedSec: chrono.elapsedSec,
           armKey: cand.armKey,
+          contractType: cand.contractType,
+          growthRate: cand.growthRate,
+          targetTicks: cand.targetTicks,
           nowSec: chrono.nowTs,
           account,
         });
         const patternScore = PATTERN_LAB.getPatternScore(symbol, cand.direction);
-        const linucbScore = LEARNING_ENGINE.scoreLinUCB(
-          `${symbol}:${cand.durationSec}s:${cand.direction}`,
-          {
-            elapsedSec: chrono.elapsedSec,
-            volRatio: recon.volRatio,
-            hurst: recon.hurstExponent,
-            fptProb: cand.fptProb,
-            yieldNorm: cand.yieldPct,
-          }
-        );
+        const linucbKey =
+          cand.contractType === 'NOTOUCH'
+            ? `${symbol}:${cand.durationSec}s:${cand.direction}`
+            : `${cand.contractType}:${symbol}:${cand.durationSec}s:${cand.direction}`;
+        const linucbScore = LEARNING_ENGINE.scoreLinUCB(linucbKey, {
+          elapsedSec: chrono.elapsedSec,
+          volRatio: recon.volRatio,
+          hurst: recon.hurstExponent,
+          fptProb: cand.fptProb,
+          yieldNorm: cand.yieldPct,
+        });
         const breakEven = Number((1 / (1 + cand.yieldPct)).toFixed(4));
         const bOdds = cand.yieldPct;
         const rawKelly = bOdds > 0 ? Math.max(0, Math.min(0.025, ((cand.blendedProb * (1 + bOdds) - 1) / bOdds) * 0.25)) : 0;
@@ -897,6 +1275,9 @@ export class MatrixLab {
             patternScore,
             armWinRate: cand.meanWinRate,
             armTrials: cand.totalTrials,
+            contractType: cand.contractType,
+            barrier2: cand.barrier2Label,
+            growthRate: cand.growthRate,
             agent: {
               verdict: cand.ev >= 0 ? 'APPROVE' : 'HOLD',
               pWin: cand.blendedProb,
@@ -911,7 +1292,14 @@ export class MatrixLab {
                 pattern: Math.max(0.01, Math.min(0.99, cand.blendedProb + patternScore * 0.05)),
               },
             },
-            extra: { source: 'matrix-lab-swarm', ucb: cand.ucb, lcb: cand.lcb },
+            extra: {
+              source: 'matrix-lab-swarm',
+              contractType: cand.contractType,
+              barrier2: cand.barrier2Label,
+              growthRate: cand.growthRate,
+              ucb: cand.ucb,
+              lcb: cand.lcb,
+            },
           },
         });
         this.openTradeIds.set(contract.id, tradeId);
@@ -991,11 +1379,26 @@ export class MatrixLab {
   }
 
   private updateArmOutcome(contract: ShadowContract): void {
-    if (!contract.armKey || !canLearnMarket(contract.symbol)) return;
+    const ct = normalizeContractType(contract.contractType ?? 'NOTOUCH');
+    if (
+      !contract.armKey ||
+      !canLearnMarket(contract.symbol) ||
+      !isContractTypeEnabled(ct, loadScopedContractToggles())
+    ) {
+      return;
+    }
     this.init();
     const won = contract.status === 'won';
     const profit = Number(contract.profit ?? 0);
     const account = writeAccount();
+    const cfgJson = JSON.stringify({
+      symbol: contract.symbol,
+      contractType: ct,
+      entryBucket: Math.floor(contract.entryElapsedSec / 10) * 10,
+      barrierPct: contract.barrierPct,
+      durationSec: contract.durationSec,
+      direction: contract.direction,
+    });
     DATA_COLLECTOR.getDb()
       .prepare(
         `INSERT INTO shadow_arms (
@@ -1014,13 +1417,7 @@ export class MatrixLab {
         account,
         contract.armKey,
         contract.symbol,
-        JSON.stringify({
-          symbol: contract.symbol,
-          entryBucket: Math.floor(contract.entryElapsedSec / 10) * 10,
-          barrierPct: contract.barrierPct,
-          durationSec: contract.durationSec,
-          direction: contract.direction,
-        }),
+        cfgJson,
         won ? 1 : 0,
         profit,
         1 + (won ? PT_WEIGHT : 0),
@@ -1045,13 +1442,7 @@ export class MatrixLab {
         account,
         contract.armKey,
         contract.symbol,
-        JSON.stringify({
-          symbol: contract.symbol,
-          entryBucket: Math.floor(contract.entryElapsedSec / 10) * 10,
-          barrierPct: contract.barrierPct,
-          durationSec: contract.durationSec,
-          direction: contract.direction,
-        }),
+        cfgJson,
         won ? 1 : 0,
         profit,
         1 + (won ? PT_WEIGHT : 0),

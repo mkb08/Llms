@@ -40,6 +40,15 @@ import { PAPER_BROKER, PAYOUT_MODEL } from '../server/shadowBroker.ts';
 import { UniversalLearningAgent } from '../server/learningAgent.ts';
 import { chiSquarePValue, runsTestPValue } from '../server/patternLab.ts';
 import { LEARNING_ORCHESTRATOR } from '../server/learningOrchestrator.ts';
+import { LEARNING_ENGINE } from '../server/selfLearningEngine.ts';
+import { RL_POLICY } from '../server/rlPolicy.ts';
+import {
+  DEFAULT_CONTRACT_TOGGLES,
+  accumulatorMetrics,
+  dualBarrierSurvivalProb,
+  evaluateContractProbability,
+  terminalBarrierWinProb,
+} from '../server/contractTypes.ts';
 import {
   scoreSignalProfitability,
   selectOptimalProfitPortfolio,
@@ -1362,6 +1371,479 @@ describe('10 deriv NOTOUCH quantitative strategies', () => {
     assert.ok(risk.minEvRequired >= 0.06);
   });
 });
+
+describe('5 new Deriv contract types, toggles & strict learning isolation', () => {
+  it('computes accurate probability complements and compounding metrics across all 5 new contract families', () => {
+    // 1. NOTOUCH + ONETOUCH complement
+    const noTouch = evaluateContractProbability({
+      contractType: 'NOTOUCH',
+      symbol: 'R_100',
+      spot: 100,
+      barrier: '+0.80',
+      durationSec: 120,
+      driftPerSec: 0,
+      sigmaPerSqrtSec: 0.06,
+      hurstExponent: 0.45,
+    });
+    const oneTouch = evaluateContractProbability({
+      contractType: 'ONETOUCH',
+      symbol: 'R_100',
+      spot: 100,
+      barrier: '+0.80',
+      durationSec: 120,
+      driftPerSec: 0,
+      sigmaPerSqrtSec: 0.06,
+      hurstExponent: 0.45,
+    });
+    assert.ok(Math.abs(noTouch.winProb + oneTouch.winProb - 1) < 1e-4);
+
+    // 2. RANGE + UPORDOWN dual-barrier complement
+    const dualSurv = dualBarrierSurvivalProb({
+      symbol: 'R_100',
+      spot: 100,
+      highDistance: 1.0,
+      lowDistance: 1.0,
+      driftUpPerSec: 0,
+      sigmaPerSqrtSec: 0.06,
+      durationSec: 120,
+      hurstExponent: 0.45,
+    });
+    const rangeP = evaluateContractProbability({
+      contractType: 'RANGE',
+      symbol: 'R_100',
+      spot: 100,
+      barrier: '+1.00',
+      barrier2: '-1.00',
+      durationSec: 120,
+      driftPerSec: 0,
+      sigmaPerSqrtSec: 0.06,
+      hurstExponent: 0.45,
+    });
+    const upOrDownP = evaluateContractProbability({
+      contractType: 'UPORDOWN',
+      symbol: 'R_100',
+      spot: 100,
+      barrier: '+1.00',
+      barrier2: '-1.00',
+      durationSec: 120,
+      driftPerSec: 0,
+      sigmaPerSqrtSec: 0.06,
+      hurstExponent: 0.45,
+    });
+    assert.ok(dualSurv.survivalProb > 0.1 && dualSurv.survivalProb < 0.99);
+    assert.ok(Math.abs(rangeP.winProb + upOrDownP.winProb - 1) < 1e-4);
+
+    // 3. EXPIRYRANGE + EXPIRYMISS terminal dual complement (>= dual survival)
+    const expRange = terminalBarrierWinProb({
+      contractType: 'EXPIRYRANGE',
+      symbol: 'R_100',
+      spot: 100,
+      signedBarrierHigh: 1.0,
+      signedBarrierLow: 1.0,
+      driftUpPerSec: 0,
+      sigmaPerSqrtSec: 0.06,
+      durationSec: 120,
+      hurstExponent: 0.45,
+    });
+    const expMiss = terminalBarrierWinProb({
+      contractType: 'EXPIRYMISS',
+      symbol: 'R_100',
+      spot: 100,
+      signedBarrierHigh: 1.0,
+      signedBarrierLow: 1.0,
+      driftUpPerSec: 0,
+      sigmaPerSqrtSec: 0.06,
+      durationSec: 120,
+      hurstExponent: 0.45,
+    });
+    assert.ok(Math.abs(expRange.winProb + expMiss.winProb - 1) < 1e-4);
+    assert.ok(expRange.winProb > dualSurv.survivalProb, 'terminal corridor win prob exceeds path-survival RANGE prob');
+
+    // 4. CALLE + PUTE directional terminal offset
+    const calle = terminalBarrierWinProb({
+      contractType: 'CALLE',
+      symbol: 'R_100',
+      spot: 100,
+      signedBarrierHigh: 0.4,
+      driftUpPerSec: 0.01,
+      sigmaPerSqrtSec: 0.06,
+      durationSec: 120,
+      hurstExponent: 0.58,
+    });
+    const pute = terminalBarrierWinProb({
+      contractType: 'PUTE',
+      symbol: 'R_100',
+      spot: 100,
+      signedBarrierHigh: -0.4,
+      driftUpPerSec: 0.01,
+      sigmaPerSqrtSec: 0.06,
+      durationSec: 120,
+      hurstExponent: 0.58,
+    });
+    assert.ok(calle.winProb > pute.winProb);
+
+    // 5. ACCU compounding yield & survival decay
+    const acc5 = accumulatorMetrics({
+      symbol: 'R_100',
+      spot: 100,
+      growthRate: 0.03,
+      targetTicks: 5,
+      sigmaPerSqrtSec: 0.05,
+      hurstExponent: 0.45,
+    });
+    const acc12 = accumulatorMetrics({
+      symbol: 'R_100',
+      spot: 100,
+      growthRate: 0.03,
+      targetTicks: 12,
+      sigmaPerSqrtSec: 0.05,
+      hurstExponent: 0.45,
+    });
+    assert.ok(acc12.yieldPct > acc5.yieldPct);
+    assert.ok(acc12.winProb < acc5.winProb);
+  });
+
+  it('settles all 9 contract types accurately in PaperBroker', () => {
+    const t0 = 10_000;
+    const baseOpen = {
+      symbol: 'SETTLE_SYM',
+      direction: 'UPPER' as const,
+      barrierPct: 0.01,
+      stake: 10,
+      yieldPct: 0.5,
+      durationSec: 60,
+      windowId: 9900,
+      entryElapsedSec: 120,
+      nowSec: t0,
+    };
+
+    // ONETOUCH wins immediately upon touch
+    const otWin = PAPER_BROKER.open({ ...baseOpen, contractType: 'ONETOUCH', barrierLevel: 101, barrierLabel: '+1.00' });
+    const otRes = PAPER_BROKER.settle(otWin, [{ epoch: t0 + 5, quote: 101.2 }], t0 + 10);
+    assert.equal(otRes.changed, true);
+    assert.equal(otRes.contract.status, 'won');
+
+    // RANGE loses on either barrier breach, wins cleanly if untouched
+    const rngLose = PAPER_BROKER.open({ ...baseOpen, contractType: 'RANGE', barrierLevel: 101, barrier2Level: 99, barrierLabel: '+1.00' });
+    assert.equal(PAPER_BROKER.settle(rngLose, [{ epoch: t0 + 5, quote: 98.9 }], t0 + 10).contract.status, 'lost');
+
+    const rngWin = PAPER_BROKER.open({ ...baseOpen, contractType: 'RANGE', barrierLevel: 101, barrier2Level: 99, barrierLabel: '+1.00' });
+    assert.equal(PAPER_BROKER.settle(rngWin, [{ epoch: t0 + 20, quote: 100.3 }], t0 + 60).contract.status, 'won');
+
+    // UPORDOWN wins immediately on breakout
+    const uodWin = PAPER_BROKER.open({ ...baseOpen, contractType: 'UPORDOWN', barrierLevel: 101, barrier2Level: 99, barrierLabel: '+1.00' });
+    assert.equal(PAPER_BROKER.settle(uodWin, [{ epoch: t0 + 6, quote: 101.05 }], t0 + 10).contract.status, 'won');
+
+    // EXPIRYRANGE ignores mid-window excursion outside band if terminal closes inside
+    const erWin = PAPER_BROKER.open({ ...baseOpen, contractType: 'EXPIRYRANGE', barrierLevel: 101, barrier2Level: 99, barrierLabel: '+1.00' });
+    assert.equal(PAPER_BROKER.settle(erWin, [{ epoch: t0 + 10, quote: 103.0 }], t0 + 20).changed, false);
+    assert.equal(
+      PAPER_BROKER.settle(
+        erWin,
+        [
+          { epoch: t0 + 10, quote: 103.0 },
+          { epoch: t0 + 60, quote: 100.2 },
+        ],
+        t0 + 60
+      ).contract.status,
+      'won'
+    );
+
+    // EXPIRYMISS wins when terminal closes outside even if mid-window inside
+    const emWin = PAPER_BROKER.open({ ...baseOpen, contractType: 'EXPIRYMISS', barrierLevel: 101, barrier2Level: 99, barrierLabel: '+1.00' });
+    assert.equal(
+      PAPER_BROKER.settle(
+        emWin,
+        [
+          { epoch: t0 + 10, quote: 100.1 },
+          { epoch: t0 + 60, quote: 98.5 },
+        ],
+        t0 + 60
+      ).contract.status,
+      'won'
+    );
+
+    // CALLE & PUTE settle strictly at expiry against offset barrier
+    const calleWin = PAPER_BROKER.open({ ...baseOpen, contractType: 'CALLE', barrierLevel: 100.5, barrierLabel: '+0.50' });
+    assert.equal(PAPER_BROKER.settle(calleWin, [{ epoch: t0 + 60, quote: 100.8 }], t0 + 60).contract.status, 'won');
+
+    const puteWin = PAPER_BROKER.open({ ...baseOpen, direction: 'LOWER', contractType: 'PUTE', barrierLevel: 99.5, barrierLabel: '-0.50' });
+    assert.equal(PAPER_BROKER.settle(puteWin, [{ epoch: t0 + 60, quote: 99.1 }], t0 + 60).contract.status, 'won');
+
+    // ACCU knocks out if any tick step exceeds koBand; wins if surviving targetTicks
+    const accuLose = PAPER_BROKER.open({
+      ...baseOpen,
+      contractType: 'ACCU',
+      barrierLevel: 0.25,
+      barrierPct: 0.0025,
+      growthRate: 0.02,
+      targetTicks: 3,
+      barrierLabel: 'ACCU 2%/3t',
+    });
+    assert.equal(
+      PAPER_BROKER.settle(
+        accuLose,
+        [
+          { epoch: t0 + 1, quote: 100.0 },
+          { epoch: t0 + 2, quote: 100.45 },
+        ],
+        t0 + 5
+      ).contract.status,
+      'lost'
+    );
+
+    const accuWin = PAPER_BROKER.open({
+      ...baseOpen,
+      contractType: 'ACCU',
+      barrierLevel: 0.25,
+      barrierPct: 0.0025,
+      growthRate: 0.02,
+      targetTicks: 3,
+      barrierLabel: 'ACCU 2%/3t',
+    });
+    assert.equal(
+      PAPER_BROKER.settle(
+        accuWin,
+        [
+          { epoch: t0 + 1, quote: 100.0 },
+          { epoch: t0 + 2, quote: 100.1 },
+          { epoch: t0 + 3, quote: 100.02 },
+          { epoch: t0 + 4, quote: 100.15 },
+        ],
+        t0 + 5
+      ).contract.status,
+      'won'
+    );
+
+    for (const c of PAPER_BROKER.getOpenContracts().filter((x) => x.symbol === 'SETTLE_SYM')) {
+      PAPER_BROKER.discard(c);
+    }
+  });
+
+  it('enforces contract toggles in evaluateAll20Agents and persists toggles in WarRoomController', async () => {
+    const tracker = new ReconTracker();
+    const winStart = 24000;
+    for (let i = 0; i < 12; i++) {
+      tracker.ingestTick('R_100', 100 + Math.sin(i * 0.4) * 0.03, winStart + i * 3);
+    }
+    const recon = tracker.summarizeWithCarryover('R_100', winStart, true);
+    const chrono = getChronometerState(winStart + 150);
+    const rangeCell = evaluateMatrixCell({
+      chrono,
+      recon,
+      symbol: 'R_100',
+      contractType: 'RANGE',
+      barrier: '+1.50',
+      barrier2: '-1.50',
+      durationVal: 2,
+      durationUnit: 'm',
+      spot: recon.currentPrice,
+      askPrice: 10,
+      payout: 13.8,
+    });
+
+    const vetoed = evaluateAll20Agents({
+      chrono,
+      recon,
+      cell: rangeCell,
+      wsPingMs: 25,
+      oauthValid: true,
+      accountBalance: 1000,
+      stake: 10,
+      contractToggles: { ...DEFAULT_CONTRACT_TOGGLES, allowRangeDual: false },
+    });
+    assert.equal(vetoed.consensusVerdict, 'VETO');
+    assert.ok(vetoed.hardVetoes >= 1);
+
+    const allowed = evaluateAll20Agents({
+      chrono,
+      recon,
+      cell: rangeCell,
+      wsPingMs: 25,
+      oauthValid: true,
+      accountBalance: 1000,
+      stake: 10,
+      contractToggles: { ...DEFAULT_CONTRACT_TOGGLES, allowRangeDual: true },
+    });
+    assert.notEqual(
+      allowed.votes.find((v) => v.agentId === 3)?.argument.includes('disabled'),
+      true
+    );
+
+    const ctrl = WAR_ROOM_MANAGER.getController(null, undefined);
+    try {
+      ctrl.updateSettings({
+        mode: 'SHADOW',
+        allowOnetouch: true,
+        allowRangeDual: true,
+        allowAccu: true,
+      });
+      const snap = ctrl.getSnapshot();
+      assert.equal(snap.settings.allowOnetouch, true);
+      assert.equal(snap.settings.allowRangeDual, true);
+      assert.equal(snap.settings.allowAccu, true);
+      assert.equal(WAR_ROOM_MANAGER.getActiveShadowTargets()[0].contractToggles?.allowOnetouch, true);
+
+      ctrl.reloadStrictSettings();
+      assert.equal(ctrl.getSnapshot().settings.allowAccu, true);
+    } finally {
+      ctrl.updateSettings({ mode: 'STANDBY', ...DEFAULT_CONTRACT_TOGGLES });
+      await WAR_ROOM_MANAGER.shutdownPublicFeed();
+    }
+  });
+
+  it('strictly pauses shadow trading, matrix replay, RL, counterfactual replay, and trade learning when a contract type toggle is OFF', async () => {
+    const prevPolicy = getMarketPolicy();
+    const ctrl = WAR_ROOM_MANAGER.getController(null, undefined);
+    const db = DATA_COLLECTOR.getDb();
+    const winId = 36000;
+    const sym = 'TEST_CT_ISO';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    try {
+      saveMarketPolicy({ autoTradeMarkets: [sym], learnAllMarkets: true });
+      ctrl.reloadMarketPolicy();
+
+      db.prepare('DELETE FROM ticks WHERE window_id = ? AND symbol = ?').run(winId, sym);
+      // Populate both live recon ticks (for shadow swarm) and archived window ticks (for replay & RL)
+      for (let i = 0; i < 6; i++) {
+        RECON_TRACKER.ingestTick(sym, 100 + Math.sin(i * 0.4) * 0.04, nowSec - (5 - i));
+      }
+      for (let s = 0; s <= 300; s += 2) {
+        const quote = 100 + Math.sin(s * 0.08) * 0.12;
+        DATA_COLLECTOR.recordTick(winId, sym, winId + s, quote, s);
+      }
+      DATA_COLLECTOR.flushBuffers();
+
+      // A) With ONETOUCH OFF and NOTOUCH OFF (only RANGE ON), no ONETOUCH/NOTOUCH shadow or replay runs
+      ctrl.updateSettings({
+        mode: 'SHADOW',
+        stake: 2,
+        maxOpenPositions: 2,
+        allowNotouch: false,
+        allowOnetouch: false,
+        allowRangeDual: true,
+        allowExpiryDual: false,
+        allowCallPut: false,
+        allowAccu: false,
+      });
+
+      const ctOffShadow = MATRIX_LAB.runShadowCycle({
+        force: true,
+        account: SYSTEM_SCOPE,
+        selectedMarkets: [sym],
+        contractToggles: {
+          allowNotouch: false,
+          allowOnetouch: false,
+          allowRangeDual: true,
+          allowExpiryDual: false,
+          allowCallPut: false,
+          allowAccu: false,
+        },
+      });
+      assert.ok(ctOffShadow.opened >= 1);
+      const openAfter = PAPER_BROKER.getOpenContracts().filter((c) => c.symbol === sym);
+      assert.ok(openAfter.every((c) => c.contractType === 'RANGE' || c.contractType === 'UPORDOWN'));
+      for (const c of openAfter) PAPER_BROKER.discard(c);
+
+      // Counterfactual replay skips ONETOUCH snapshots while toggle is OFF
+      db.prepare('DELETE FROM matrix_snapshots WHERE window_id = ? AND symbol = ?').run(winId, sym);
+      DATA_COLLECTOR.recordMatrixSnapshot({
+        windowId: winId,
+        symbol: sym,
+        elapsedSec: 150,
+        durationStr: '2m',
+        durationSec: 120,
+        barrier: '+0.80',
+        direction: 'UPPER',
+        spot: 100,
+        askPrice: 10,
+        payout: 14,
+        yieldPct: 40,
+        fptProb: 0.4,
+        posteriorProb: 0.4,
+        evPct: 0.1,
+        wasTraded: 0,
+        context: { contractType: 'ONETOUCH', volRatio: 1.0 },
+      });
+
+      const cfSkipped = LEARNING_ENGINE.runCounterfactualReplay(winId, sym);
+      assert.equal(cfSkipped.evaluated, 0, 'must not grade ONETOUCH snapshot while allowOnetouch is OFF');
+
+      // Closed ONETOUCH trade must remain unlearned while allowOnetouch is OFF
+      const closedOnetouch = sampleClosedTrade({
+        id: 'tr_onetouch_off_guard',
+        symbol: sym,
+        context_json: JSON.stringify({ contractType: 'ONETOUCH', volRatio: 1.0, entryElapsedSec: 150 }),
+      });
+      TRADE_LEDGER.recordDecision({
+        mode: 'shadow',
+        account: SYSTEM_SCOPE,
+        contractId: String(closedOnetouch.contract_id),
+        symbol: sym,
+        direction: 'UPPER',
+        barrier: '+0.80',
+        stake: 10,
+        ask: 10,
+        payout: 14,
+        status: 'open',
+        context: { contractType: 'ONETOUCH', volRatio: 1.0, entryElapsedSec: 150 },
+      });
+      const closedRow = TRADE_LEDGER.close({
+        mode: 'shadow',
+        contractId: String(closedOnetouch.contract_id),
+        account: SYSTEM_SCOPE,
+        buyPrice: 10,
+        sellPrice: 14,
+        profit: 4,
+        source: 'test',
+      })!;
+      LEARNING_ORCHESTRATOR.onTradeClosed(closedRow);
+      const afterOff = db.prepare('SELECT learned_at FROM trades WHERE id = ?').get(closedRow.id) as {
+        learned_at: number | null;
+      };
+      assert.equal(afterOff.learned_at, null, 'must NOT learn closed ONETOUCH trade while toggle is OFF');
+
+      // RL policy skips disabled contract types
+      const rlOff = RL_POLICY.learnFromWindow(winId, sym, 0.12, {
+        allowNotouch: false,
+        allowOnetouch: false,
+        allowRangeDual: false,
+        allowExpiryDual: false,
+        allowCallPut: false,
+        allowAccu: false,
+      });
+      assert.equal(rlOff, 0);
+
+      // B) Flip allowOnetouch ON -> replay + trade close learning immediately execute and mark learned
+      ctrl.updateSettings({ allowOnetouch: true });
+      const cfEnabled = LEARNING_ENGINE.runCounterfactualReplay(winId, sym);
+      assert.equal(cfEnabled.evaluated, 1);
+
+      LEARNING_ORCHESTRATOR.onTradeClosed(closedRow);
+      const afterOn = db.prepare('SELECT learned_at FROM trades WHERE id = ?').get(closedRow.id) as {
+        learned_at: number | null;
+      };
+      assert.ok(afterOn.learned_at !== null, 'must learn closed ONETOUCH trade once allowOnetouch is ON');
+
+      const rlOn = RL_POLICY.learnFromWindow(winId, sym, 0.12, {
+        ...DEFAULT_CONTRACT_TOGGLES,
+        allowNotouch: false,
+        allowOnetouch: true,
+      });
+      assert.ok(rlOn > 0);
+    } finally {
+      ctrl.updateSettings({ mode: 'STANDBY', ...DEFAULT_CONTRACT_TOGGLES });
+      await WAR_ROOM_MANAGER.shutdownPublicFeed();
+      saveMarketPolicy({ autoTradeMarkets: prevPolicy.autoTradeMarkets, learnAllMarkets: prevPolicy.learnAllMarkets });
+      db.prepare('DELETE FROM matrix_snapshots WHERE window_id = ? OR symbol = ?').run(winId, sym);
+      db.prepare('DELETE FROM ticks WHERE window_id = ? OR symbol = ?').run(winId, sym);
+      db.prepare("DELETE FROM trades WHERE settlement_source = 'test' OR symbol IN ('TEST_STRICT_STK', 'TEST_CT_ISO')").run();
+      db.prepare("DELETE FROM shadow_arms WHERE symbol IN ('TEST_STRICT_STK', 'TEST_CT_ISO')").run();
+    }
+  });
+});
+
 
 
 

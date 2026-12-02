@@ -536,7 +536,7 @@ export class SyndicateDataCollector {
     posteriorProb: number;
     evPct: number;
     wasTraded?: number;
-    context: Record<string, number>;
+    context: Record<string, unknown>;
   }): void {
     const contextJson = JSON.stringify(params.context);
     const stmt = this.db.prepare(`

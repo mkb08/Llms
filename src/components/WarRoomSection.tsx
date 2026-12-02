@@ -1,9 +1,12 @@
 import MarketPolicyControls from './MarketPolicyControls';
 import { OpenPositionTimer } from './OpenPositionTimer';
 import { WindowTogglesBar, extractWindowToggles } from './WindowTogglesBar';
+import { ContractTogglesBar, extractContractToggles } from './ContractTogglesBar';
 import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, Pause, Play, RefreshCw, ScrollText, Search, ShieldAlert, ShieldCheck, Sparkles, Square, Trash2 } from 'lucide-react';
 import {
+  ContractToggleConfig,
+  DEFAULT_CONTRACT_TOGGLES,
   DEFAULT_WINDOW_TOGGLES,
   DerivSessionSnapshot,
   LearningStateSummary,
@@ -37,6 +40,17 @@ function summarizeWindows(toggles: WindowToggleConfig): string {
   return active.length > 0 ? active.join(' · ') : 'All Windows OFF';
 }
 
+function summarizeContracts(toggles: ContractToggleConfig): string {
+  const active: string[] = [];
+  if (toggles.allowNotouch) active.push('NOTOUCH');
+  if (toggles.allowOnetouch) active.push('ONETOUCH');
+  if (toggles.allowRangeDual) active.push('RANGE/UPORDOWN');
+  if (toggles.allowExpiryDual) active.push('EXPIRY DUAL');
+  if (toggles.allowCallPut) active.push('CALLE/PUTE');
+  if (toggles.allowAccu) active.push('ACCU');
+  return active.length > 0 ? active.join(' · ') : 'All Contracts OFF';
+}
+
 export function WarRoomSection({
   sessionId,
   derivSnapshot,
@@ -55,6 +69,11 @@ export function WarRoomSection({
     liveWarRoomState?.settings
       ? extractWindowToggles(liveWarRoomState.settings, Boolean(liveWarRoomState.settings.allowFull5mWindow))
       : DEFAULT_WINDOW_TOGGLES
+  );
+  const [contractToggles, setContractToggles] = useState<ContractToggleConfig>(() =>
+    liveWarRoomState?.settings
+      ? extractContractToggles(liveWarRoomState.settings)
+      : DEFAULT_CONTRACT_TOGGLES
   );
   const [stake, setStake] = useState('10');
   const [maxPositions, setMaxPositions] = useState('1');
@@ -100,6 +119,7 @@ export function WarRoomSection({
             Boolean(liveWarRoomState.settings.allowFull5mWindow)
           )
         );
+        setContractToggles(extractContractToggles(liveWarRoomState.settings));
       }
     }
   }, [liveWarRoomState, logsPaused]);
@@ -150,6 +170,7 @@ export function WarRoomSection({
           setWindowToggles(
             extractWindowToggles(wData.settings, Boolean(wData.settings.allowFull5mWindow))
           );
+          setContractToggles(extractContractToggles(wData.settings));
         }
         if (wData.sessionExpired && sessionId) {
           setErrMsg('Backend session expired or restarted. Reconnect your Deriv account in Deriv Bridge to continue.');
@@ -242,6 +263,7 @@ export function WarRoomSection({
           takeProfitRatio: (Number(tpPct) || 14) / 100,
           rescueDistanceRatio: (Number(rescuePct) || 20) / 100,
           ...windowToggles,
+          ...contractToggles,
         }),
       });
       const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
@@ -251,6 +273,7 @@ export function WarRoomSection({
       setWindowToggles(
         extractWindowToggles(data.settings, Boolean(data.settings.allowFull5mWindow))
       );
+      setContractToggles(extractContractToggles(data.settings));
       inputsDirtyRef.current = false;
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Mode update failed.');
@@ -284,6 +307,7 @@ export function WarRoomSection({
           stake: Number(parsedStake.toFixed(2)),
           maxOpenPositions: parsedMaxPositions,
           ...windowToggles,
+          ...contractToggles,
         }),
       });
       const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
@@ -297,11 +321,13 @@ export function WarRoomSection({
         data.settings,
         Boolean(data.settings.allowFull5mWindow)
       );
+      const updatedContracts = extractContractToggles(data.settings);
       setWindowToggles(updatedToggles);
+      setContractToggles(updatedContracts);
       setSavedNotice(
         `Saved: stake ${data.settings.stake.toFixed(2)} ${currency} · max ${data.settings.maxOpenPositions} open position${
           data.settings.maxOpenPositions === 1 ? '' : 's'
-        } · Windows: ${summarizeWindows(updatedToggles)}`
+        } · Windows: ${summarizeWindows(updatedToggles)} · Contracts: ${summarizeContracts(updatedContracts)}`
       );
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Save failed.');
@@ -338,6 +364,36 @@ export function WarRoomSection({
     } catch (err) {
       setWindowToggles(prevToggles);
       setErrMsg(err instanceof Error ? err.message : 'Window toggle update failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateContractToggles = async (patch: Partial<ContractToggleConfig>) => {
+    const prevToggles = contractToggles;
+    const nextToggles = { ...prevToggles, ...patch };
+    setContractToggles(nextToggles);
+    configSeqRef.current += 1;
+    setBusy(true);
+    setErrMsg(null);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+      const res = await fetch('/api/war-room/config', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(nextToggles),
+      });
+      const data = (await res.json()) as WarRoomStateSnapshot & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to update Contract Toggles.');
+      setState(data);
+      onWarRoomStateUpdate?.(data);
+      const savedContracts = extractContractToggles(data.settings);
+      setContractToggles(savedContracts);
+      setSavedNotice(`Active Contract Types (Trading & Learning): ${summarizeContracts(savedContracts)}`);
+    } catch (err) {
+      setContractToggles(prevToggles);
+      setErrMsg(err instanceof Error ? err.message : 'Contract toggle update failed.');
     } finally {
       setBusy(false);
     }
@@ -497,7 +553,7 @@ export function WarRoomSection({
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div className="space-y-1">
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Continuous Auto-Trader · Scans Only Your Selected Deriv NOTOUCH Markets · Runs Until You Stop It
+              Continuous Auto-Trader · Scans Selected Deriv Markets Across Active Contract Types · Runs Until You Stop It
             </p>
             <h2 className="text-xl font-semibold text-slate-900 dark:text-slate-50">
               Auto-Trading Control & Fixed Stake Console
@@ -512,7 +568,7 @@ export function WarRoomSection({
                   · Stake {state?.settings.stake.toFixed(2)} {currency} ·{' '}
                   Positions {state?.openPositions ?? openContracts.length}/{state?.settings.maxOpenPositions ?? '—'} ·{' '}
                   {state?.settings.autoSelectMarket ? `Auto Market (${state.settings.symbol})` : `Symbol ${state?.settings.symbol}`} ·{' '}
-                  Windows: {summarizeWindows(windowToggles)}
+                  Windows: {summarizeWindows(windowToggles)} · Contracts: {summarizeContracts(contractToggles)}
                 </span>
               ) : (
                 <span className="text-slate-500 dark:text-slate-400">
@@ -606,6 +662,13 @@ export function WarRoomSection({
           toggles={windowToggles}
           busy={busy}
           onChange={handleUpdateWindowToggles}
+        />
+
+        {/* Contract Type & Learning Program Toggles (NOTOUCH, ONETOUCH, RANGE/UPORDOWN, EXPIRYRANGE/MISS, CALLE/PUTE, ACCU) */}
+        <ContractTogglesBar
+          toggles={contractToggles}
+          busy={busy}
+          onChange={handleUpdateContractToggles}
         />
 
         {pendingRealConfirm && activeAcc && !activeAcc.isVirtual && (
@@ -840,7 +903,7 @@ export function WarRoomSection({
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-sky-500" />
-                Scanning {marketRankings.length} Selected Deriv NOTOUCH Market{marketRankings.length === 1 ? '' : 's'} Live
+                Scanning {marketRankings.length} Selected Deriv Market{marketRankings.length === 1 ? '' : 's'} Live
               </span>
               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                 Active Winner: <strong className="text-slate-900 dark:text-slate-100">{state?.settings.symbol}</strong>
@@ -856,8 +919,15 @@ export function WarRoomSection({
                       : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
                   }`}
                 >
-                  <div className="flex items-center justify-between font-mono font-semibold">
-                    <span className="text-slate-900 dark:text-slate-100">{m.symbol}</span>
+                  <div className="flex items-center justify-between font-mono font-semibold gap-1">
+                    <div className="flex items-center gap-1 min-w-0">
+                      <span className="text-slate-900 dark:text-slate-100 truncate">{m.symbol}</span>
+                      {m.bestContractType && m.councilVerdict !== 'RECON' && (
+                        <span className="px-1 py-0.2 rounded bg-sky-100 dark:bg-sky-900/60 text-sky-700 dark:text-sky-300 text-[9px] font-bold shrink-0">
+                          {m.bestContractType}
+                        </span>
+                      )}
+                    </div>
                     <span
                       className={
                         m.selected
@@ -898,7 +968,7 @@ export function WarRoomSection({
 
         {activeAcc && !activeAcc.isVirtual && (
           <div className="border border-amber-400/60 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 rounded-lg px-4 py-2.5 text-xs font-medium">
-            Real Money Account Selected ({activeAcc.loginid} · {activeAcc.balance.toFixed(2)} {currency}). Starting Auto-Trading will execute real NOTOUCH orders on Deriv using your {displayStake} {currency} fixed stake.
+            Real Money Account Selected ({activeAcc.loginid} · {activeAcc.balance.toFixed(2)} {currency}). Starting Auto-Trading will execute live orders on Deriv across enabled contracts using your {displayStake} {currency} fixed stake.
           </div>
         )}
 
@@ -1001,7 +1071,7 @@ export function WarRoomSection({
           ) : (
             <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
               {activeAcc
-                ? 'No open NOTOUCH contracts right now. Any open trade executed by Auto-Trading or on Deriv.com syncs here every 3 seconds.'
+                ? 'No open Deriv contracts right now. Any open trade executed by Auto-Trading or on Deriv.com syncs here every 3 seconds.'
                 : 'Connect your Deriv account to mirror live open positions here.'}
             </div>
           )}
@@ -1314,7 +1384,7 @@ export function WarRoomSection({
                 Live Config Matrix Heatmap ({state?.settings.symbol || symbol})
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Barrier offsets × Durations ranked by FPT survival & net Expected Value
+                Enabled Contracts × Barrier offsets × Durations ranked by survival &amp; net Expected Value
               </p>
             </div>
             <Activity className="w-4 h-4 text-slate-400" />
@@ -1324,22 +1394,29 @@ export function WarRoomSection({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {state.latestMatrix.map((c, idx) => {
                 const positiveEv = c.expectedValuePerDollar >= 0.03;
+                const ct = c.contractType || 'NOTOUCH';
                 return (
                   <div
-                    key={`${c.barrier}-${c.durationVal}-${idx}`}
+                    key={`${ct}-${c.barrier}-${c.durationVal}-${idx}`}
                     className={`border rounded-lg p-3.5 text-xs space-y-1.5 ${
                       positiveEv
                         ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20'
                         : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                        {c.barrier} · {c.durationVal}
-                        {c.durationUnit}
-                      </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-900/60 text-sky-700 dark:text-sky-300 font-mono text-[10px] font-bold shrink-0">
+                          {ct}
+                        </span>
+                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {c.barrier}
+                          {c.barrier2 ? ` / ${c.barrier2}` : ''} · {c.durationVal}
+                          {c.durationUnit}
+                        </span>
+                      </div>
                       <span
-                        className={`font-mono font-semibold tabular-nums ${
+                        className={`font-mono font-semibold tabular-nums shrink-0 ${
                           positiveEv ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
                         }`}
                       >
@@ -1348,7 +1425,7 @@ export function WarRoomSection({
                       </span>
                     </div>
                     <div className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">
-                      P(FPT) {(c.fptSurvivalProb * 100).toFixed(1)}% · Yield +{c.yieldPct.toFixed(1)}% · Kelly {(c.kellyFraction * 100).toFixed(2)}%
+                      P(Win) {(c.fptSurvivalProb * 100).toFixed(1)}% · Yield +{c.yieldPct.toFixed(1)}% · Kelly {(c.kellyFraction * 100).toFixed(2)}%
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">{c.archetypeTag}</div>
                   </div>

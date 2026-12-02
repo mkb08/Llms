@@ -10,6 +10,12 @@ import { LESSON_STORE } from './lessonStore.ts';
 import { TRADE_LEDGER, type TradeRow } from './tradeLedger.ts';
 import { SYSTEM_SCOPE, isValidLoginid, runWithAccount, runWithStickyAccount, writeAccount } from './accountScope.ts';
 import { ACCOUNT_MEMORY } from './accountMemory.ts';
+import {
+  anyContractEnabled,
+  inferContractTypeFromTrade,
+  isContractTypeEnabled,
+  loadScopedContractToggles,
+} from './contractTypes.ts';
 
 /**
  * Way 9 — Continuous, bounded learning worker.
@@ -170,7 +176,7 @@ class LearningOrchestrator {
     const scopes = new Set<string>([writeAccount(), SYSTEM_SCOPE]);
     for (const scope of scopes) {
       runWithAccount(scope, () => {
-        for (const trade of TRADE_LEDGER.getUnlearnedClosed(60)) {
+        for (const trade of TRADE_LEDGER.getUnlearnedClosed(400)) {
           this.learnStrictly(trade);
         }
       });
@@ -187,6 +193,9 @@ class LearningOrchestrator {
     if (trade.outcome !== 'win' && trade.outcome !== 'loss') return;
     // Idempotent: a trade is learned exactly once, whichever path reports it.
     if (trade.learned_at !== null && trade.learned_at !== undefined) return;
+
+    const ct = inferContractTypeFromTrade(trade);
+    if (!isContractTypeEnabled(ct, loadScopedContractToggles())) return;
 
     const won = trade.outcome === 'win';
     let ctx: Record<string, unknown> = {};
@@ -207,14 +216,19 @@ class LearningOrchestrator {
     const elapsed = num(ctx.entryElapsedSec ?? trade.entry_elapsed, 180);
     const volRatio = num(ctx.volRatio, 1);
 
-    // 1) Hierarchical Beta prior on the exact market bucket
-    const bucket = LEARNING_ENGINE.buildBucketKey(trade.symbol, elapsed, direction, volRatio);
+    // 1) Hierarchical Beta prior on the exact market + contract-type bucket
+    const baseBucket = LEARNING_ENGINE.buildBucketKey(trade.symbol, elapsed, direction, volRatio);
+    const bucket = ct === 'NOTOUCH' ? baseBucket : `${ct}:${baseBucket}`;
     LEARNING_ENGINE.updateBeta(bucket, won, 1.0);
 
-    // 2) LinUCB contextual arm for the exact config family
+    // 2) LinUCB contextual arm for the exact contract + config family
     const durationSec = num(trade.duration_sec, 120);
+    const linucbKey =
+      ct === 'NOTOUCH'
+        ? `${trade.symbol}:${durationSec}s:${direction}`
+        : `${ct}:${trade.symbol}:${durationSec}s:${direction}`;
     LEARNING_ENGINE.updateLinUCB(
-      `${trade.symbol}:${durationSec}s:${direction}`,
+      linucbKey,
       {
         elapsedSec: elapsed,
         volRatio,
@@ -252,7 +266,7 @@ class LearningOrchestrator {
 
   /** Fan-out at window close for the background labs. */
   public onWindowClosed(windowId: number, symbol: string): void {
-    if (!canLearnMarket(symbol)) return;
+    if (!canLearnMarket(symbol) || !anyContractEnabled(loadScopedContractToggles())) return;
     MATRIX_LAB.enqueueWindowClose(windowId, symbol);
     const deep = MATRIX_LAB.getDeepSymbols().includes(symbol);
     if (!deep) return;

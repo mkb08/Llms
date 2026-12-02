@@ -3,6 +3,14 @@ import crypto from 'node:crypto';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { loadMergedArmRows } from './matrixLab.ts';
 import { sqliteScope, writeAccount } from './accountScope.ts';
+import {
+  ALL_CONTRACT_TYPES,
+  anyContractEnabled,
+  type ContractTypeId,
+  isContractTypeEnabled,
+  loadScopedContractToggles,
+  normalizeContractType,
+} from './contractTypes.ts';
 
 /**
  * Way 8 — Evolutionary strategy discovery over a declarative strategy DSL.
@@ -41,6 +49,7 @@ export interface StrategyRow {
 }
 
 type ArmRow = {
+  arm_key?: string;
   symbol: string;
   config_json: string;
   cf_trials: number;
@@ -176,14 +185,22 @@ export class StrategyDiscovery {
     let wins = 0;
     let pnl = 0;
     const scope = getMarketPolicy();
+    const cToggles = loadScopedContractToggles();
     for (const arm of arms) {
       if (!canLearnMarket(arm.symbol, scope)) continue;
-      let cfg: { entryBucket: number; barrierPct: number; durationSec: number; direction: string };
+      let cfg: { contractType?: string; entryBucket: number; barrierPct: number; durationSec: number; direction: string };
       try {
         cfg = JSON.parse(arm.config_json);
       } catch {
         continue;
       }
+      const keyFirst = String(arm.arm_key ?? '').split('|')[0];
+      const ct = cfg.contractType
+        ? normalizeContractType(cfg.contractType)
+        : ALL_CONTRACT_TYPES.includes(keyFirst as ContractTypeId)
+          ? (keyFirst as ContractTypeId)
+          : 'NOTOUCH';
+      if (!isContractTypeEnabled(ct, cToggles)) continue;
       if (cfg.entryBucket < genome.entryMin || cfg.entryBucket > genome.entryMax) continue;
       if (cfg.barrierPct < genome.barrierPctMin || cfg.barrierPct > genome.barrierPctMax) continue;
       if (cfg.durationSec !== genome.durationSec) continue;
@@ -209,6 +226,9 @@ export class StrategyDiscovery {
 
   public evolve(generations = 1, populationSize = 24): StrategyRow[] {
     this.init();
+    if (!anyContractEnabled(loadScopedContractToggles())) {
+      return this.getTop();
+    }
     const db = DATA_COLLECTOR.getDb();
     const scope = sqliteScope();
     const populationSql = `SELECT * FROM strategy_genomes WHERE status != ?${scope.sql} ORDER BY fitness DESC LIMIT 60`;

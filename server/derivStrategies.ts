@@ -1,4 +1,11 @@
 import { firstPassageSurvivalProb } from './windowMatrix.ts';
+import {
+  evaluateContractProbability,
+  isDualBarrierContract,
+  normalizeContractType,
+  predictContractShadowYield,
+  type ContractTypeId,
+} from './contractTypes.ts';
 
 /**
  * Quantitative Deriv NOTOUCH Strategy Suite (Strategies 1-10)
@@ -381,10 +388,19 @@ export function adjustedSurvivalProb(params: {
   };
 }
 
+export interface RankedProposalPair {
+  contractType?: ContractTypeId;
+  barrier: string;
+  barrier2?: string;
+  growthRate?: number;
+  duration: number;
+  durationUnit: string;
+  estEv: number;
+}
+
 /**
  * Strategy 6: Local Yield-Surface Pre-Screening before consuming Deriv's 20/min proposal quota.
- * Scores all (barrier, duration) pairs locally with PAYOUT_MODEL + FPT survival and selects
- * a diversified top subset (maxPairs) across directions & active horizons.
+ * Scores all (contractType, barrier, duration) pairs locally and selects a diversified top subset.
  */
 export function preRankProposalPairs(params: {
   symbol: string;
@@ -397,12 +413,21 @@ export function preRankProposalPairs(params: {
   durations: { duration: number; durationUnit: string; sec: number }[];
   predictYield: (args: { distance: number; sigmaPerSqrtSec: number; durationSec: number }) => number;
   maxPairs?: number;
-}): { barrier: string; duration: number; durationUnit: string; estEv: number }[] {
+  contractTypes?: ContractTypeId[];
+  dualBarrierAbsList?: number[];
+  growthRates?: number[];
+}): RankedProposalPair[] {
   const maxPairs = params.maxPairs ?? 8;
   const profile = getDerivSubmarketProfile(params.symbol);
   const sigma = Math.max(params.sigmaPerSqrtSec, 0.02);
+  const enabledTypes: ContractTypeId[] =
+    params.contractTypes && params.contractTypes.length > 0 ? params.contractTypes : ['NOTOUCH'];
+
   const scored: {
+    contractType: ContractTypeId;
     barrier: string;
+    barrier2?: string;
+    growthRate?: number;
     duration: number;
     durationUnit: string;
     direction: 'UPPER' | 'LOWER';
@@ -410,77 +435,242 @@ export function preRankProposalPairs(params: {
     estEv: number;
   }[] = [];
 
-  for (const hd of params.durations) {
-    const scale = hd.sec > 300 ? Math.max(1, Math.min(8, Math.sqrt(hd.sec / 150))) : 1;
-    for (const bStr of params.barriers) {
-      const direction: 'UPPER' | 'LOWER' = bStr.startsWith('+') ? 'UPPER' : 'LOWER';
-      if (profile.blockedSpikeDirection === direction) continue;
+  for (const ct of enabledTypes) {
+    if (ct === 'ACCU') {
+      if (profile.submarket === 'CRASH_BOOM') continue;
+      const gList = params.growthRates && params.growthRates.length > 0 ? params.growthRates : [0.01, 0.02, 0.03];
+      for (const g of gList) {
+        const targetTicks = g <= 0.015 ? 10 : g <= 0.025 ? 8 : 6;
+        const durSec = targetTicks * Math.max(1, profile.tickIntervalSec);
+        const evalProb = evaluateContractProbability({
+          contractType: 'ACCU',
+          symbol: params.symbol,
+          spot: params.spot,
+          barrier: String(g),
+          durationSec: durSec,
+          driftPerSec: params.driftPerSec,
+          sigmaPerSqrtSec: sigma,
+          hurstExponent: params.hurstExponent,
+          micro: params.micro,
+          growthRate: g,
+        });
+        const predYield = predictContractShadowYield({
+          contractType: 'ACCU',
+          winProb: evalProb.winProb,
+          distance: evalProb.barrierDistance,
+          sigmaPerSqrtSec: sigma,
+          durationSec: durSec,
+          growthRate: g,
+          targetTicks,
+        });
+        const estEv = evalProb.winProb * (1 + predYield) - 1;
+        scored.push({
+          contractType: 'ACCU',
+          barrier: `${(g * 100).toFixed(0)}%`,
+          growthRate: g,
+          duration: targetTicks,
+          durationUnit: 't',
+          direction: 'UPPER',
+          sec: durSec,
+          estEv,
+        });
+      }
+      continue;
+    }
 
-      const decMatch = bStr.split('.')[1];
-      const decimals = decMatch ? Math.min(4, decMatch.length) : 2;
-      const rawAbs = Math.abs(Number(bStr));
-      if (!Number.isFinite(rawAbs) || rawAbs <= 0) continue;
-      const dist = rawAbs * scale;
-      const finalBarrier = `${direction === 'UPPER' ? '+' : '-'}${dist.toFixed(decimals)}`;
+    for (const hd of params.durations) {
+      const scale = hd.sec > 300 ? Math.max(1, Math.min(8, Math.sqrt(hd.sec / 150))) : 1;
 
-      const driftAway = direction === 'UPPER' ? -params.driftPerSec : params.driftPerSec;
-      const { adjustedProb } = adjustedSurvivalProb({
-        symbol: params.symbol,
-        direction,
-        spot: params.spot,
-        barrierDistance: dist,
-        driftAwayPerSec: driftAway,
-        sigmaPerSqrtSec: sigma,
-        durationSec: hd.sec,
-        hurstExponent: params.hurstExponent,
-        micro: params.micro,
-      });
+      if (isDualBarrierContract(ct)) {
+        const dualBases =
+          params.dualBarrierAbsList && params.dualBarrierAbsList.length > 0
+            ? params.dualBarrierAbsList
+            : Array.from(
+                new Set(
+                  params.barriers
+                    .map((b) => Math.abs(Number(b)))
+                    .filter((n) => Number.isFinite(n) && n > 0)
+                )
+              ).slice(0, 3);
+        const widths = dualBases.length > 0 ? dualBases : [Number((sigma * Math.sqrt(hd.sec) * 1.35).toFixed(2))];
+        for (const baseW of widths) {
+          const dist = Math.max(0.05, baseW * scale * (ct === 'EXPIRYRANGE' || ct === 'EXPIRYMISS' ? 1.05 : 1.35));
+          const dec = dist < 1 ? 3 : 2;
+          const bHi = `+${dist.toFixed(dec)}`;
+          const bLo = `-${dist.toFixed(dec)}`;
+          const evalProb = evaluateContractProbability({
+            contractType: ct,
+            symbol: params.symbol,
+            spot: params.spot,
+            barrier: bHi,
+            barrier2: bLo,
+            durationSec: hd.sec,
+            driftPerSec: params.driftPerSec,
+            sigmaPerSqrtSec: sigma,
+            hurstExponent: params.hurstExponent,
+            micro: params.micro,
+          });
+          const predYield = predictContractShadowYield({
+            contractType: ct,
+            winProb: evalProb.winProb,
+            distance: dist,
+            sigmaPerSqrtSec: sigma,
+            durationSec: hd.sec,
+          });
+          const estEv = evalProb.winProb * (1 + predYield) - 1;
+          scored.push({
+            contractType: ct,
+            barrier: bHi,
+            barrier2: bLo,
+            duration: hd.duration,
+            durationUnit: hd.durationUnit,
+            direction: 'UPPER',
+            sec: hd.sec,
+            estEv,
+          });
+        }
+        continue;
+      }
 
-      const predYield = params.predictYield({ distance: dist, sigmaPerSqrtSec: sigma, durationSec: hd.sec });
-      const estEv = adjustedProb * (1 + predYield) - 1;
-      scored.push({
-        barrier: finalBarrier,
-        duration: hd.duration,
-        durationUnit: hd.durationUnit,
-        direction,
-        sec: hd.sec,
-        estEv,
-      });
+      for (const bStr of params.barriers) {
+        const direction: 'UPPER' | 'LOWER' = bStr.startsWith('+') ? 'UPPER' : 'LOWER';
+        if (ct === 'NOTOUCH' && profile.blockedSpikeDirection === direction) continue;
+        if (ct === 'CALLE' && direction === 'LOWER') continue;
+        if (ct === 'PUTE' && direction === 'UPPER') continue;
+
+        const decMatch = bStr.split('.')[1];
+        const decimals = decMatch ? Math.min(4, decMatch.length) : 2;
+        const rawAbs = Math.abs(Number(bStr));
+        if (!Number.isFinite(rawAbs) || rawAbs <= 0) continue;
+        const mult = ct === 'ONETOUCH' ? 0.65 : ct === 'CALLE' || ct === 'PUTE' ? 0.45 : 1;
+        const dist = rawAbs * scale * mult;
+        const finalBarrier = `${direction === 'UPPER' ? '+' : '-'}${dist.toFixed(decimals)}`;
+
+        if (ct === 'NOTOUCH') {
+          const driftAway = direction === 'UPPER' ? -params.driftPerSec : params.driftPerSec;
+          const { adjustedProb } = adjustedSurvivalProb({
+            symbol: params.symbol,
+            direction,
+            spot: params.spot,
+            barrierDistance: dist,
+            driftAwayPerSec: driftAway,
+            sigmaPerSqrtSec: sigma,
+            durationSec: hd.sec,
+            hurstExponent: params.hurstExponent,
+            micro: params.micro,
+          });
+          const predYield = params.predictYield({ distance: dist, sigmaPerSqrtSec: sigma, durationSec: hd.sec });
+          const estEv = adjustedProb * (1 + predYield) - 1;
+          scored.push({
+            contractType: 'NOTOUCH',
+            barrier: finalBarrier,
+            duration: hd.duration,
+            durationUnit: hd.durationUnit,
+            direction,
+            sec: hd.sec,
+            estEv,
+          });
+        } else {
+          const evalProb = evaluateContractProbability({
+            contractType: ct,
+            symbol: params.symbol,
+            spot: params.spot,
+            barrier: finalBarrier,
+            durationSec: hd.sec,
+            driftPerSec: params.driftPerSec,
+            sigmaPerSqrtSec: sigma,
+            hurstExponent: params.hurstExponent,
+            micro: params.micro,
+          });
+          const predYield = predictContractShadowYield({
+            contractType: ct,
+            winProb: evalProb.winProb,
+            distance: dist,
+            sigmaPerSqrtSec: sigma,
+            durationSec: hd.sec,
+          });
+          const estEv = evalProb.winProb * (1 + predYield) - 1;
+          scored.push({
+            contractType: ct,
+            barrier: finalBarrier,
+            duration: hd.duration,
+            durationUnit: hd.durationUnit,
+            direction,
+            sec: hd.sec,
+            estEv,
+          });
+        }
+      }
     }
   }
 
   scored.sort((a, b) => b.estEv - a.estEv);
-  // Keep top balanced pairs so both directions & active horizons get quoted when competitive
-  const out: { barrier: string; duration: number; durationUnit: string; estEv: number }[] = [];
+  // Keep top balanced pairs so each active contract type & direction gets quoted when competitive
+  const out: RankedProposalPair[] = [];
   const seen = new Set<string>();
-  const upperBest = scored.find((s) => s.direction === 'UPPER');
-  const lowerBest = scored.find((s) => s.direction === 'LOWER');
-  for (const seed of [upperBest, lowerBest]) {
-    if (seed && out.length < maxPairs) {
-      const k = `${seed.barrier}|${seed.duration}${seed.durationUnit}`;
+
+  for (const ct of enabledTypes) {
+    const bestForCt = scored.find((s) => s.contractType === ct);
+    if (bestForCt && out.length < maxPairs) {
+      const k = `${bestForCt.contractType}|${bestForCt.barrier}|${bestForCt.barrier2 || ''}|${bestForCt.growthRate ?? ''}|${bestForCt.duration}${bestForCt.durationUnit}`;
       if (!seen.has(k)) {
         seen.add(k);
-        out.push({ barrier: seed.barrier, duration: seed.duration, durationUnit: seed.durationUnit, estEv: seed.estEv });
+        out.push({
+          contractType: bestForCt.contractType,
+          barrier: bestForCt.barrier,
+          barrier2: bestForCt.barrier2,
+          growthRate: bestForCt.growthRate,
+          duration: bestForCt.duration,
+          durationUnit: bestForCt.durationUnit,
+          estEv: bestForCt.estEv,
+        });
       }
     }
   }
+
+  if (enabledTypes.includes('NOTOUCH')) {
+    const upperBest = scored.find((s) => s.contractType === 'NOTOUCH' && s.direction === 'UPPER');
+    const lowerBest = scored.find((s) => s.contractType === 'NOTOUCH' && s.direction === 'LOWER');
+    for (const seed of [upperBest, lowerBest]) {
+      if (seed && out.length < maxPairs) {
+        const k = `${seed.contractType}|${seed.barrier}|${seed.barrier2 || ''}|${seed.growthRate ?? ''}|${seed.duration}${seed.durationUnit}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push({
+            contractType: seed.contractType,
+            barrier: seed.barrier,
+            barrier2: seed.barrier2,
+            growthRate: seed.growthRate,
+            duration: seed.duration,
+            durationUnit: seed.durationUnit,
+            estEv: seed.estEv,
+          });
+        }
+      }
+    }
+  }
+
   for (const item of scored) {
     if (out.length >= maxPairs) break;
-    const k = `${item.barrier}|${item.duration}${item.durationUnit}`;
+    const k = `${item.contractType}|${item.barrier}|${item.barrier2 || ''}|${item.growthRate ?? ''}|${item.duration}${item.durationUnit}`;
     if (seen.has(k)) continue;
     seen.add(k);
-    out.push({ barrier: item.barrier, duration: item.duration, durationUnit: item.durationUnit, estEv: item.estEv });
+    out.push({
+      contractType: item.contractType,
+      barrier: item.barrier,
+      barrier2: item.barrier2,
+      growthRate: item.growthRate,
+      duration: item.duration,
+      durationUnit: item.durationUnit,
+      estEv: item.estEv,
+    });
   }
   return out;
 }
 
-/**
- * Strategy 4: Dynamic Bid/Ask Early-Resale Convexity & Velocity Rescue for Agent 16.
- * Captures convex mid-contract theta gains when marginal bid appreciation stalls
- * relative to terminal-second barrier touch hazard.
- */
 export function evaluateDynamicExit(params: {
   contractId: number;
+  contractType?: ContractTypeId | string;
   buyPrice: number;
   bidPrice: number;
   payout: number;
@@ -505,6 +695,7 @@ export function evaluateDynamicExit(params: {
     rescueDistanceRatio,
     bidHistory,
   } = params;
+  const ct = normalizeContractType(params.contractType ?? 'NOTOUCH');
 
   const profitRatio = buyPrice > 0 ? profit / buyPrice : 0;
   const payoutCapture = payout > 0 ? bidPrice / payout : 0;
@@ -518,18 +709,39 @@ export function evaluateDynamicExit(params: {
     bidVelocityPerSec = (last.bid - first.bid) / dt;
   }
 
-  // 1. Standard take-profit & near-max payout capture
-  if (profitRatio >= takeProfitRatio || payoutCapture >= 0.93) {
+  // 1. Standard take-profit & near-max payout capture (applies across all contracts)
+  if (profitRatio >= takeProfitRatio || (payout > 0 && payoutCapture >= 0.93)) {
     return {
       shouldSell: true,
       action: profitRatio >= takeProfitRatio ? 'TAKE_PROFIT' : 'PAYOUT_CAPTURE',
-      reason: `BEST WAY OUT TAKE-PROFIT: Contract #${contractId} profit ${(profitRatio * 100).toFixed(1)}% (bid ${bidPrice.toFixed(2)} / payout ${payout.toFixed(2)}).`,
+      reason: `BEST WAY OUT TAKE-PROFIT [${ct}]: Contract #${contractId} profit ${(profitRatio * 100).toFixed(1)}% (bid ${bidPrice.toFixed(2)}${payout > 0 ? ` / payout ${payout.toFixed(2)}` : ''}).`,
       bidVelocityPerSec,
     };
   }
 
-  // 2. Strategy 4: Early Convexity Lock — once >= 48% of contract time has elapsed,
-  //    profit exceeds 65% of target take-profit, payout capture >= 58%, and bid velocity flattens
+  // 2. Accumulator (ACCU) compounded profit lock on momentum stall
+  if (ct === 'ACCU') {
+    if (
+      profitRatio >= Math.max(0.08, takeProfitRatio * 0.5) &&
+      bidHistory.length >= 4 &&
+      bidVelocityPerSec <= 0
+    ) {
+      return {
+        shouldSell: true,
+        action: 'CONVEXITY_LOCK',
+        reason: `ACCU COMPOUND PROFIT LOCK: Contract #${contractId} secured +${(profitRatio * 100).toFixed(1)}% accumulated gain before knockout risk.`,
+        bidVelocityPerSec,
+      };
+    }
+    return {
+      shouldSell: false,
+      action: 'NONE',
+      reason: null,
+      bidVelocityPerSec,
+    };
+  }
+
+  // 3. Convexity / profit lock for all fixed-payout contracts
   const convexityThreshold = Math.max(0.06, takeProfitRatio * 0.65);
   if (
     elapsedFraction >= 0.48 &&
@@ -541,22 +753,25 @@ export function evaluateDynamicExit(params: {
     return {
       shouldSell: true,
       action: 'CONVEXITY_LOCK',
-      reason: `CONVEXITY THETA LOCK: Contract #${contractId} captured ${(profitRatio * 100).toFixed(1)}% profit (${(payoutCapture * 100).toFixed(0)}% payout) at ${(elapsedFraction * 100).toFixed(0)}% duration with flattening bid slope.`,
+      reason: `CONVEXITY THETA LOCK [${ct}]: Contract #${contractId} captured ${(profitRatio * 100).toFixed(1)}% profit (${(payoutCapture * 100).toFixed(0)}% payout) at ${(elapsedFraction * 100).toFixed(0)}% duration with flattening bid slope.`,
       bidVelocityPerSec,
     };
   }
 
-  // 3. Standard & velocity-accelerated barrier rescue
-  if (proximityRatio <= rescueDistanceRatio && profit > -0.75 * buyPrice) {
+  // 4. Barrier-proximity rescue applies ONLY to stay-inside / avoid-touch barriers (NOTOUCH, RANGE, EXPIRYRANGE).
+  //    For ONETOUCH / UPORDOWN / EXPIRYMISS / CALLE / PUTE, approaching the barrier is favorable!
+  const avoidTouchFamily = ct === 'NOTOUCH' || ct === 'RANGE' || ct === 'EXPIRYRANGE';
+  if (avoidTouchFamily && proximityRatio <= rescueDistanceRatio && profit > -0.75 * buyPrice) {
     return {
       shouldSell: true,
       action: 'BARRIER_RESCUE',
-      reason: `BEST WAY OUT BARRIER RESCUE: Contract #${contractId} spot within ${(proximityRatio * 100).toFixed(1)}% of initial shield.`,
+      reason: `BEST WAY OUT BARRIER RESCUE [${ct}]: Contract #${contractId} spot within ${(proximityRatio * 100).toFixed(1)}% of initial shield.`,
       bidVelocityPerSec,
     };
   }
 
   if (
+    avoidTouchFamily &&
     proximityRatio <= Math.min(0.45, rescueDistanceRatio * 1.75) &&
     bidVelocityPerSec < -0.025 * buyPrice &&
     profit > -0.65 * buyPrice
@@ -564,7 +779,7 @@ export function evaluateDynamicExit(params: {
     return {
       shouldSell: true,
       action: 'VELOCITY_RESCUE',
-      reason: `VELOCITY SHIELD RESCUE: Contract #${contractId} approaching barrier (${(proximityRatio * 100).toFixed(1)}% shield) with rapid bid decay.`,
+      reason: `VELOCITY SHIELD RESCUE [${ct}]: Contract #${contractId} approaching barrier (${(proximityRatio * 100).toFixed(1)}% shield) with rapid bid decay.`,
       bidVelocityPerSec,
     };
   }

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { runWithAccount } from './accountScope.ts';
+import { normalizeContractType, type ContractTypeId } from './contractTypes.ts';
 
 /** One settled contract from an account's Deriv profit table (history backfill). */
 export interface DerivProfitRow {
@@ -58,7 +59,10 @@ export interface NotouchContractSpec {
 export interface ProposalQuote {
   proposalId: string;
   symbol: string;
+  contractType?: ContractTypeId;
   barrier: string;
+  barrier2?: string;
+  growthRate?: number;
   duration: number;
   durationUnit: string;
   askPrice: number;
@@ -1149,22 +1153,54 @@ export class DerivSessionBridge {
   public async priceProposalMatrix(params: {
     symbol: string;
     stake: number;
+    contractType?: ContractTypeId;
     barriers: string[];
     durations: { duration: number; durationUnit: string }[];
-    pairs?: { barrier: string; duration: number; durationUnit: string }[];
+    pairs?: {
+      contractType?: ContractTypeId;
+      barrier: string;
+      barrier2?: string;
+      growthRate?: number;
+      takeProfit?: number;
+      duration: number;
+      durationUnit: string;
+    }[];
     forceFresh?: boolean;
   }): Promise<ProposalQuote[]> {
     const currency = this.activeLoginid ? this.accounts.get(this.activeLoginid)?.currency || 'USD' : 'USD';
     const stakeNorm = Number(params.stake.toFixed(2));
-    const tasks: { barrier: string; duration: number; durationUnit: string }[] = [];
+    const defaultCt = normalizeContractType(params.contractType ?? 'NOTOUCH');
+    type ProposalTask = {
+      contractType: ContractTypeId;
+      barrier: string;
+      barrier2?: string;
+      growthRate?: number;
+      takeProfit?: number;
+      duration: number;
+      durationUnit: string;
+    };
+    const tasks: ProposalTask[] = [];
     if (Array.isArray(params.pairs) && params.pairs.length > 0) {
       for (const pair of params.pairs) {
-        tasks.push({ barrier: pair.barrier, duration: pair.duration, durationUnit: pair.durationUnit });
+        tasks.push({
+          contractType: normalizeContractType(pair.contractType ?? defaultCt),
+          barrier: pair.barrier,
+          barrier2: pair.barrier2,
+          growthRate: pair.growthRate,
+          takeProfit: pair.takeProfit,
+          duration: pair.duration,
+          durationUnit: pair.durationUnit,
+        });
       }
     } else {
       for (const d of params.durations) {
         for (const b of params.barriers) {
-          tasks.push({ barrier: b, duration: d.duration, durationUnit: d.durationUnit });
+          tasks.push({
+            contractType: defaultCt,
+            barrier: b,
+            duration: d.duration,
+            durationUnit: d.durationUnit,
+          });
         }
       }
     }
@@ -1173,10 +1209,10 @@ export class DerivSessionBridge {
     this.proposalTimestamps = this.proposalTimestamps.filter((ts) => now - ts < 60_000);
     const cacheTtlMs = params.forceFresh ? 2000 : 10_000;
     const results: ProposalQuote[] = [];
-    const pendingTasks: { barrier: string; duration: number; durationUnit: string; cacheKey: string }[] = [];
+    const pendingTasks: (ProposalTask & { cacheKey: string })[] = [];
 
     for (const cell of tasks) {
-      const cacheKey = `${currency}:${params.symbol}:${stakeNorm}:${cell.duration}${cell.durationUnit}:${cell.barrier}`;
+      const cacheKey = `${currency}:${params.symbol}:${stakeNorm}:${cell.contractType}:${cell.duration}${cell.durationUnit}:${cell.barrier}:${cell.barrier2 ?? ''}:${cell.growthRate ?? ''}`;
       const cached = this.proposalCache.get(cacheKey);
       if (cached && cached.quotedAt && now - cached.quotedAt <= cacheTtlMs && cached.proposalId) {
         results.push(cached);
@@ -1196,7 +1232,10 @@ export class DerivSessionBridge {
         {
           proposalId: '',
           symbol: params.symbol,
+          contractType: pendingTasks[0].contractType,
           barrier: pendingTasks[0].barrier,
+          barrier2: pendingTasks[0].barrier2,
+          growthRate: pendingTasks[0].growthRate,
           duration: pendingTasks[0].duration,
           durationUnit: pendingTasks[0].durationUnit,
           askPrice: 0,
@@ -1219,7 +1258,10 @@ export class DerivSessionBridge {
         {
           proposalId: '',
           symbol: params.symbol,
+          contractType: pendingTasks[0].contractType,
           barrier: pendingTasks[0].barrier,
+          barrier2: pendingTasks[0].barrier2,
+          growthRate: pendingTasks[0].growthRate,
           duration: pendingTasks[0].duration,
           durationUnit: pendingTasks[0].durationUnit,
           askPrice: 0,
@@ -1248,28 +1290,53 @@ export class DerivSessionBridge {
       const quotes = await Promise.all(
         slice.map(async (cell): Promise<ProposalQuote> => {
           try {
-            const res = await this.request(
-              {
-                proposal: 1,
-                amount: stakeNorm,
-                basis: 'stake',
-                contract_type: 'NOTOUCH',
-                currency,
-                duration: cell.duration,
-                duration_unit: cell.durationUnit,
-                underlying_symbol: params.symbol,
-                barrier: cell.barrier,
-              },
-              4000
-            );
+            const ct = cell.contractType;
+            const reqPayload: Record<string, unknown> = {
+              proposal: 1,
+              amount: stakeNorm,
+              basis: 'stake',
+              contract_type: ct,
+              currency,
+              underlying_symbol: params.symbol,
+            };
+            if (ct === 'ACCU') {
+              const gRate = Number(Math.max(0.01, Math.min(0.05, cell.growthRate ?? 0.02)).toFixed(2));
+              reqPayload.growth_rate = gRate;
+              if (cell.takeProfit && cell.takeProfit > 0) {
+                reqPayload.limit_order = { take_profit: Number(cell.takeProfit.toFixed(2)) };
+              }
+            } else {
+              reqPayload.duration = cell.duration;
+              reqPayload.duration_unit = cell.durationUnit;
+              reqPayload.barrier = cell.barrier;
+              if (ct === 'RANGE' || ct === 'UPORDOWN' || ct === 'EXPIRYRANGE' || ct === 'EXPIRYMISS') {
+                const absStr = cell.barrier.replace(/^[+-]/, '');
+                reqPayload.barrier2 = cell.barrier2 ?? `-${absStr}`;
+              }
+            }
+
+            const res = await this.request(reqPayload, 4000);
             const p = res.proposal as Record<string, unknown>;
             const ask = Number(p.ask_price);
-            const payout = Number(p.payout);
+            const targetAccuYield =
+              ct === 'ACCU'
+                ? Math.pow(1 + (cell.growthRate ?? 0.02), Math.max(4, Math.min(25, Math.round(cell.duration || 8)))) - 1
+                : 0;
+            const rawPayout = Number(p.payout ?? 0);
+            const payout =
+              ct === 'ACCU'
+                ? cell.takeProfit && cell.takeProfit > 0
+                  ? Number((ask + cell.takeProfit).toFixed(2))
+                  : Number((ask * (1 + targetAccuYield)).toFixed(2))
+                : rawPayout;
             this.consecutiveRateLimits = 0;
             const quote: ProposalQuote = {
               proposalId: String(p.id),
               symbol: params.symbol,
+              contractType: ct,
               barrier: cell.barrier,
+              barrier2: reqPayload.barrier2 ? String(reqPayload.barrier2) : cell.barrier2,
+              growthRate: ct === 'ACCU' ? Number(reqPayload.growth_rate) : undefined,
               duration: cell.duration,
               durationUnit: cell.durationUnit,
               askPrice: ask,
@@ -1291,7 +1358,10 @@ export class DerivSessionBridge {
             return {
               proposalId: '',
               symbol: params.symbol,
+              contractType: cell.contractType,
               barrier: cell.barrier,
+              barrier2: cell.barrier2,
+              growthRate: cell.growthRate,
               duration: cell.duration,
               durationUnit: cell.durationUnit,
               askPrice: 0,
@@ -1328,7 +1398,15 @@ export class DerivSessionBridge {
   public async buyContract(
     proposalId: string,
     maxPrice: number,
-    meta?: { symbol?: string; barrier?: string; durationSec?: number; spot?: number }
+    meta?: {
+      symbol?: string;
+      contractType?: ContractTypeId;
+      barrier?: string;
+      barrier2?: string;
+      growthRate?: number;
+      durationSec?: number;
+      spot?: number;
+    }
   ): Promise<Record<string, unknown>> {
     // Allow up to 1.5% positive slippage on max_price so micro-tick ask movements don't reject valid instant fills
     const guardedMaxPrice = Number((maxPrice * 1.015).toFixed(2));
@@ -1349,23 +1427,29 @@ export class DerivSessionBridge {
           dateExpiry = epochs[epochs.length - 1];
         }
       }
-      if (!dateExpiry && meta?.durationSec && meta.durationSec > 0) {
+      const resolvedCt = normalizeContractType(bought.contract_type ?? meta?.contractType ?? 'NOTOUCH');
+      if (!dateExpiry && resolvedCt !== 'ACCU' && meta?.durationSec && meta.durationSec > 0) {
         dateExpiry = Math.round(dateStart + meta.durationSec);
       }
       const spotNum = Number(bought.spot ?? meta?.spot ?? 0);
-      let resolvedBarrier: string | undefined = meta?.barrier;
-      if (resolvedBarrier && (resolvedBarrier.startsWith('+') || resolvedBarrier.startsWith('-')) && spotNum > 0) {
-        const offset = Number(resolvedBarrier);
-        if (Number.isFinite(offset)) {
-          resolvedBarrier = String(Number((spotNum + offset).toFixed(4)));
+      const resolveBarrier = (rawB?: string) => {
+        if (!rawB) return undefined;
+        if ((rawB.startsWith('+') || rawB.startsWith('-')) && spotNum > 0) {
+          const offset = Number(rawB);
+          if (Number.isFinite(offset)) {
+            return String(Number((spotNum + offset).toFixed(4)));
+          }
         }
-      }
+        return rawB;
+      };
 
       this.openContracts.set(cid, {
         contract_id: cid,
         underlying_symbol: bought.underlying_symbol ?? meta?.symbol,
-        contract_type: bought.contract_type ?? 'NOTOUCH',
-        barrier: bought.barrier ?? resolvedBarrier,
+        contract_type: resolvedCt,
+        barrier: bought.barrier ?? resolveBarrier(meta?.barrier),
+        barrier2: bought.high_barrier ? undefined : bought.barrier2 ?? resolveBarrier(meta?.barrier2),
+        growth_rate: bought.growth_rate ?? meta?.growthRate,
         buy_price: Number(bought.buy_price ?? maxPrice),
         payout: Number(bought.payout ?? 0),
         longcode: bought.longcode,

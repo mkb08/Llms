@@ -1,6 +1,16 @@
 import { canLearnMarket } from './marketPolicy.ts';
 import { DATA_COLLECTOR } from './dataCollector.ts';
 import { SYSTEM_SCOPE, currentAccount, writeAccount } from './accountScope.ts';
+import {
+  accumulatorMetrics,
+  anyContractEnabled,
+  type ContractToggleConfig,
+  isContractTypeEnabled,
+  isDualBarrierContract,
+  loadScopedContractToggles,
+  normalizeContractToggles,
+  normalizeContractType,
+} from './contractTypes.ts';
 
 /**
  * Hierarchical Bayes + LinUCB + Hedge credibility brain, scoped per account.
@@ -406,12 +416,20 @@ export class SelfLearningEngine {
     return triggers;
   }
 
-  public async runCounterfactualReplayAsync(windowId: number, symbol: string) {
+  public async runCounterfactualReplayAsync(
+    windowId: number,
+    symbol: string,
+    contractTogglesOverride?: Partial<ContractToggleConfig>
+  ) {
     if (canLearnMarket(symbol)) await DATA_COLLECTOR.syncWindowFromPostgres(windowId, symbol);
-    return this.runCounterfactualReplay(windowId, symbol);
+    return this.runCounterfactualReplay(windowId, symbol, contractTogglesOverride);
   }
 
-  public runCounterfactualReplay(windowId: number, symbol: string): {
+  public runCounterfactualReplay(
+    windowId: number,
+    symbol: string,
+    contractTogglesOverride?: Partial<ContractToggleConfig>
+  ): {
     windowId: number;
     symbol: string;
     evaluated: number;
@@ -422,6 +440,20 @@ export class SelfLearningEngine {
     if (!canLearnMarket(symbol)) {
       return { windowId, symbol, evaluated: 0, wins: 0, bestCell: null, lesson: 'Market excluded by learning settings.' };
     }
+    const cToggles = contractTogglesOverride
+      ? normalizeContractToggles(contractTogglesOverride)
+      : loadScopedContractToggles();
+    if (!anyContractEnabled(cToggles)) {
+      return {
+        windowId,
+        symbol,
+        evaluated: 0,
+        wins: 0,
+        bestCell: null,
+        lesson: 'All contract types disabled by War Room contract toggles.',
+      };
+    }
+
     const ticks = DATA_COLLECTOR.getTicksForWindow(windowId, symbol);
     const snapshots = DATA_COLLECTOR.getMatrixSnapshots(windowId, symbol);
 
@@ -432,6 +464,25 @@ export class SelfLearningEngine {
     let bestSurvived: boolean | null = null;
 
     for (const snap of snapshots) {
+      let rawCtx: Record<string, unknown> = {};
+      if (snap.context_json) {
+        try {
+          rawCtx = JSON.parse(String(snap.context_json)) as Record<string, unknown>;
+        } catch {
+          rawCtx = {};
+        }
+      }
+      const ct = normalizeContractType(rawCtx.contractType ?? 'NOTOUCH');
+      if (!isContractTypeEnabled(ct, cToggles)) {
+        continue;
+      }
+
+      const numCtx: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawCtx)) {
+        const n = Number(v);
+        if (Number.isFinite(n)) numCtx[k] = n;
+      }
+
       const entryElapsed = Number(snap.elapsed_sec);
       const durSec = Number(snap.duration_sec);
       const barrierStr = String(snap.barrier);
@@ -440,37 +491,92 @@ export class SelfLearningEngine {
         barrierStr.startsWith('+') || barrierStr.startsWith('-')
           ? spot + Number(barrierStr)
           : Number(barrierStr);
-      const direction = String(snap.direction);
+      const direction = String(snap.direction || 'UPPER');
       const endElapsed = Math.min(300, entryElapsed + durSec);
 
-      const futureTicks = ticks.filter((t) => t.elapsed_sec >= entryElapsed && t.elapsed_sec <= endElapsed);
+      const futureTicks = ticks
+        .filter((t) => t.elapsed_sec >= entryElapsed && t.elapsed_sec <= endElapsed)
+        .sort((a, b) => a.elapsed_sec - b.elapsed_sec);
       if (futureTicks.length === 0) continue;
 
       evaluated += 1;
-      const touched =
-        direction === 'UPPER'
-          ? futureTicks.some((t) => t.quote >= barrierLevel)
-          : futureTicks.some((t) => t.quote <= barrierLevel);
-      const minDist =
-        direction === 'UPPER'
-          ? Math.min(...futureTicks.map((t) => barrierLevel - t.quote))
-          : Math.min(...futureTicks.map((t) => t.quote - barrierLevel));
 
-      const survived = !touched;
+      let survived = false;
+      let minDist = 0;
+
+      if (ct === 'ACCU') {
+        const g = Math.max(0.01, Math.min(0.05, Number(rawCtx.growthRate ?? barrierStr) || 0.02));
+        const koBand =
+          Number.isFinite(barrierLevel) && barrierLevel > 0 && barrierLevel < spot * 0.25
+            ? barrierLevel
+            : accumulatorMetrics({
+                symbol,
+                spot,
+                growthRate: g,
+                targetTicks: 8,
+                sigmaPerSqrtSec: Math.max(1e-5, spot * 0.0002),
+                hurstExponent: Number(numCtx.hurst ?? 0.5),
+              }).knockOutBandPrice;
+        survived = true;
+        minDist = koBand;
+        for (let i = 1; i < futureTicks.length; i++) {
+          const step = Math.abs(futureTicks[i].quote - futureTicks[i - 1].quote);
+          minDist = Math.min(minDist, koBand - step);
+          if (step > koBand) {
+            survived = false;
+            break;
+          }
+        }
+      } else if (isDualBarrierContract(ct)) {
+        const b2Raw = typeof rawCtx.barrier2 === 'string' ? rawCtx.barrier2 : undefined;
+        const b2Parsed = b2Raw
+          ? b2Raw.startsWith('+') || b2Raw.startsWith('-')
+            ? spot + Number(b2Raw)
+            : Number(b2Raw)
+          : spot - Math.abs(barrierLevel - spot);
+        const hi = Math.max(barrierLevel, b2Parsed);
+        const lo = Math.min(barrierLevel, b2Parsed);
+        const finalQ = futureTicks[futureTicks.length - 1].quote;
+        const touchedEither = futureTicks.some((t) => t.quote >= hi || t.quote <= lo);
+        minDist = Math.min(...futureTicks.map((t) => Math.min(hi - t.quote, t.quote - lo)));
+        if (ct === 'RANGE') survived = !touchedEither;
+        else if (ct === 'UPORDOWN') survived = touchedEither;
+        else if (ct === 'EXPIRYRANGE') survived = finalQ > lo && finalQ < hi;
+        else survived = finalQ >= hi || finalQ <= lo;
+      } else if (ct === 'CALLE' || ct === 'PUTE') {
+        const finalQ = futureTicks[futureTicks.length - 1].quote;
+        survived = ct === 'CALLE' ? finalQ > barrierLevel : finalQ < barrierLevel;
+        minDist = ct === 'CALLE' ? finalQ - barrierLevel : barrierLevel - finalQ;
+      } else {
+        const touched =
+          direction === 'UPPER'
+            ? futureTicks.some((t) => t.quote >= barrierLevel)
+            : futureTicks.some((t) => t.quote <= barrierLevel);
+        minDist =
+          direction === 'UPPER'
+            ? Math.min(...futureTicks.map((t) => barrierLevel - t.quote))
+            : Math.min(...futureTicks.map((t) => t.quote - barrierLevel));
+        survived = ct === 'ONETOUCH' ? touched : !touched;
+      }
+
       if (survived) wins += 1;
 
       const ask = Number(snap.ask_price);
       const payout = Number(snap.payout);
       const realizedReturn = survived && ask > 0 ? (payout - ask) / ask : -1.0;
 
-      const ctx = snap.context_json ? (JSON.parse(String(snap.context_json)) as Record<string, number>) : {};
-      const bucket = this.buildBucketKey(symbol, entryElapsed, direction, ctx.volRatio ?? 1.0);
+      const baseBucket = this.buildBucketKey(symbol, entryElapsed, direction, numCtx.volRatio ?? 1.0);
+      const bucket = ct === 'NOTOUCH' ? baseBucket : `${ct}:${baseBucket}`;
       this.updateBeta(bucket, survived, Number(snap.was_traded) ? 1.0 : 0.5);
-      this.updateLinUCB(`${symbol}:${String(snap.duration_str)}:${direction}`, ctx, realizedReturn);
+      const linucbKey =
+        ct === 'NOTOUCH'
+          ? `${symbol}:${String(snap.duration_str)}:${direction}`
+          : `${ct}:${symbol}:${String(snap.duration_str)}:${direction}`;
+      this.updateLinUCB(linucbKey, numCtx, realizedReturn);
 
       if (realizedReturn > bestEv) {
         bestEv = realizedReturn;
-        bestCell = `t=${Math.round(entryElapsed)}s ${String(snap.duration_str)} ${barrierStr} (MAE=${minDist.toFixed(3)})`;
+        bestCell = `${ct} t=${Math.round(entryElapsed)}s ${String(snap.duration_str)} ${barrierStr} (MAE=${minDist.toFixed(3)})`;
         bestSurvived = survived;
       }
     }
@@ -482,9 +588,9 @@ export class SelfLearningEngine {
       this.updateHedgeWeights(dummy, bestSurvived);
     }
 
-    const lesson = `Window ${windowId} [${symbol}] Autopsy: Evaluated ${evaluated} Last-3m matrix cells (${wins} survived, ${
+    const lesson = `Window ${windowId} [${symbol}] Autopsy: Evaluated ${evaluated} active matrix cells (${wins} won, ${
       evaluated - wins
-    } touched). Top counterfactual cell: ${bestCell || 'None'} (Return=${
+    } lost). Top counterfactual cell: ${bestCell || 'None'} (Return=${
       evaluated > 0 ? `${(bestEv * 100).toFixed(2)}%` : '0.00%'
     }).`;
 

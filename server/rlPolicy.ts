@@ -2,6 +2,21 @@ import { DATA_COLLECTOR } from './dataCollector.ts';
 import { PAYOUT_MODEL } from './shadowBroker.ts';
 import { RECON_TRACKER, getChronometerState } from './windowMatrix.ts';
 import { SYSTEM_SCOPE, currentAccount, sqliteScope, writeAccount } from './accountScope.ts';
+import {
+  accumulatorMetrics,
+  ALL_CONTRACT_TYPES,
+  anyContractEnabled,
+  type ContractToggleConfig,
+  type ContractTypeId,
+  evaluateContractProbability,
+  getEnabledContractTypes,
+  isContractTypeEnabled,
+  isDualBarrierContract,
+  loadScopedContractToggles,
+  normalizeContractToggles,
+  normalizeContractType,
+  predictContractShadowYield,
+} from './contractTypes.ts';
 
 /**
  * Way 5 — Offline/online RL timing policy.
@@ -157,9 +172,19 @@ export class RlPolicy {
     );
   }
 
-  /** Replay one closed window into the Q table (enter-vs-wait advantage). */
-  public learnFromWindow(windowId: number, symbol: string, alpha = 0.12): number {
+  /** Replay one closed window into the Q table (enter-vs-wait advantage) for enabled contracts only. */
+  public learnFromWindow(
+    windowId: number,
+    symbol: string,
+    alpha = 0.12,
+    contractTogglesOverride?: Partial<ContractToggleConfig>
+  ): number {
     this.init();
+    const cToggles = contractTogglesOverride
+      ? normalizeContractToggles(contractTogglesOverride)
+      : loadScopedContractToggles();
+    if (!anyContractEnabled(cToggles)) return 0;
+
     const rows = DATA_COLLECTOR.getTicksForWindow(windowId, symbol);
     if (rows.length < 20) return 0;
     const summary = DATA_COLLECTOR.getWindowSummary(windowId, symbol);
@@ -180,6 +205,7 @@ export class RlPolicy {
 
     const hurst = Number(summary?.hurst ?? 0.5);
     const sigma = Math.max(0.01, Number(summary?.last3m_sigma ?? 0) || 0.05);
+    const enabledContracts = getEnabledContractTypes(cToggles);
 
     let updates = 0;
     for (let entry = 0; entry <= 270; entry += 30) {
@@ -187,32 +213,135 @@ export class RlPolicy {
       if (!Number.isFinite(spot) || spot <= 0) continue;
       const stateKey = rlStateKey(volRatio, entry, hurst);
       const horizon = Math.min(DURATION_SEC, 300 - entry);
-      for (const band of BARRIER_BANDS) {
-        for (const direction of ['UPPER', 'LOWER'] as const) {
-          const level = direction === 'UPPER' ? spot * (1 + band.pct) : spot * (1 - band.pct);
-          let survived = true;
-          for (let s = entry; s <= entry + horizon; s++) {
-            const q = bySecond[s];
-            if (Number.isNaN(q)) continue;
-            if (direction === 'UPPER' ? q >= level : q <= level) {
-              survived = false;
-              break;
+
+      for (const ct of enabledContracts) {
+        if (ct === 'ACCU') {
+          for (let bi = 0; bi < 3; bi++) {
+            const g = 0.01 + bi * 0.01;
+            const acc = accumulatorMetrics({
+              symbol,
+              spot,
+              growthRate: g,
+              targetTicks: 8,
+              sigmaPerSqrtSec: sigma,
+              hurstExponent: hurst,
+            });
+            let survived = true;
+            let prevQ = spot;
+            const endSec = Math.min(300, entry + acc.durationSecEquiv);
+            for (let s = entry + 1; s <= endSec; s++) {
+              const q = bySecond[s];
+              if (Number.isNaN(q)) continue;
+              if (Math.abs(q - prevQ) > acc.knockOutBandPrice) {
+                survived = false;
+                break;
+              }
+              prevQ = q;
             }
+            const reward = survived ? acc.yieldPct / 100 : -1;
+            const actionKey = `ACCU|${BARRIER_BANDS[bi].id}|UPPER`;
+            const current = this.getState(stateKey).get(actionKey) ?? { q: 0, visits: 0 };
+            const q = current.q + alpha * (reward - current.q);
+            this.exactState(writeAccount(), stateKey).set(actionKey, { q, visits: current.visits + 1 });
+            this.save(stateKey, actionKey, Number(q.toFixed(6)), current.visits + 1);
+            updates += 1;
           }
-          const yieldPct = PAYOUT_MODEL.predictYield({
-            distance: spot * band.pct,
-            sigmaPerSqrtSec: sigma,
-            durationSec: horizon,
-          });
-          const reward = survived ? yieldPct : -1;
-          const actionKey = `${band.id}|${direction}`;
-          const current = this.getState(stateKey).get(actionKey) ?? { q: 0, visits: 0 };
-          const q = current.q + alpha * (reward - current.q);
-          this.exactState(writeAccount(), stateKey).set(actionKey, { q, visits: current.visits + 1 });
-          this.save(stateKey, actionKey, Number(q.toFixed(6)), current.visits + 1);
-          updates += 1;
+          continue;
+        }
+
+        const dirs: ('UPPER' | 'LOWER')[] =
+          ct === 'NOTOUCH' || ct === 'ONETOUCH'
+            ? ['UPPER', 'LOWER']
+            : ct === 'PUTE'
+              ? ['LOWER']
+              : ['UPPER'];
+
+        for (const band of BARRIER_BANDS) {
+          for (const direction of dirs) {
+            const pct = ct === 'CALLE' || ct === 'PUTE' ? band.pct * 0.45 : band.pct;
+            const dist = spot * pct;
+            const hi = spot + dist;
+            const lo = spot - dist;
+            const level = direction === 'UPPER' ? hi : lo;
+            let finalQ = bySecond[entry + horizon];
+            if (Number.isNaN(finalQ)) {
+              for (let s = entry + horizon; s >= entry; s--) {
+                if (!Number.isNaN(bySecond[s])) {
+                  finalQ = bySecond[s];
+                  break;
+                }
+              }
+            }
+            if (Number.isNaN(finalQ)) continue;
+
+            let won = false;
+            if (ct === 'NOTOUCH' || ct === 'ONETOUCH') {
+              let touched = false;
+              for (let s = entry; s <= entry + horizon; s++) {
+                const q = bySecond[s];
+                if (Number.isNaN(q)) continue;
+                if (direction === 'UPPER' ? q >= level : q <= level) {
+                  touched = true;
+                  break;
+                }
+              }
+              won = ct === 'NOTOUCH' ? !touched : touched;
+            } else if (ct === 'RANGE' || ct === 'UPORDOWN') {
+              let touchedAny = false;
+              for (let s = entry; s <= entry + horizon; s++) {
+                const q = bySecond[s];
+                if (Number.isNaN(q)) continue;
+                if (q >= hi || q <= lo) {
+                  touchedAny = true;
+                  break;
+                }
+              }
+              won = ct === 'RANGE' ? !touchedAny : touchedAny;
+            } else if (ct === 'EXPIRYRANGE') {
+              won = finalQ > lo && finalQ < hi;
+            } else if (ct === 'EXPIRYMISS') {
+              won = finalQ >= hi || finalQ <= lo;
+            } else if (ct === 'CALLE') {
+              won = finalQ > level;
+            } else if (ct === 'PUTE') {
+              won = finalQ < level;
+            }
+
+            const yieldPct =
+              ct === 'NOTOUCH'
+                ? PAYOUT_MODEL.predictYield({
+                    distance: dist,
+                    sigmaPerSqrtSec: sigma,
+                    durationSec: horizon,
+                  })
+                : predictContractShadowYield({
+                    contractType: ct,
+                    winProb: evaluateContractProbability({
+                      contractType: ct,
+                      symbol,
+                      spot,
+                      barrier: `${direction === 'UPPER' ? '+' : '-'}${dist.toFixed(4)}`,
+                      barrier2: isDualBarrierContract(ct) ? `-${dist.toFixed(4)}` : undefined,
+                      durationSec: horizon,
+                      driftPerSec: 0,
+                      sigmaPerSqrtSec: sigma,
+                      hurstExponent: hurst,
+                    }).winProb,
+                    distance: dist,
+                    sigmaPerSqrtSec: sigma,
+                    durationSec: horizon,
+                  });
+            const reward = won ? yieldPct : -1;
+            const actionKey = ct === 'NOTOUCH' ? `${band.id}|${direction}` : `${ct}|${band.id}|${direction}`;
+            const current = this.getState(stateKey).get(actionKey) ?? { q: 0, visits: 0 };
+            const q = current.q + alpha * (reward - current.q);
+            this.exactState(writeAccount(), stateKey).set(actionKey, { q, visits: current.visits + 1 });
+            this.save(stateKey, actionKey, Number(q.toFixed(6)), current.visits + 1);
+            updates += 1;
+          }
         }
       }
+
       // Skip/wait baseline
       const wait = this.getState(stateKey).get('WAIT') ?? { q: 0, visits: 0 };
       this.exactState(writeAccount(), stateKey).set('WAIT', { q: 0, visits: wait.visits + 1 });
@@ -221,9 +350,12 @@ export class RlPolicy {
     return updates;
   }
 
-  /** Best learned action for the live state, with its advantage over waiting. */
-  public getAdvantage(symbol: string): RlAdvantage {
+  /** Best learned action for the live state across enabled contract types, with its advantage over waiting. */
+  public getAdvantage(symbol: string, contractTogglesOverride?: Partial<ContractToggleConfig>): RlAdvantage {
     this.init();
+    const cToggles = contractTogglesOverride
+      ? normalizeContractToggles(contractTogglesOverride)
+      : loadScopedContractToggles();
     const chrono = getChronometerState();
     const recon = RECON_TRACKER.summarize(symbol, chrono.windowId);
     const stateKey = rlStateKey(recon.volRatio || 1, chrono.elapsedSec, recon.hurstExponent);
@@ -233,6 +365,11 @@ export class RlPolicy {
     let samples = 0;
     for (const [action, stat] of state.entries()) {
       if (action === 'WAIT') continue;
+      const first = action.split('|')[0];
+      const actionCt = ALL_CONTRACT_TYPES.includes(first as ContractTypeId)
+        ? normalizeContractType(first)
+        : 'NOTOUCH';
+      if (!isContractTypeEnabled(actionCt, cToggles)) continue;
       samples += stat.visits;
       if (stat.q > bestQ) {
         bestQ = stat.q;

@@ -5,6 +5,11 @@ import {
   getDerivSubmarketProfile,
   type DerivSubmarketClass,
 } from './derivStrategies.ts';
+import {
+  evaluateContractProbability,
+  normalizeContractType,
+  type ContractTypeId,
+} from './contractTypes.ts';
 
 export type WindowPhase =
   | 'RECON_MIN_0_2'
@@ -86,6 +91,9 @@ export interface MatrixCellEvaluation {
   elapsedSec: number;
   phase: WindowPhase;
   symbol: string;
+  contractType?: ContractTypeId;
+  barrier2?: string;
+  growthRate?: number;
   durationVal: number;
   durationUnit: string;
   durationSecEquiv: number;
@@ -692,7 +700,10 @@ export function evaluateMatrixCell(params: {
   chrono: ChronometerState;
   recon: ReconSummary;
   symbol: string;
+  contractType?: ContractTypeId | string;
   barrier: string;
+  barrier2?: string;
+  growthRate?: number;
   durationVal: number;
   durationUnit: string;
   spot: number;
@@ -701,15 +712,25 @@ export function evaluateMatrixCell(params: {
   posteriorProb?: number;
   kellyMultiplier?: number;
 }): MatrixCellEvaluation {
-  const { chrono, recon, symbol, barrier, durationVal, durationUnit, spot, askPrice, payout, posteriorProb, kellyMultiplier = 1 } = params;
-  const direction: 'UPPER' | 'LOWER' = barrier.startsWith('+') ? 'UPPER' : 'LOWER';
+  const {
+    chrono,
+    recon,
+    symbol,
+    barrier,
+    barrier2,
+    growthRate,
+    durationVal,
+    durationUnit,
+    spot,
+    askPrice,
+    payout,
+    posteriorProb,
+    kellyMultiplier = 1,
+  } = params;
+  const contractType = normalizeContractType(params.contractType ?? 'NOTOUCH');
   const durSec = durationToSeconds(durationVal, durationUnit);
-  const distance = barrier.startsWith('+') || barrier.startsWith('-')
-    ? Math.abs(Number(barrier))
-    : Math.abs(Number(barrier) - spot);
 
   const profile = getDerivSubmarketProfile(symbol);
-  const driftAway = direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec;
   const sigma = Math.max(recon.last3mSigmaPerSqrtS, recon.reconSigmaPerSqrtS * 0.75, 0.02);
   const micro =
     recon.equilibriumPrice !== undefined
@@ -722,25 +743,76 @@ export function evaluateMatrixCell(params: {
         }
       : undefined;
 
-  const { adjustedProb: fptProb, jumpPenalty, ouBonus } = adjustedSurvivalProb({
-    symbol,
-    direction,
-    spot,
-    barrierDistance: distance,
-    driftAwayPerSec: driftAway,
-    sigmaPerSqrtSec: sigma,
-    durationSec: durSec,
-    hurstExponent: recon.hurstExponent,
-    micro,
-  });
+  let direction: 'UPPER' | 'LOWER' = barrier.startsWith('+') ? 'UPPER' : 'LOWER';
+  let distance =
+    barrier.startsWith('+') || barrier.startsWith('-')
+      ? Math.abs(Number(barrier))
+      : Math.abs(Number(barrier) - spot);
+  let fptProb: number;
+  let jumpPenalty: number;
+  let ouBonus: number;
+  let driftAway = direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec;
 
-  const iv = computeImpliedVolEdge({
-    barrierDistance: distance,
-    realizedSigmaPerSqrtS: sigma,
-    durationSec: durSec,
-    askPrice,
-    payout,
-  });
+  if (contractType === 'NOTOUCH') {
+    const res = adjustedSurvivalProb({
+      symbol,
+      direction,
+      spot,
+      barrierDistance: distance,
+      driftAwayPerSec: driftAway,
+      sigmaPerSqrtSec: sigma,
+      durationSec: durSec,
+      hurstExponent: recon.hurstExponent,
+      micro,
+    });
+    fptProb = res.adjustedProb;
+    jumpPenalty = res.jumpPenalty;
+    ouBonus = res.ouBonus;
+  } else {
+    const evalRes = evaluateContractProbability({
+      contractType,
+      symbol,
+      spot,
+      barrier,
+      barrier2,
+      durationSec: durSec,
+      driftPerSec: recon.driftPerSec,
+      sigmaPerSqrtSec: sigma,
+      hurstExponent: recon.hurstExponent,
+      micro,
+      growthRate,
+    });
+    fptProb = evalRes.winProb;
+    direction = evalRes.direction;
+    distance = evalRes.barrierDistance;
+    jumpPenalty = evalRes.jumpPenalty;
+    ouBonus = evalRes.ouBonus;
+    driftAway =
+      contractType === 'ONETOUCH' || contractType === 'CALLE' || contractType === 'PUTE'
+        ? contractType === 'ONETOUCH'
+          ? -(direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec)
+          : contractType === 'CALLE'
+            ? recon.driftPerSec
+            : -recon.driftPerSec
+        : 0;
+  }
+
+  const iv =
+    contractType === 'NOTOUCH'
+      ? computeImpliedVolEdge({
+          barrierDistance: distance,
+          realizedSigmaPerSqrtS: sigma,
+          durationSec: durSec,
+          askPrice,
+          payout,
+        })
+      : {
+          impliedSigma: Number(sigma.toFixed(6)),
+          realizedSigma: Number(sigma.toFixed(6)),
+          ivRatio: 1.0,
+          ivEdge: 0,
+          mispricedPositive: false,
+        };
 
   const postProb = posteriorProb ?? fptProb;
   const blended = Number((0.55 * fptProb + 0.45 * postProb).toFixed(6));
@@ -753,27 +825,59 @@ export function evaluateMatrixCell(params: {
   const kelly = Math.max(0, Math.min(MAX_KELLY_FRACTION, rawKelly * 0.25 * Math.max(0.1, Math.min(1, kellyMultiplier))));
 
   let archetypeTag = 'STRUCTURAL_RANGE_SHIELD';
-  if (direction === 'UPPER' && recon.sweptHighExhaustion) archetypeTag = 'POST_SWEEP_EXHAUSTION';
-  else if (direction === 'LOWER' && recon.sweptLowExhaustion) archetypeTag = 'POST_SWEEP_EXHAUSTION';
-  else if (iv.mispricedPositive && (recon.efficiencyRatio ?? 0) < 0.35) archetypeTag = 'IV_OVERPRICED_ARB';
-  else if (recon.hurstExponent < 0.45 && ouBonus > 0) archetypeTag = 'OU_MEAN_REVERSION_SHIELD';
-  else if (recon.volRatio < 0.85 && chrono.elapsedSec >= 240 && durSec <= 300) archetypeTag = 'THETA_CRUSH';
-  else if (durSec >= 7200) archetypeTag = 'MULTI_WINDOW_4H_EXTENDED';
-  else if (durSec >= 2400) archetypeTag = 'MULTI_WINDOW_1H_SWING';
-  else if (durSec >= 1200) archetypeTag = 'MULTI_WINDOW_30M_RANGE';
-  else if (durSec >= 600) archetypeTag = 'MULTI_WINDOW_15M_TREND';
-  else if (driftAway > 0) archetypeTag = 'UNILATERAL_DRIFT_AWAY';
-  else if (chrono.full5mEnabled && chrono.elapsedSec < 120) archetypeTag = 'FULL_5M_EARLY_ENTRY';
+  if (contractType === 'NOTOUCH') {
+    if (direction === 'UPPER' && recon.sweptHighExhaustion) archetypeTag = 'POST_SWEEP_EXHAUSTION';
+    else if (direction === 'LOWER' && recon.sweptLowExhaustion) archetypeTag = 'POST_SWEEP_EXHAUSTION';
+    else if (iv.mispricedPositive && (recon.efficiencyRatio ?? 0) < 0.35) archetypeTag = 'IV_OVERPRICED_ARB';
+    else if (recon.hurstExponent < 0.45 && ouBonus > 0) archetypeTag = 'OU_MEAN_REVERSION_SHIELD';
+    else if (recon.volRatio < 0.85 && chrono.elapsedSec >= 240 && durSec <= 300) archetypeTag = 'THETA_CRUSH';
+    else if (durSec >= 7200) archetypeTag = 'MULTI_WINDOW_4H_EXTENDED';
+    else if (durSec >= 2400) archetypeTag = 'MULTI_WINDOW_1H_SWING';
+    else if (durSec >= 1200) archetypeTag = 'MULTI_WINDOW_30M_RANGE';
+    else if (durSec >= 600) archetypeTag = 'MULTI_WINDOW_15M_TREND';
+    else if (driftAway > 0) archetypeTag = 'UNILATERAL_DRIFT_AWAY';
+    else if (chrono.full5mEnabled && chrono.elapsedSec < 120) archetypeTag = 'FULL_5M_EARLY_ENTRY';
+  } else if (contractType === 'ONETOUCH') {
+    archetypeTag = (recon.efficiencyRatio ?? 0) >= 0.48 ? 'BREAKOUT_ONETOUCH_IMPULSE' : 'ONETOUCH_MOMENTUM_STRIKE';
+  } else if (contractType === 'RANGE') {
+    archetypeTag = recon.hurstExponent < 0.46 ? 'OU_TUNNEL_RANGE_SHIELD' : 'DUAL_BARRIER_COIL_RANGE';
+  } else if (contractType === 'UPORDOWN') {
+    archetypeTag = 'EXPANSION_UPORDOWN_BREAKOUT';
+  } else if (contractType === 'EXPIRYRANGE') {
+    archetypeTag = 'EXPIRY_EQUILIBRIUM_CORRIDOR';
+  } else if (contractType === 'EXPIRYMISS') {
+    archetypeTag = 'EXPIRY_TREND_ESCAPE';
+  } else if (contractType === 'CALLE' || contractType === 'PUTE') {
+    archetypeTag = driftAway > 0 ? 'DIRECTIONAL_TREND_CONVERGENCE' : 'OFFSET_DIRECTIONAL_VALUE';
+  } else if (contractType === 'ACCU') {
+    archetypeTag = `ACCU_COMPOUND_${Math.round((growthRate ?? 0.02) * 100)}PCT`;
+  }
 
   const ivBonus = iv.mispricedPositive ? Math.min(8, iv.ivEdge * 12) : 0;
-  const erPenalty = (recon.efficiencyRatio ?? 0) > 0.5 && driftAway < 0 ? (recon.efficiencyRatio! - 0.5) * 18 : 0;
-  const score = evPerDollar * 100 + (blended - breakEven) * 50 + (1 - recon.volRatio) * 5 + ivBonus - erPenalty;
+  const er = recon.efficiencyRatio ?? 0;
+  let erAdj = 0;
+  let volAdj = (1 - recon.volRatio) * 5;
+  if (contractType === 'NOTOUCH') {
+    erAdj = er > 0.5 && driftAway < 0 ? -(er - 0.5) * 18 : 0;
+  } else if (contractType === 'ONETOUCH' || contractType === 'UPORDOWN' || contractType === 'EXPIRYMISS') {
+    erAdj = er >= 0.4 ? (er - 0.35) * 14 : -4;
+    volAdj = (recon.volRatio - 0.9) * 6;
+  } else if (contractType === 'RANGE' || contractType === 'EXPIRYRANGE' || contractType === 'ACCU') {
+    erAdj = er > 0.45 ? -(er - 0.45) * 16 : 3;
+    volAdj = (1.05 - recon.volRatio) * 8 - (recon.jumpRatio ?? 0) * 10;
+  } else {
+    erAdj = driftAway > 0 ? er * 8 : -er * 10;
+  }
+  const score = evPerDollar * 100 + (blended - breakEven) * 50 + volAdj + ivBonus + erAdj;
 
   return {
     windowId: chrono.windowId,
     elapsedSec: chrono.elapsedSec,
     phase: chrono.phase,
     symbol,
+    contractType,
+    barrier2,
+    growthRate,
     durationVal,
     durationUnit,
     durationSecEquiv: durSec,

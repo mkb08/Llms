@@ -46,6 +46,9 @@ export interface TradeContext {
   patternScore?: number;
   digitEdge?: number;
   researchPrior?: number;
+  contractType?: string;
+  barrier2?: string | null;
+  growthRate?: number | null;
   agent?: AgentDecisionRecord;
   /** Per-agent survival probabilities recorded at decision time (Hedge learning). */
   agentVotes?: Record<number, number>;

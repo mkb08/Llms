@@ -67,7 +67,10 @@ export interface NotouchContractSpec {
 export interface ProposalQuote {
   proposalId: string;
   symbol: string;
+  contractType?: ContractTypeId;
   barrier: string;
+  barrier2?: string;
+  growthRate?: number;
   duration: number;
   durationUnit: string;
   askPrice: number;
@@ -142,6 +145,35 @@ export const DEFAULT_WINDOW_TOGGLES: WindowToggleConfig = {
   allow4hWindow: false,
 };
 
+export type ContractTypeId =
+  | 'NOTOUCH'
+  | 'ONETOUCH'
+  | 'RANGE'
+  | 'UPORDOWN'
+  | 'EXPIRYRANGE'
+  | 'EXPIRYMISS'
+  | 'CALLE'
+  | 'PUTE'
+  | 'ACCU';
+
+export interface ContractToggleConfig {
+  allowNotouch: boolean;
+  allowOnetouch: boolean;
+  allowRangeDual: boolean;
+  allowExpiryDual: boolean;
+  allowCallPut: boolean;
+  allowAccu: boolean;
+}
+
+export const DEFAULT_CONTRACT_TOGGLES: ContractToggleConfig = {
+  allowNotouch: true,
+  allowOnetouch: false,
+  allowRangeDual: false,
+  allowExpiryDual: false,
+  allowCallPut: false,
+  allowAccu: false,
+};
+
 export interface ChronometerState {
   windowId: number;
   nowTs: number;
@@ -188,10 +220,13 @@ export interface MatrixCellEvaluation {
   elapsedSec: number;
   phase: string;
   symbol: string;
+  contractType?: ContractTypeId;
   durationVal: number;
   durationUnit: string;
   durationSecEquiv: number;
   barrier: string;
+  barrier2?: string;
+  growthRate?: number;
   direction: 'UPPER' | 'LOWER';
   barrierDistance: number;
   spot: number;
@@ -266,6 +301,7 @@ export interface MarketCandidateRank {
   symbol: string;
   tickCount: number;
   volRatio: number;
+  bestContractType?: ContractTypeId;
   bestBarrier: string;
   bestDuration: string;
   bestEvPct: number;
@@ -335,6 +371,12 @@ export interface WarRoomStateSnapshot {
     allow30mWindow?: boolean;
     allow1hWindow?: boolean;
     allow4hWindow?: boolean;
+    allowNotouch?: boolean;
+    allowOnetouch?: boolean;
+    allowRangeDual?: boolean;
+    allowExpiryDual?: boolean;
+    allowCallPut?: boolean;
+    allowAccu?: boolean;
   };
   strictSettings?: {
     stake: number;
@@ -345,6 +387,12 @@ export interface WarRoomStateSnapshot {
     allow30mWindow?: boolean;
     allow1hWindow?: boolean;
     allow4hWindow?: boolean;
+    allowNotouch?: boolean;
+    allowOnetouch?: boolean;
+    allowRangeDual?: boolean;
+    allowExpiryDual?: boolean;
+    allowCallPut?: boolean;
+    allowAccu?: boolean;
     savedAt: number | null;
   };
   chrono: ChronometerState;
