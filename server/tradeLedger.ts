@@ -261,9 +261,17 @@ export class TradeLedger {
     `);
   }
 
-  private mirrorTrade(row: Record<string, unknown>): void {
+  private mirrorTrade(row: Record<string, unknown>, ignoreConflicts = false): void {
     const cols = Object.keys(row);
     const placeholders = cols.map((_, i) => `$${i + 1}`).join(', ');
+    if (ignoreConflicts || (row.contract_id !== null && row.contract_id !== undefined)) {
+      DATA_COLLECTOR.mirrorWrite(
+        `INSERT INTO trades (${cols.join(', ')}) VALUES (${placeholders})
+         ON CONFLICT DO NOTHING`,
+        cols.map((c) => row[c])
+      );
+      return;
+    }
     const updates = cols
       .filter((c) => c !== 'id')
       .map((c) => `${c} = $${cols.indexOf(c) + 1}`)
@@ -355,12 +363,31 @@ export class TradeLedger {
   /** Attach the actual Deriv/virtual contract id to a decision row. */
   public attachContract(id: string, contractId: string): void {
     this.init();
+    const target = this.db.prepare('SELECT account, mode FROM trades WHERE id = ?').get(id) as
+      | { account: string; mode: string }
+      | undefined;
+    if (target) {
+      const collision = this.db
+        .prepare('SELECT id FROM trades WHERE account = ? AND mode = ? AND contract_id = ? AND id != ? LIMIT 1')
+        .get(target.account, target.mode, contractId, id) as { id: string } | undefined;
+      if (collision) {
+        return;
+      }
+    }
     this.db.prepare('UPDATE trades SET contract_id = ?, status = ? WHERE id = ?').run(contractId, 'open', id);
-    DATA_COLLECTOR.mirrorWrite('UPDATE trades SET contract_id = $1, status = $2 WHERE id = $3', [
-      contractId,
-      'open',
-      id,
-    ]);
+    DATA_COLLECTOR.mirrorWrite(
+      `UPDATE trades t
+       SET contract_id = $1, status = $2
+       WHERE t.id = $3
+         AND NOT EXISTS (
+           SELECT 1 FROM trades existing
+           WHERE existing.account = t.account
+             AND existing.mode = t.mode
+             AND existing.contract_id = $1
+             AND existing.id <> t.id
+         )`,
+      [contractId, 'open', id]
+    );
     this.logEvent(id, 'BOUGHT', { contractId });
   }
 
@@ -505,7 +532,7 @@ export class TradeLedger {
       // Already saved (and therefore already learned or queued): nothing new.
       return null;
     }
-    this.mirrorTrade(row);
+    this.mirrorTrade(row, true);
     this.logEvent(id, 'EXTERNAL_SETTLEMENT', { contractId: input.contractId, account, source: input.source });
     return this.getById(id);
   }
@@ -549,7 +576,19 @@ export class TradeLedger {
         const legacyRow = legacy.get(SYSTEM_SCOPE, row.mode, row.contractId) as { id: string } | undefined;
         if (legacyRow) {
           this.db.prepare('UPDATE trades SET account = ? WHERE id = ?').run(account, legacyRow.id);
-          DATA_COLLECTOR.mirrorWrite('UPDATE trades SET account = $1 WHERE id = $2', [account, legacyRow.id]);
+          DATA_COLLECTOR.mirrorWrite(
+            `UPDATE trades t
+             SET account = $1
+             WHERE t.id = $2
+               AND NOT EXISTS (
+                 SELECT 1 FROM trades existing
+                 WHERE existing.account = $1
+                   AND existing.mode = t.mode
+                   AND existing.contract_id = t.contract_id
+                   AND existing.id <> t.id
+               )`,
+            [account, legacyRow.id]
+          );
           this.logEvent(legacyRow.id, 'CLAIMED', { account, source: 'deriv-profit-table' });
           claimed += 1;
           continue;

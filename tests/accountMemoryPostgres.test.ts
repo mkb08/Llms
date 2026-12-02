@@ -209,6 +209,55 @@ describe('cloud round trip', () => {
     assert.ok(Math.abs(byAccount[DEMO] - demoLocal.beta) < 1e-3);
     setStickyAccount(null);
   });
+
+  it('never violates idx_trades_contract when Postgres already holds (account, mode, contract_id)', async () => {
+    const errors: string[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args.map((a) => String(a)).join(' '));
+      origError(...args);
+    };
+    try {
+      // Wipe ONLY local SQLite trades while leaving c_pg_demo_1 in Postgres
+      DATA_COLLECTOR.getDb().exec(`DELETE FROM trades WHERE account = '${DEMO}' AND contract_id = 'c_pg_demo_1'`);
+
+      runWithAccount(DEMO, () => {
+        // Re-importing or settling c_pg_demo_1 generates a fresh ledger id locally,
+        // which previously crashed Neon mirror writes on idx_trades_contract.
+        TRADE_LEDGER.insertExternalSettlement({
+          mode: 'shadow',
+          account: DEMO,
+          contractId: 'c_pg_demo_1',
+          symbol: 'R_100',
+          buyPrice: 10,
+          sellPrice: 14,
+          profit: 4,
+          source: 'dup-test',
+        });
+
+        // Similarly, attaching c_pg_demo_1 to a new decision row must stay conflict-free in Postgres.
+        const decId = TRADE_LEDGER.recordDecision({
+          mode: 'shadow',
+          account: DEMO,
+          symbol: 'R_100',
+          stake: 10,
+        });
+        DATA_COLLECTOR.getDb().exec(`DELETE FROM trades WHERE account = '${DEMO}' AND contract_id = 'c_pg_demo_1'`);
+        TRADE_LEDGER.attachContract(decId, 'c_pg_demo_1');
+      });
+
+      await settle();
+      await settle();
+
+      assert.equal(
+        errors.some((e) => e.includes('idx_trades_contract') || e.includes('Neon Mirror Write Error')),
+        false,
+        `Unexpected Neon mirror error: ${errors.join(' | ')}`
+      );
+    } finally {
+      console.error = origError;
+    }
+  });
 });
 
 process.on('exit', () => {
