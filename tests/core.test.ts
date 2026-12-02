@@ -334,19 +334,25 @@ describe('trade ledger', () => {
 
 describe('matrix lab', () => {
   it('replays a window into arm statistics', () => {
+    const prevPolicy = getMarketPolicy();
     const windowId = 900000;
     const symbol = 'LAB_TEST';
-    let price = 100;
-    for (let sec = 0; sec <= 300; sec += 2) {
-      price += Math.sin(sec / 7) * 0.04;
-      DATA_COLLECTOR.recordTick(windowId, symbol, windowId + sec, Number(price.toFixed(4)), sec);
+    try {
+      saveMarketPolicy({ autoTradeMarkets: [symbol], learnAllMarkets: false });
+      let price = 100;
+      for (let sec = 0; sec <= 300; sec += 2) {
+        price += Math.sin(sec / 7) * 0.04;
+        DATA_COLLECTOR.recordTick(windowId, symbol, windowId + sec, Number(price.toFixed(4)), sec);
+      }
+      DATA_COLLECTOR.flushBuffers();
+      const arms = MATRIX_LAB.evaluateWindow(windowId, symbol, true);
+      assert.ok(arms > 0, 'dense replay must evaluate arms');
+      const stats = MATRIX_LAB.getArmStats(symbol, 5);
+      assert.ok(stats.length > 0);
+      assert.ok(stats[0].cfTrials > 0);
+    } finally {
+      saveMarketPolicy(prevPolicy);
     }
-    DATA_COLLECTOR.flushBuffers();
-    const arms = MATRIX_LAB.evaluateWindow(windowId, symbol, true);
-    assert.ok(arms > 0, 'dense replay must evaluate arms');
-    const stats = MATRIX_LAB.getArmStats(symbol, 5);
-    assert.ok(stats.length > 0);
-    assert.ok(stats[0].cfTrials > 0);
   });
 });
 
@@ -365,11 +371,17 @@ describe('pattern lab statistics', () => {
 
 describe('post-trade learning pipeline', () => {
   it('learns from a closed trade exactly once and records a lesson', () => {
-    const trade = sampleClosedTrade({ id: 'tr_pipeline_test', contract_id: 'c_pipeline_test' });
-    const before = LEARNING_ORCHESTRATOR.getStats().tradesLearned;
-    LEARNING_ORCHESTRATOR.onTradeClosed(trade);
-    const after = LEARNING_ORCHESTRATOR.getStats().tradesLearned;
-    assert.ok(after >= before + 1);
+    const prevPolicy = getMarketPolicy();
+    try {
+      const trade = sampleClosedTrade({ id: 'tr_pipeline_test', contract_id: 'c_pipeline_test' });
+      saveMarketPolicy({ autoTradeMarkets: [trade.symbol], learnAllMarkets: false });
+      const before = LEARNING_ORCHESTRATOR.getStats().tradesLearned;
+      LEARNING_ORCHESTRATOR.onTradeClosed(trade);
+      const after = LEARNING_ORCHESTRATOR.getStats().tradesLearned;
+      assert.ok(after >= before + 1);
+    } finally {
+      saveMarketPolicy(prevPolicy);
+    }
   });
 });
 
@@ -418,6 +430,40 @@ describe('strict market policy and scoped rankings', () => {
     } finally {
       for (const id of ids) db.prepare('DELETE FROM trades WHERE id = ?').run(id);
       saveMarketPolicy(original);
+    }
+  });
+
+  it('keeps learnAllMarkets OFF automatically until explicitly turned ON (including legacy saved rows)', () => {
+    const db = DATA_COLLECTOR.getDb();
+    const original = getMarketPolicy();
+    try {
+      // Fresh DB without market_policy row defaults to OFF
+      db.prepare("DELETE FROM system_settings WHERE setting_key = 'market_policy'").run();
+      assert.deepEqual(getMarketPolicy(), { autoTradeMarkets: [], learnAllMarkets: false });
+
+      // Saving only autoTradeMarkets keeps learnAllMarkets OFF
+      const afterMarkets = saveMarketPolicy({ autoTradeMarkets: ['R_100'] });
+      assert.equal(afterMarkets.learnAllMarkets, false);
+      assert.equal(getMarketPolicy().learnAllMarkets, false);
+
+      // Legacy row that had learnAllMarkets: true without explicit user flag stays OFF
+      DATA_COLLECTOR.saveSystemSetting('market_policy', { autoTradeMarkets: ['R_100'], learnAllMarkets: true });
+      assert.equal(getMarketPolicy().learnAllMarkets, false);
+
+      // Explicitly turning it ON persists and stays ON across subsequent market edits until turned OFF
+      const enabled = saveMarketPolicy({ learnAllMarkets: true });
+      assert.equal(enabled.learnAllMarkets, true);
+      assert.equal(getMarketPolicy().learnAllMarkets, true);
+      assert.equal(saveMarketPolicy({ autoTradeMarkets: ['R_100', 'R_75'] }).learnAllMarkets, true);
+
+      // Turning it back OFF persists OFF
+      assert.equal(saveMarketPolicy({ learnAllMarkets: false }).learnAllMarkets, false);
+      assert.equal(getMarketPolicy().learnAllMarkets, false);
+    } finally {
+      db.prepare("DELETE FROM system_settings WHERE setting_key = 'market_policy'").run();
+      if (original.autoTradeMarkets.length > 0 || original.learnAllMarkets) {
+        saveMarketPolicy(original);
+      }
     }
   });
 

@@ -99,6 +99,7 @@ const { PAPER_BROKER } = await import('../server/shadowBroker.ts');
 const { LESSON_STORE } = await import('../server/lessonStore.ts');
 const { STRATEGY_DISCOVERY } = await import('../server/strategyDiscovery.ts');
 const { LEARNING_ORCHESTRATOR } = await import('../server/learningOrchestrator.ts');
+const { getMarketPolicy, saveMarketPolicy } = await import('../server/marketPolicy.ts');
 const {
   SYSTEM_SCOPE,
   currentAccount,
@@ -251,43 +252,49 @@ describe('activation', () => {
 describe('learning pipeline per scope', () => {
   it('learns an account trade into that account\'s memory exactly once', () => {
     const bucket = 'R_75:MID:LOWER:EXPANDING';
-    const learned = runWithAccount(DEMO, () => {
-      const id = TRADE_LEDGER.recordDecision({
-        mode: 'shadow',
-        contractId: `c_acct_${Date.now()}`,
-        symbol: 'R_75',
-        direction: 'LOWER',
-        durationSec: 120,
-        stake: 10,
-        breakEven: 0.7,
-        context: { volRatio: 1.5, entryElapsedSec: 200 },
+    const prevDemoPolicy = runWithAccount(DEMO, () => getMarketPolicy());
+    runWithAccount(DEMO, () => saveMarketPolicy({ autoTradeMarkets: ['R_75'], learnAllMarkets: false }));
+    try {
+      const learned = runWithAccount(DEMO, () => {
+        const id = TRADE_LEDGER.recordDecision({
+          mode: 'shadow',
+          contractId: `c_acct_${Date.now()}`,
+          symbol: 'R_75',
+          direction: 'LOWER',
+          durationSec: 120,
+          stake: 10,
+          breakEven: 0.7,
+          context: { volRatio: 1.5, entryElapsedSec: 200 },
+        });
+        TRADE_LEDGER.attachContract(id, TRADE_LEDGER.getById(id)!.contract_id as string);
+        const closed = TRADE_LEDGER.close({
+          mode: 'shadow',
+          contractId: TRADE_LEDGER.getById(id)!.contract_id as string,
+          buyPrice: 10,
+          sellPrice: 14.8,
+          profit: 4.8,
+          source: 'test',
+        })!;
+        // Reported from a *different* scope on purpose: the row's own account decides.
+        runWithAccount(REAL, () => LEARNING_ORCHESTRATOR.onTradeClosed(closed));
+        return TRADE_LEDGER.getById(id)!;
       });
-      TRADE_LEDGER.attachContract(id, TRADE_LEDGER.getById(id)!.contract_id as string);
-      const closed = TRADE_LEDGER.close({
-        mode: 'shadow',
-        contractId: TRADE_LEDGER.getById(id)!.contract_id as string,
-        buyPrice: 10,
-        sellPrice: 14.8,
-        profit: 4.8,
-        source: 'test',
-      })!;
-      // Reported from a *different* scope on purpose: the row's own account decides.
-      runWithAccount(REAL, () => LEARNING_ORCHESTRATOR.onTradeClosed(closed));
-      return TRADE_LEDGER.getById(id)!;
-    });
-    assert.equal(learned.account, DEMO);
-    assert.equal(learned.learned_at !== null, true, 'marked learned');
-    assert.equal(runWithAccount(DEMO, () => LEARNING_ENGINE.getPosterior(bucket).samples), 1);
-    assert.equal(runWithAccount(REAL, () => LEARNING_ENGINE.getPosterior(bucket).samples), 0);
-    assert.equal(
-      runWithAccount(DEMO, () => TRADE_LEDGER.getUnlearnedClosed(100)).some((t) => t.id === learned.id),
-      false,
-      'the drain never re-learns a consumed trade'
-    );
-    const agentRow = DATA_COLLECTOR.getDb()
-      .prepare("SELECT account FROM system_settings WHERE setting_key = 'learning_agent_model' ORDER BY account")
-      .all() as { account: string }[];
-    assert.ok(agentRow.some((r) => r.account === DEMO), 'the agent model was updated in the account scope');
+      assert.equal(learned.account, DEMO);
+      assert.equal(learned.learned_at !== null, true, 'marked learned');
+      assert.equal(runWithAccount(DEMO, () => LEARNING_ENGINE.getPosterior(bucket).samples), 1);
+      assert.equal(runWithAccount(REAL, () => LEARNING_ENGINE.getPosterior(bucket).samples), 0);
+      assert.equal(
+        runWithAccount(DEMO, () => TRADE_LEDGER.getUnlearnedClosed(100)).some((t) => t.id === learned.id),
+        false,
+        'the drain never re-learns a consumed trade'
+      );
+      const agentRow = DATA_COLLECTOR.getDb()
+        .prepare("SELECT account FROM system_settings WHERE setting_key = 'learning_agent_model' ORDER BY account")
+        .all() as { account: string }[];
+      assert.ok(agentRow.some((r) => r.account === DEMO), 'the agent model was updated in the account scope');
+    } finally {
+      runWithAccount(DEMO, () => saveMarketPolicy(prevDemoPolicy));
+    }
   });
 
   it('keeps LinUCB arms durable per account across a reload', () => {
@@ -344,12 +351,18 @@ describe('Deriv history backfill', () => {
     };
     assert.equal(row.account, REAL);
     assert.equal(TRADE_LEDGER.importExternalHistory([mk(3, 2.5)], REAL).claimed, 0, 'claimed once');
-    runWithAccount(REAL, () => {
-      const stats = TRADE_LEDGER.getStats();
-      assert.ok(stats.live >= 2);
-      // Both imported contracts plus the claimed legacy one are queued for this account's learning.
-      assert.equal(TRADE_LEDGER.getUnlearnedClosed(50).filter((t) => String(t.contract_id ?? '').startsWith('bf_')).length, 3);
-    });
+    const prevRealPolicy = runWithAccount(REAL, () => getMarketPolicy());
+    runWithAccount(REAL, () => saveMarketPolicy({ autoTradeMarkets: ['R_100'], learnAllMarkets: false }));
+    try {
+      runWithAccount(REAL, () => {
+        const stats = TRADE_LEDGER.getStats();
+        assert.ok(stats.live >= 2);
+        // Both imported contracts plus the claimed legacy one are queued for this account's learning.
+        assert.equal(TRADE_LEDGER.getUnlearnedClosed(50).filter((t) => String(t.contract_id ?? '').startsWith('bf_')).length, 3);
+      });
+    } finally {
+      runWithAccount(REAL, () => saveMarketPolicy(prevRealPolicy));
+    }
     runWithAccount(DEMO, () => {
       assert.equal(TRADE_LEDGER.getRecent(500).some((t) => String(t.contract_id ?? '').startsWith('bf_')), false, "demo never sees real's contracts");
     });

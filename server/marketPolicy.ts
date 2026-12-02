@@ -2,14 +2,43 @@ import { DATA_COLLECTOR } from './dataCollector.ts';
 import { sqliteScope } from './accountScope.ts';
 
 const KEY = 'market_policy';
-const DEFAULT = { autoTradeMarkets: [] as string[], learnAllMarkets: true };
 
-export function getMarketPolicy() {
-  return DATA_COLLECTOR.loadSystemSetting<typeof DEFAULT>(KEY) ?? DEFAULT;
+type StoredMarketPolicy = {
+  autoTradeMarkets?: unknown;
+  learnAllMarkets?: unknown;
+  learnAllMarketsExplicit?: unknown;
+};
+
+function readStoredMarketPolicy(): {
+  autoTradeMarkets: string[];
+  learnAllMarkets: boolean;
+  learnAllMarketsExplicit: boolean;
+} {
+  const saved = DATA_COLLECTOR.loadSystemSetting<StoredMarketPolicy>(KEY);
+  const autoTradeMarkets = Array.isArray(saved?.autoTradeMarkets)
+    ? saved.autoTradeMarkets.filter((m): m is string => typeof m === 'string')
+    : [];
+  const explicit = saved?.learnAllMarketsExplicit === true;
+  const learnAllMarkets = explicit && saved?.learnAllMarkets === true;
+  return {
+    autoTradeMarkets,
+    learnAllMarkets,
+    learnAllMarketsExplicit: explicit,
+  };
+}
+
+export function getMarketPolicy(): { autoTradeMarkets: string[]; learnAllMarkets: boolean } {
+  const { autoTradeMarkets, learnAllMarkets } = readStoredMarketPolicy();
+  return { autoTradeMarkets, learnAllMarkets };
 }
 
 export function saveMarketPolicy(update: { autoTradeMarkets?: unknown; learnAllMarkets?: unknown }) {
-  const next = { ...getMarketPolicy() };
+  const current = readStoredMarketPolicy();
+  const next = {
+    autoTradeMarkets: [...current.autoTradeMarkets],
+    learnAllMarkets: current.learnAllMarkets,
+    learnAllMarketsExplicit: current.learnAllMarketsExplicit,
+  };
   if (update.autoTradeMarkets !== undefined) {
     const markets = update.autoTradeMarkets;
     if (!Array.isArray(markets) || markets.length > 35 || markets.some(
@@ -20,9 +49,13 @@ export function saveMarketPolicy(update: { autoTradeMarkets?: unknown; learnAllM
   if (update.learnAllMarkets !== undefined) {
     if (typeof update.learnAllMarkets !== 'boolean') throw new Error('Learn from all markets must be a boolean.');
     next.learnAllMarkets = update.learnAllMarkets;
+    next.learnAllMarketsExplicit = true;
   }
   DATA_COLLECTOR.saveSystemSetting(KEY, next);
-  return next;
+  return {
+    autoTradeMarkets: next.autoTradeMarkets,
+    learnAllMarkets: next.learnAllMarketsExplicit && next.learnAllMarkets,
+  };
 }
 
 export function canAutoTradeMarket(symbol: string, policy = getMarketPolicy()) {
