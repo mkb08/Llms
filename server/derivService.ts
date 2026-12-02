@@ -483,6 +483,23 @@ export class DerivSessionBridge {
     return snap;
   }
 
+  private dedupeTransactions(list: Record<string, unknown>[]): Record<string, unknown>[] {
+    const seen = new Set<string>();
+    const out: Record<string, unknown>[] = [];
+    for (const tx of list) {
+      const txId = tx.transaction_id;
+      const key =
+        txId !== undefined && txId !== null && String(txId).trim() !== ''
+          ? `id:${String(txId).trim()}`
+          : `fallback:${String(tx.action ?? '')}:${String(tx.contract_id ?? '')}:${String(tx.transaction_time ?? '')}:${String(tx.amount ?? '')}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(tx);
+      if (out.length >= 60) break;
+    }
+    return out;
+  }
+
   public async syncPortfolioAndHistory(force = false): Promise<void> {
     if (!this.connected || !this.activeLoginid) return;
     if (!force && Date.now() - this.lastPortfolioSyncAt < 4500) return;
@@ -564,7 +581,7 @@ export class DerivSessionBridge {
       const stmt = (stmtRes.statement as Record<string, unknown>) || {};
       const txs = Array.isArray(stmt.transactions) ? (stmt.transactions as Record<string, unknown>[]) : [];
       if (txs.length > 0) {
-        this.transactions = txs;
+        this.transactions = this.dedupeTransactions(txs);
       }
     } catch {
       // Ignore statement limitation
@@ -845,8 +862,7 @@ export class DerivSessionBridge {
       this.emit('snapshot', this.getSnapshot());
     } else if (msgType === 'transaction' && msg.transaction && typeof msg.transaction === 'object') {
       const tx = msg.transaction as Record<string, unknown>;
-      this.transactions.unshift(tx);
-      this.transactions = this.transactions.slice(0, 60);
+      this.transactions = this.dedupeTransactions([tx, ...this.transactions]);
       this.emit('transaction', tx);
       this.emit('snapshot', this.getSnapshot());
     } else if (msgType === 'proposal_open_contract' && msg.proposal_open_contract && typeof msg.proposal_open_contract === 'object') {

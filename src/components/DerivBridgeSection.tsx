@@ -768,12 +768,12 @@ export function DerivBridgeSection({
             </div>
             {snapshot.openContracts.length > 0 ? (
               <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
-                {snapshot.openContracts.map((c) => {
+                {snapshot.openContracts.map((c, idx) => {
                   const cid = Number(c.contract_id);
                   const profit = Number(c.profit ?? 0);
                   const isValidSell = Number(c.is_valid_to_sell ?? 0) === 1;
                   return (
-                    <div key={cid} className="p-4 flex items-start sm:items-center justify-between gap-4 text-xs">
+                    <div key={`open-${String(c.contract_id ?? cid)}-${idx}`} className="p-4 flex items-start sm:items-center justify-between gap-4 text-xs">
                       <div className="space-y-1 min-w-0 flex-1">
                         <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
                           #{cid} · {String(c.underlying_symbol || c.underlying || c.symbol || '')} · {String(c.contract_type || 'NOTOUCH')}
@@ -828,13 +828,13 @@ export function DerivBridgeSection({
             </div>
             {(snapshot.closedContracts?.length ?? 0) > 0 ? (
               <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
-                {(snapshot.closedContracts ?? []).map((c) => {
+                {(snapshot.closedContracts ?? []).map((c, idx) => {
                   const cid = Number(c.contract_id);
                   const buyP = Number(c.buy_price ?? 0);
                   const sellP = Number(c.sell_price ?? c.bid_price ?? 0);
                   const profit = c.profit !== undefined ? Number(c.profit) : Number((sellP - buyP).toFixed(2));
                   return (
-                    <div key={cid} className="p-4 flex items-center justify-between gap-4 text-xs">
+                    <div key={`closed-${String(c.contract_id ?? cid)}-${idx}`} className="p-4 flex items-center justify-between gap-4 text-xs">
                       <div className="space-y-1 min-w-0">
                         <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
                           #{cid} · {String(c.underlying_symbol || c.shortcode || 'NOTOUCH')}
@@ -876,7 +876,10 @@ export function DerivBridgeSection({
                 {snapshot.transactions.slice(0, 15).map((tx, idx) => {
                   const amount = Number(tx.amount ?? 0);
                   return (
-                    <div key={`${String(tx.transaction_id ?? idx)}`} className="p-3.5 flex items-center justify-between gap-4 text-xs">
+                    <div
+                      key={`tx-${String(tx.transaction_id ?? tx.contract_id ?? 'row')}-${String(tx.action ?? '')}-${idx}`}
+                      className="p-3.5 flex items-center justify-between gap-4 text-xs"
+                    >
                       <div className="min-w-0">
                         <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                           {String(tx.action || '').toUpperCase()} · #{String(tx.contract_id || tx.transaction_id || '')}
