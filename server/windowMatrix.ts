@@ -1,3 +1,11 @@
+import {
+  adjustedSurvivalProb,
+  computeImpliedVolEdge,
+  computeMicrostructureMetrics,
+  getDerivSubmarketProfile,
+  type DerivSubmarketClass,
+} from './derivStrategies.ts';
+
 export type WindowPhase =
   | 'RECON_MIN_0_2'
   | 'FULL_5M_OPEN_0_60'
@@ -65,6 +73,12 @@ export interface ReconSummary {
   hurstExponent: number;
   sweptHighExhaustion: boolean;
   sweptLowExhaustion: boolean;
+  efficiencyRatio?: number;
+  jumpRatio?: number;
+  jumpIntensityPerSec?: number;
+  meanReversionTheta?: number;
+  equilibriumPrice?: number;
+  submarket?: DerivSubmarketClass;
 }
 
 export interface MatrixCellEvaluation {
@@ -90,6 +104,11 @@ export interface MatrixCellEvaluation {
   kellyFraction: number;
   archetypeTag: string;
   score: number;
+  impliedSigma?: number;
+  ivRatio?: number;
+  jumpPenalty?: number;
+  ouBonus?: number;
+  submarket?: DerivSubmarketClass;
 }
 
 const WINDOW_SEC = 300;
@@ -419,6 +438,7 @@ export class ReconTracker {
   public summarize(symbol: string, windowId?: number): ReconSummary {
     const wid = windowId ?? getChronometerState().windowId;
     const buf = this.ticks.get(`${wid}:${symbol}`) || [];
+    const profile = getDerivSubmarketProfile(symbol);
     const len = buf.length;
     if (len === 0) {
       return {
@@ -441,6 +461,12 @@ export class ReconTracker {
         hurstExponent: 0.5,
         sweptHighExhaustion: false,
         sweptLowExhaustion: false,
+        efficiencyRatio: 0,
+        jumpRatio: 0,
+        jumpIntensityPerSec: 0,
+        meanReversionTheta: 0,
+        equilibriumPrice: 0,
+        submarket: profile.submarket,
       };
     }
 
@@ -507,6 +533,7 @@ export class ReconTracker {
     const reconRange = Math.max(0, reconHigh - reconLow);
     const sweptHigh = reconRange > 0 && last3mHigh > reconHigh && spot < reconHigh - 0.15 * reconRange && velCurr < 0;
     const sweptLow = reconRange > 0 && last3mLow < reconLow && spot > reconLow + 0.15 * reconRange && velCurr > 0;
+    const micro = computeMicrostructureMetrics(buf);
 
     return {
       windowId: wid,
@@ -528,6 +555,12 @@ export class ReconTracker {
       hurstExponent: hurst,
       sweptHighExhaustion: sweptHigh,
       sweptLowExhaustion: sweptLow,
+      efficiencyRatio: micro.efficiencyRatio,
+      jumpRatio: micro.jumpRatio,
+      jumpIntensityPerSec: micro.jumpIntensityPerSec,
+      meanReversionTheta: micro.meanReversionTheta,
+      equilibriumPrice: micro.equilibriumPrice,
+      submarket: profile.submarket,
     };
   }
 
@@ -621,6 +654,7 @@ export class ReconTracker {
         : horizonSigma || base.last3mSigmaPerSqrtS;
     const blendedDrift = 0.5 * base.driftPerSec + 0.5 * horizonDrift;
 
+    const horizonMicro = computeMicrostructureMetrics(combined);
     return {
       ...base,
       tickCount: Math.max(base.tickCount, combined.length),
@@ -638,6 +672,11 @@ export class ReconTracker {
           : base.volRatio,
       driftPerSec: blendedDrift,
       hurstExponent: tailPrices.length >= 16 ? this.calcHurst(tailPrices) : base.hurstExponent,
+      efficiencyRatio: horizonMicro.efficiencyRatio,
+      jumpRatio: horizonMicro.jumpRatio,
+      jumpIntensityPerSec: horizonMicro.jumpIntensityPerSec,
+      meanReversionTheta: horizonMicro.meanReversionTheta,
+      equilibriumPrice: horizonMicro.equilibriumPrice,
     };
   }
 }
@@ -660,17 +699,49 @@ export function evaluateMatrixCell(params: {
   askPrice: number;
   payout: number;
   posteriorProb?: number;
+  kellyMultiplier?: number;
 }): MatrixCellEvaluation {
-  const { chrono, recon, symbol, barrier, durationVal, durationUnit, spot, askPrice, payout, posteriorProb } = params;
+  const { chrono, recon, symbol, barrier, durationVal, durationUnit, spot, askPrice, payout, posteriorProb, kellyMultiplier = 1 } = params;
   const direction: 'UPPER' | 'LOWER' = barrier.startsWith('+') ? 'UPPER' : 'LOWER';
   const durSec = durationToSeconds(durationVal, durationUnit);
   const distance = barrier.startsWith('+') || barrier.startsWith('-')
     ? Math.abs(Number(barrier))
     : Math.abs(Number(barrier) - spot);
 
+  const profile = getDerivSubmarketProfile(symbol);
   const driftAway = direction === 'UPPER' ? -recon.driftPerSec : recon.driftPerSec;
   const sigma = Math.max(recon.last3mSigmaPerSqrtS, recon.reconSigmaPerSqrtS * 0.75, 0.02);
-  const fptProb = firstPassageSurvivalProb(distance, driftAway, sigma, durSec);
+  const micro =
+    recon.equilibriumPrice !== undefined
+      ? {
+          efficiencyRatio: recon.efficiencyRatio ?? 0,
+          jumpRatio: recon.jumpRatio ?? 0,
+          jumpIntensityPerSec: recon.jumpIntensityPerSec ?? 0,
+          meanReversionTheta: recon.meanReversionTheta ?? 0,
+          equilibriumPrice: recon.equilibriumPrice ?? spot,
+        }
+      : undefined;
+
+  const { adjustedProb: fptProb, jumpPenalty, ouBonus } = adjustedSurvivalProb({
+    symbol,
+    direction,
+    spot,
+    barrierDistance: distance,
+    driftAwayPerSec: driftAway,
+    sigmaPerSqrtSec: sigma,
+    durationSec: durSec,
+    hurstExponent: recon.hurstExponent,
+    micro,
+  });
+
+  const iv = computeImpliedVolEdge({
+    barrierDistance: distance,
+    realizedSigmaPerSqrtS: sigma,
+    durationSec: durSec,
+    askPrice,
+    payout,
+  });
+
   const postProb = posteriorProb ?? fptProb;
   const blended = Number((0.55 * fptProb + 0.45 * postProb).toFixed(6));
 
@@ -679,11 +750,13 @@ export function evaluateMatrixCell(params: {
   const bOdds = askPrice > 0 ? (payout - askPrice) / askPrice : 0;
   const evPerDollar = blended * (1 + bOdds) - 1;
   const rawKelly = bOdds > 0 ? (blended * (1 + bOdds) - 1) / bOdds : 0;
-  const kelly = Math.max(0, Math.min(MAX_KELLY_FRACTION, rawKelly * 0.25));
+  const kelly = Math.max(0, Math.min(MAX_KELLY_FRACTION, rawKelly * 0.25 * Math.max(0.1, Math.min(1, kellyMultiplier))));
 
   let archetypeTag = 'STRUCTURAL_RANGE_SHIELD';
   if (direction === 'UPPER' && recon.sweptHighExhaustion) archetypeTag = 'POST_SWEEP_EXHAUSTION';
   else if (direction === 'LOWER' && recon.sweptLowExhaustion) archetypeTag = 'POST_SWEEP_EXHAUSTION';
+  else if (iv.mispricedPositive && (recon.efficiencyRatio ?? 0) < 0.35) archetypeTag = 'IV_OVERPRICED_ARB';
+  else if (recon.hurstExponent < 0.45 && ouBonus > 0) archetypeTag = 'OU_MEAN_REVERSION_SHIELD';
   else if (recon.volRatio < 0.85 && chrono.elapsedSec >= 240 && durSec <= 300) archetypeTag = 'THETA_CRUSH';
   else if (durSec >= 7200) archetypeTag = 'MULTI_WINDOW_4H_EXTENDED';
   else if (durSec >= 2400) archetypeTag = 'MULTI_WINDOW_1H_SWING';
@@ -692,7 +765,9 @@ export function evaluateMatrixCell(params: {
   else if (driftAway > 0) archetypeTag = 'UNILATERAL_DRIFT_AWAY';
   else if (chrono.full5mEnabled && chrono.elapsedSec < 120) archetypeTag = 'FULL_5M_EARLY_ENTRY';
 
-  const score = evPerDollar * 100 + (blended - breakEven) * 50 + (1 - recon.volRatio) * 5;
+  const ivBonus = iv.mispricedPositive ? Math.min(8, iv.ivEdge * 12) : 0;
+  const erPenalty = (recon.efficiencyRatio ?? 0) > 0.5 && driftAway < 0 ? (recon.efficiencyRatio! - 0.5) * 18 : 0;
+  const score = evPerDollar * 100 + (blended - breakEven) * 50 + (1 - recon.volRatio) * 5 + ivBonus - erPenalty;
 
   return {
     windowId: chrono.windowId,
@@ -717,6 +792,11 @@ export function evaluateMatrixCell(params: {
     kellyFraction: Number(kelly.toFixed(5)),
     archetypeTag,
     score: Number(score.toFixed(4)),
+    impliedSigma: iv.impliedSigma,
+    ivRatio: iv.ivRatio,
+    jumpPenalty,
+    ouBonus,
+    submarket: profile.submarket,
   };
 }
 

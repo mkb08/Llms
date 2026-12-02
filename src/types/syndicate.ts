@@ -175,6 +175,12 @@ export interface ReconSummary {
   hurstExponent: number;
   sweptHighExhaustion: boolean;
   sweptLowExhaustion: boolean;
+  efficiencyRatio?: number;
+  jumpRatio?: number;
+  jumpIntensityPerSec?: number;
+  meanReversionTheta?: number;
+  equilibriumPrice?: number;
+  submarket?: string;
 }
 
 export interface MatrixCellEvaluation {
@@ -200,6 +206,11 @@ export interface MatrixCellEvaluation {
   kellyFraction: number;
   archetypeTag: string;
   score: number;
+  impliedSigma?: number;
+  ivRatio?: number;
+  jumpPenalty?: number;
+  ouBonus?: number;
+  submarket?: string;
 }
 
 export interface AgentVote {

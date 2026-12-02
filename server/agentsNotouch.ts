@@ -1,4 +1,5 @@
 import { LEARNING_ENGINE } from './selfLearningEngine.ts';
+import { evaluateMacroCalendar, getDerivSubmarketProfile } from './derivStrategies.ts';
 import {
   type ChronometerState,
   isDurationAllowedByToggles,
@@ -28,6 +29,7 @@ export function evaluateAll20Agents(params: {
   accountBalance: number;
   stake: number;
   crossAssetShock?: boolean;
+  minEvRequired?: number;
   allowFull5mWindow?: boolean;
   windowToggles?: Partial<WindowToggleConfig>;
 }): {
@@ -46,11 +48,14 @@ export function evaluateAll20Agents(params: {
     accountBalance,
     stake,
     crossAssetShock = false,
+    minEvRequired,
     allowFull5mWindow = Boolean(chrono.full5mEnabled),
     windowToggles,
   } = params;
   const w = LEARNING_ENGINE.getAgentWeights();
   const lessons = LEARNING_ENGINE.getStateSummary().recentLessons;
+  const profile = getDerivSubmarketProfile(cell.symbol);
+  const macro = evaluateMacroCalendar(cell.symbol, chrono.nowTs);
 
   const toggles = normalizeWindowToggles(
     windowToggles ?? chrono.windowToggles,
@@ -81,7 +86,12 @@ export function evaluateAll20Agents(params: {
     chrono.phase === 'SNIPER_ULTRA_240_295' ||
     cell.durationSecEquiv <= 120 ||
     ((full5mActive || multiWindowPhase) && fptEdge >= 0.025 && recon.volRatio <= 1.22);
-  const volOk = recon.volRatio <= 1.35;
+  const volOk = recon.volRatio <= profile.maxVolRatio;
+  const er = recon.efficiencyRatio ?? 0;
+  const adverseBreakout = er > 0.62 && !driftFavorable && !exhausted;
+  const spikeRiskVeto =
+    profile.blockedSpikeDirection !== null && profile.blockedSpikeDirection === cell.direction;
+  const ivRatio = cell.ivRatio ?? 1.0;
 
   const bucket = LEARNING_ENGINE.buildBucketKey(
     cell.symbol,
@@ -92,9 +102,15 @@ export function evaluateAll20Agents(params: {
   );
   const post = LEARNING_ENGINE.getPosterior(bucket);
   const vetoesTriggered = LEARNING_ENGINE.evaluateVetoes(chrono.elapsedSec, recon.volRatio);
-  const redTeamProb = Math.max(0.05, cell.fptSurvivalProb - (recon.volRatio > 1.1 ? 0.08 : 0.03));
+  const jumpStress = (cell.jumpPenalty ?? 0) * 0.5;
+  const redTeamProb = Math.max(
+    0.05,
+    cell.fptSurvivalProb - (recon.volRatio > 1.1 ? 0.08 : 0.03) - jumpStress
+  );
   const redVeto = vetoesTriggered.length > 0 || redTeamProb < cell.breakEvenWinProb;
-  const evOk = cell.expectedValuePerDollar >= 0.03 && cell.kellyFraction > 0;
+  const evFloor = Math.max(0.03, minEvRequired ?? 0.03, profile.minEvFloor);
+  const evOk = cell.expectedValuePerDollar >= evFloor && cell.kellyFraction > 0;
+  const macroBlocked = crossAssetShock || macro.macroShock;
   const linucbScore = LEARNING_ENGINE.scoreLinUCB(`${cell.symbol}:${cell.durationVal}${cell.durationUnit}:${cell.direction}`, {
     elapsedSec: chrono.elapsedSec,
     volRatio: recon.volRatio,
@@ -139,11 +155,13 @@ export function evaluateAll20Agents(params: {
       agentId: 3,
       name: 'Universe & NOTOUCH Contract Scanner',
       specialty: 'contracts_for Eligibility',
-      verdict: cell.payout > cell.askPrice ? 'APPROVE' : 'VETO',
-      survivalProb: cell.blendedSurvivalProb,
+      verdict: cell.payout > cell.askPrice && !spikeRiskVeto ? 'APPROVE' : 'VETO',
+      survivalProb: spikeRiskVeto ? 0.45 : cell.blendedSurvivalProb,
       confidence: 0.82,
       credibilityWeight: w[3] ?? 0.05,
-      argument: `${cell.symbol} NOTOUCH contract verified at +${cell.yieldPct.toFixed(2)}% yield.`,
+      argument: spikeRiskVeto
+        ? `VETO: ${cell.symbol} (${profile.submarket}) structural ${profile.blockedSpikeDirection} spike hazard.`
+        : `${cell.symbol} [${profile.submarket}] NOTOUCH contract verified at +${cell.yieldPct.toFixed(2)}% yield.`,
     },
     {
       agentId: 4,
@@ -159,11 +177,15 @@ export function evaluateAll20Agents(params: {
       agentId: 5,
       name: 'Barrier Offset & Payout Surface Optimizer',
       specialty: 'Implied-Vol Mispricing',
-      verdict: cell.yieldPct >= 8 && cell.expectedValuePerDollar > 0.02 ? 'APPROVE' : 'HOLD',
+      verdict:
+        (cell.yieldPct >= 8 && cell.expectedValuePerDollar > 0.02) ||
+        (ivRatio >= 1.1 && cell.expectedValuePerDollar > 0.015)
+          ? 'APPROVE'
+          : 'HOLD',
       survivalProb: cell.blendedSurvivalProb,
       confidence: 0.84,
       credibilityWeight: w[5] ?? 0.05,
-      argument: `Barrier ${cell.barrier} (${cell.durationVal}${cell.durationUnit}) pays +${cell.yieldPct.toFixed(2)}% (EV=${cell.expectedValuePerDollar >= 0 ? '+' : ''}${cell.expectedValuePerDollar.toFixed(4)}).`,
+      argument: `Barrier ${cell.barrier} (${cell.durationVal}${cell.durationUnit}) pays +${cell.yieldPct.toFixed(2)}% (EV=${cell.expectedValuePerDollar >= 0 ? '+' : ''}${cell.expectedValuePerDollar.toFixed(4)}${cell.ivRatio !== undefined ? ` · IV/RV=${ivRatio.toFixed(2)}x` : ''}).`,
     },
     {
       agentId: 6,
@@ -180,14 +202,18 @@ export function evaluateAll20Agents(params: {
     {
       agentId: 7,
       name: 'Directional Drift & Asymmetry Strategist',
-      specialty: 'Drift-Away Side Selection',
-      verdict: driftFavorable ? 'APPROVE' : 'HOLD',
-      survivalProb: Math.min(0.98, cell.fptSurvivalProb + (driftFavorable ? 0.015 : -0.03)),
+      specialty: 'Drift-Away Side Selection & ER',
+      verdict: adverseBreakout ? 'VETO' : driftFavorable ? 'APPROVE' : 'HOLD',
+      survivalProb: adverseBreakout
+        ? Math.max(0.35, cell.fptSurvivalProb - 0.14)
+        : Math.min(0.98, cell.fptSurvivalProb + (driftFavorable ? 0.015 : -0.03)),
       confidence: 0.8,
       credibilityWeight: w[7] ?? 0.05,
-      argument: driftFavorable
-        ? `Drift (${recon.driftPerSec.toFixed(5)}/s) moves away from ${cell.direction} barrier.`
-        : `Drift leans toward ${cell.direction} barrier.`,
+      argument: adverseBreakout
+        ? `VETO: Directional breakout (ER=${er.toFixed(2)}) charging toward ${cell.direction} barrier.`
+        : driftFavorable
+          ? `Drift (${recon.driftPerSec.toFixed(5)}/s, ER=${er.toFixed(2)}) moves away from ${cell.direction} barrier.`
+          : `Drift leans toward ${cell.direction} barrier (ER=${er.toFixed(2)}).`,
     },
     {
       agentId: 8,
@@ -239,23 +265,25 @@ export function evaluateAll20Agents(params: {
       agentId: 12,
       name: 'Cross-Asset & Macro Shock Sentinel',
       specialty: 'Macro & Hour-Boundary Guard',
-      verdict: crossAssetShock ? 'VETO' : 'APPROVE',
-      survivalProb: crossAssetShock ? 0.5 : cell.blendedSurvivalProb,
+      verdict: macroBlocked ? 'VETO' : 'APPROVE',
+      survivalProb: macroBlocked ? 0.5 : cell.blendedSurvivalProb,
       confidence: 0.9,
       credibilityWeight: w[12] ?? 0.05,
-      argument: crossAssetShock ? 'VETO: Macro volatility spike detected.' : 'Cross-asset macro state nominal.',
+      argument: macroBlocked
+        ? `VETO: ${macro.macroShock ? macro.reason : 'Macro volatility spike detected.'}`
+        : `Cross-asset macro state nominal (${macro.session}${macro.hourBoundaryCaution ? ', hour boundary caution' : ''}).`,
     },
     {
       agentId: 13,
       name: 'Adversarial Red-Team Critic',
-      specialty: '3-Sigma Breach Stress Test',
+      specialty: '3-Sigma Breach & Jump Stress Test',
       verdict: redVeto ? 'VETO' : 'APPROVE',
       survivalProb: redTeamProb,
       confidence: 0.91,
       credibilityWeight: w[13] ?? 0.05,
       argument: redVeto
-        ? `RED-TEAM VETO: ${vetoesTriggered[0] || 'Stressed 3-sigma survival below break-even.'}`
-        : `Cleared 3-sigma stress test (stressed P_surv=${(redTeamProb * 100).toFixed(2)}%).`,
+        ? `RED-TEAM VETO: ${vetoesTriggered[0] || 'Stressed 3-sigma + jump survival below break-even.'}`
+        : `Cleared 3-sigma + jump stress test (stressed P_surv=${(redTeamProb * 100).toFixed(2)}%).`,
     },
     {
       agentId: 14,
@@ -270,14 +298,14 @@ export function evaluateAll20Agents(params: {
     {
       agentId: 15,
       name: 'Asymmetric Payout & Fractional Kelly Actuary',
-      specialty: 'EV & Kelly Stake Sizing',
+      specialty: 'EV & Adaptive Kelly Governance',
       verdict: evOk ? 'APPROVE' : 'VETO',
       survivalProb: cell.blendedSurvivalProb,
       confidence: 0.94,
       credibilityWeight: w[15] ?? 0.05,
       argument: evOk
-        ? `Net EV=${(cell.expectedValuePerDollar * 100).toFixed(2)}% · Kelly=${(cell.kellyFraction * 100).toFixed(2)}%.`
-        : `VETO: Net EV ${(cell.expectedValuePerDollar * 100).toFixed(2)}% below +3.0% floor.`,
+        ? `Net EV=${(cell.expectedValuePerDollar * 100).toFixed(2)}% >= ${(evFloor * 100).toFixed(1)}% · Kelly=${(cell.kellyFraction * 100).toFixed(2)}%.`
+        : `VETO: Net EV ${(cell.expectedValuePerDollar * 100).toFixed(2)}% below +${(evFloor * 100).toFixed(1)}% floor.`,
     },
     {
       agentId: 16,

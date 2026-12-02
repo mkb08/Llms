@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_WINDOW_TOGGLES,
+  evaluateMatrixCell,
   firstPassageSurvivalProb,
   getChronometerState,
   isDurationAllowedByToggles,
@@ -10,6 +11,16 @@ import {
   ReconTracker,
   type MatrixCellEvaluation,
 } from '../server/windowMatrix.ts';
+import {
+  adjustedSurvivalProb,
+  computeAdaptiveKellyRisk,
+  computeImpliedVolEdge,
+  computeMicrostructureMetrics,
+  evaluateDynamicExit,
+  evaluateMacroCalendar,
+  getDerivSubmarketProfile,
+  preRankProposalPairs,
+} from '../server/derivStrategies.ts';
 import { evaluateAll20Agents } from '../server/agentsNotouch.ts';
 import {
   DerivSessionBridge,
@@ -1089,6 +1100,269 @@ describe('all-window toggles (Last-3m, Full-5m, 15m, 30m, 1h, 4h+) & RateLimit p
     assert.ok(/cooldown/i.test(rlBlocked[0]?.error || ''));
   });
 });
+
+describe('10 deriv NOTOUCH quantitative strategies', () => {
+  it('Strategy 1: extracts Deriv implied volatility edge via quote inversion and boosts evaluateMatrixCell', () => {
+    // Low askPrice/payout => high implied sigma relative to low realized sigma
+    const iv = computeImpliedVolEdge({
+      barrierDistance: 2.0,
+      realizedSigmaPerSqrtS: 0.08,
+      durationSec: 120,
+      askPrice: 10,
+      payout: 13.5,
+    });
+    assert.ok(iv.impliedSigma > 0.08);
+    assert.ok(iv.ivRatio > 1.1);
+    assert.equal(iv.mispricedPositive, true);
+
+    const tracker = new ReconTracker();
+    const winStart = 12000;
+    for (let i = 0; i < 12; i++) {
+      tracker.ingestTick('R_100', 100 + (i % 2 === 0 ? 0.05 : -0.05), winStart + i * 2);
+    }
+    const recon = tracker.summarize('R_100', winStart);
+    const chrono = getChronometerState(winStart + 150);
+    const cell = evaluateMatrixCell({
+      chrono,
+      recon,
+      symbol: 'R_100',
+      barrier: '+2.00',
+      durationVal: 2,
+      durationUnit: 'm',
+      spot: 100,
+      askPrice: 10,
+      payout: 13.5,
+    });
+    assert.ok((cell.ivRatio ?? 0) > 1.0);
+    assert.ok((cell.impliedSigma ?? 0) > 0);
+  });
+
+  it('Strategy 2 & 3: applies Jump-Diffusion touch penalty and OU mean-reversion bonus', () => {
+    // Tick stream with sudden persistent Poisson jump for JD75
+    const jumpTicks = Array.from({ length: 20 }, (_, i) => ({
+      epoch: 1000 + i,
+      quote: 100 + (i >= 12 ? 4.5 : 0) + (i % 2 === 0 ? 0.02 : -0.02),
+    }));
+    const jumpMicro = computeMicrostructureMetrics(jumpTicks);
+    assert.ok(jumpMicro.jumpRatio > 0.25);
+    assert.ok(jumpMicro.jumpIntensityPerSec > 0);
+
+    const jumpAdj = adjustedSurvivalProb({
+      symbol: 'JD75',
+      direction: 'UPPER',
+      spot: 100,
+      barrierDistance: 2.0,
+      driftAwayPerSec: 0,
+      sigmaPerSqrtSec: 0.12,
+      durationSec: 120,
+      hurstExponent: 0.52,
+      micro: jumpMicro,
+    });
+    assert.ok(jumpAdj.jumpPenalty > 0);
+    assert.ok(jumpAdj.adjustedProb < jumpAdj.baseFptProb);
+
+    // Mean-reverting OU stream with spot displaced above equilibrium
+    const ouTicks = Array.from({ length: 24 }, (_, i) => ({
+      epoch: 2000 + i * 2,
+      quote: 100 + (i % 2 === 0 ? 0.4 : -0.4),
+    }));
+    const ouMicro = computeMicrostructureMetrics(ouTicks);
+    assert.ok(ouMicro.meanReversionTheta > 0);
+
+    const ouAdj = adjustedSurvivalProb({
+      symbol: 'STPUSD',
+      direction: 'UPPER',
+      spot: ouMicro.equilibriumPrice + 0.5,
+      barrierDistance: 1.5,
+      driftAwayPerSec: 0,
+      sigmaPerSqrtSec: 0.08,
+      durationSec: 120,
+      hurstExponent: 0.35,
+      micro: ouMicro,
+    });
+    assert.ok(ouAdj.ouBonus > 0);
+  });
+
+  it('Strategy 4: triggers early convexity theta lock and velocity-accelerated barrier rescue', () => {
+    const now = Date.now();
+    const convexity = evaluateDynamicExit({
+      contractId: 101,
+      buyPrice: 10,
+      bidPrice: 11.1,
+      payout: 14,
+      profit: 1.1,
+      curDist: 1.4,
+      initDist: 1.5,
+      elapsedFraction: 0.62,
+      takeProfitRatio: 0.14,
+      rescueDistanceRatio: 0.2,
+      bidHistory: [
+        { ts: now - 6000, bid: 11.08 },
+        { ts: now - 4000, bid: 11.09 },
+        { ts: now - 2000, bid: 11.10 },
+        { ts: now, bid: 11.10 },
+      ],
+    });
+    assert.equal(convexity.shouldSell, true);
+    assert.equal(convexity.action, 'CONVEXITY_LOCK');
+
+    const velocityRescue = evaluateDynamicExit({
+      contractId: 102,
+      buyPrice: 10,
+      bidPrice: 6.2,
+      payout: 14,
+      profit: -3.8,
+      curDist: 0.35,
+      initDist: 1.0,
+      elapsedFraction: 0.3,
+      takeProfitRatio: 0.14,
+      rescueDistanceRatio: 0.2,
+      bidHistory: [
+        { ts: now - 3000, bid: 8.2 },
+        { ts: now - 2000, bid: 7.5 },
+        { ts: now - 1000, bid: 6.9 },
+        { ts: now, bid: 6.2 },
+      ],
+    });
+    assert.equal(velocityRescue.shouldSell, true);
+    assert.equal(velocityRescue.action, 'VELOCITY_RESCUE');
+  });
+
+  it('Strategy 5 & 7: enforces submarket spike vetoes (BOOM/CRASH) and Efficiency Ratio breakout veto', () => {
+    const boomProfile = getDerivSubmarketProfile('BOOM1000');
+    assert.equal(boomProfile.blockedSpikeDirection, 'UPPER');
+    const crashProfile = getDerivSubmarketProfile('CRASH500');
+    assert.equal(crashProfile.blockedSpikeDirection, 'LOWER');
+
+    const tracker = new ReconTracker();
+    const winStart = 15000;
+    // Pure linear upward breakout -> ER close to 1.0, drift toward UPPER
+    for (let i = 0; i < 16; i++) {
+      tracker.ingestTick('BOOM1000', 1000 + i * 0.25, winStart + i * 2);
+    }
+    const recon = tracker.summarize('BOOM1000', winStart);
+    assert.ok((recon.efficiencyRatio ?? 0) > 0.85);
+
+    const chrono = getChronometerState(winStart + 160);
+    const cell = evaluateMatrixCell({
+      chrono,
+      recon,
+      symbol: 'BOOM1000',
+      barrier: '+3.00',
+      durationVal: 2,
+      durationUnit: 'm',
+      spot: recon.currentPrice,
+      askPrice: 10,
+      payout: 12.5,
+    });
+    const res = evaluateAll20Agents({
+      chrono,
+      recon,
+      cell,
+      wsPingMs: 25,
+      oauthValid: true,
+      accountBalance: 500,
+      stake: 10,
+    });
+    const a3 = res.votes.find((v) => v.agentId === 3);
+    const a7 = res.votes.find((v) => v.agentId === 7);
+    assert.equal(a3?.verdict, 'VETO');
+    assert.equal(a7?.verdict, 'VETO');
+    assert.equal(res.consensusVerdict, 'VETO');
+  });
+
+  it('Strategy 6: preRankProposalPairs filters and ranks optimal proposal pairs locally under quota', () => {
+    const pairs = preRankProposalPairs({
+      symbol: 'CRASH500',
+      spot: 4500,
+      sigmaPerSqrtSec: 0.4,
+      driftPerSec: 0.01,
+      hurstExponent: 0.45,
+      barriers: ['+2.0', '-2.0', '+3.5', '-3.5', '+5.0', '-5.0'],
+      durations: [
+        { duration: 2, durationUnit: 'm', sec: 120 },
+        { duration: 3, durationUnit: 'm', sec: 180 },
+      ],
+      predictYield: ({ distance, sigmaPerSqrtSec, durationSec }) =>
+        PAYOUT_MODEL.predictYield({ distance, sigmaPerSqrtSec, durationSec }),
+      maxPairs: 6,
+    });
+    assert.ok(pairs.length <= 6 && pairs.length > 0);
+    // CRASH500 blocks LOWER barriers during pre-ranking
+    assert.equal(pairs.some((p) => p.barrier.startsWith('-')), false);
+  });
+
+  it('Strategy 8: penalizes cross-symbol same-direction correlation clusters in portfolio allocation', () => {
+    const makeCand = (symbol: string, direction: 'UPPER' | 'LOWER', profitUtility: number): PortfolioCandidate => ({
+      symbol,
+      cell: {
+        windowId: 1000,
+        elapsedSec: 150,
+        phase: 'SNIPER_EARLY_120_180',
+        symbol,
+        durationVal: 120,
+        durationUnit: 's',
+        durationSecEquiv: 120,
+        barrier: direction === 'UPPER' ? '+1.20' : '-1.20',
+        direction,
+        barrierDistance: 1.2,
+        spot: 100,
+        askPrice: 10,
+        payout: 14.5,
+        yieldPct: 45,
+        breakEvenWinProb: 10 / 14.5,
+        fptSurvivalProb: 0.84,
+        posteriorSurvivalProb: 0.82,
+        blendedSurvivalProb: 0.83,
+        expectedValuePerDollar: 0.1,
+        kellyFraction: 0.02,
+        archetypeTag: 'BALANCED',
+        score: profitUtility,
+      },
+      profitUtility,
+      expectedEv: 0.1,
+      probEdge: 0.08,
+    });
+
+    // 1HZ75V is in SYN_VOL_HIGH (same cluster as already-open R_75 UPPER),
+    // while RDBEAR is uncorrelated (SYN_VOL_LOW) with slightly lower raw utility (20 vs 21).
+    const { selected } = selectOptimalProfitPortfolio({
+      executable: [makeCand('1HZ75V', 'UPPER', 21), makeCand('RDBEAR', 'UPPER', 20)],
+      slots: 1,
+      existingOpen: [{ symbol: 'R_75', barrierLevel: 1000, direction: 'UPPER', durationSec: 120 }],
+      allowMarket: () => true,
+    });
+    assert.equal(selected.length, 1);
+    assert.equal(selected[0].symbol, 'RDBEAR');
+  });
+
+  it('Strategy 9 & 10: gates FX rollover windows and tightens EV/Kelly under loss-streak probation', () => {
+    // Tuesday 21:02 UTC is FX rollover window
+    const rolloverEpoch = Date.UTC(2026, 2, 10, 21, 2, 0) / 1000;
+    const fxMacro = evaluateMacroCalendar('frxEURUSD', rolloverEpoch);
+    assert.equal(fxMacro.fxRolloverLock, true);
+    assert.equal(fxMacro.macroShock, true);
+
+    // Synthetic index remains unaffected by FX rollover
+    const synMacro = evaluateMacroCalendar('R_100', rolloverEpoch);
+    assert.equal(synMacro.macroShock, false);
+
+    // 4 consecutive losses trigger PROBATION
+    const risk = computeAdaptiveKellyRisk({
+      recentOutcomes: [
+        { won: false, predictedProb: 0.9 },
+        { won: false, predictedProb: 0.9 },
+        { won: false, predictedProb: 0.9 },
+        { won: false, predictedProb: 0.9 },
+        { won: true, predictedProb: 0.9 },
+      ],
+    });
+    assert.equal(risk.status, 'PROBATION');
+    assert.equal(risk.kellyMultiplier, 0.25);
+    assert.ok(risk.minEvRequired >= 0.06);
+  });
+});
+
 
 
 

@@ -9,6 +9,14 @@ import { TRADE_LEDGER } from './tradeLedger.ts';
 import { LEARNING_ORCHESTRATOR } from './learningOrchestrator.ts';
 import { SYSTEM_SCOPE, currentAccount, runWithAccount, stickyScope } from './accountScope.ts';
 import { PATTERN_LAB } from './patternLab.ts';
+import { PAYOUT_MODEL } from './shadowBroker.ts';
+import {
+  computeAdaptiveKellyRisk,
+  evaluateDynamicExit,
+  evaluateMacroCalendar,
+  getDerivSubmarketProfile,
+  preRankProposalPairs,
+} from './derivStrategies.ts';
 import {
   DEFAULT_MAX_OPEN_POSITIONS,
   STRICT_SETTINGS_KEY,
@@ -391,18 +399,32 @@ export function selectOptimalProfitPortfolio<T extends PortfolioCandidate>(param
 
     for (let i = 0; i < nextPool.length; i++) {
       const c = nextPool[i];
+      const cCluster = getDerivSubmarketProfile(c.symbol).correlationCluster;
       let sameDirCount = 0;
       let oppDirCount = 0;
+      let clusterSameDirCount = 0;
 
       for (const ref of existingOpen) {
-        if (ref.symbol !== c.symbol) continue;
-        if (!ref.direction || ref.direction === c.cell.direction) sameDirCount += 1;
-        else oppDirCount += 1;
+        if (ref.symbol === c.symbol) {
+          if (!ref.direction || ref.direction === c.cell.direction) sameDirCount += 1;
+          else oppDirCount += 1;
+        } else if (
+          (!ref.direction || ref.direction === c.cell.direction) &&
+          getDerivSubmarketProfile(ref.symbol).correlationCluster === cCluster
+        ) {
+          clusterSameDirCount += 1;
+        }
       }
       for (const s of selected) {
-        if (s.symbol !== c.symbol) continue;
-        if (s.cell.direction === c.cell.direction) sameDirCount += 1;
-        else oppDirCount += 1;
+        if (s.symbol === c.symbol) {
+          if (s.cell.direction === c.cell.direction) sameDirCount += 1;
+          else oppDirCount += 1;
+        } else if (
+          s.cell.direction === c.cell.direction &&
+          getDerivSubmarketProfile(s.symbol).correlationCluster === cCluster
+        ) {
+          clusterSameDirCount += 1;
+        }
       }
 
       let multiplier = 1.0;
@@ -410,6 +432,9 @@ export function selectOptimalProfitPortfolio<T extends PortfolioCandidate>(param
         multiplier = Math.pow(0.76, sameDirCount);
       } else if (oppDirCount > 0) {
         multiplier = 1.08;
+      }
+      if (clusterSameDirCount > 0) {
+        multiplier *= Math.pow(0.84, clusterSameDirCount);
       }
 
       const adjusted = Math.max(0.0001, c.profitUtility) * multiplier;
@@ -455,6 +480,7 @@ export class WarRoomController {
   private logCooldowns = new Map<string, number>();
   private tradesInWindow = new Map<number, number>();
   private initialDistances = new Map<number, number>();
+  private contractBidHistory = new Map<number, { ts: number; bid: number }[]>();
   private sellingInFlight = new Set<number>();
   private lastReconBeatWindow = -1;
   private scanCursor = 0;
@@ -1252,6 +1278,11 @@ export class WarRoomController {
   private async handleContractSettlement(poc: Record<string, unknown>): Promise<void> {
     const cid = String(poc.contract_id ?? '');
     if (!cid || cid === 'NaN' || cid === '0') return;
+    const numericCid = Number(cid);
+    if (numericCid) {
+      this.initialDistances.delete(numericCid);
+      this.contractBidHistory.delete(numericCid);
+    }
     const buy = Number(poc.buy_price ?? 0);
     const sell = Number(poc.sell_price ?? poc.bid_price ?? 0);
     const rawProfit = Number(poc.profit);
@@ -1363,18 +1394,37 @@ export class WarRoomController {
       initDist = this.initialDistances.get(cid) || curDist;
     }
 
-    const profitRatio = buyPrice > 0 ? profit / buyPrice : 0;
-    const payoutCapture = payout > 0 ? bidPrice / payout : 0;
-    const proximityRatio = initDist > 0 ? curDist / initDist : 1;
-
-    let reason: string | null = null;
-    if (profitRatio >= this.settings.takeProfitRatio || payoutCapture >= 0.93) {
-      reason = `BEST WAY OUT TAKE-PROFIT: Contract #${cid} profit ${(profitRatio * 100).toFixed(1)}% (bid ${bidPrice.toFixed(2)} / payout ${payout.toFixed(2)}).`;
-    } else if (proximityRatio <= this.settings.rescueDistanceRatio && profit > -0.75 * buyPrice) {
-      reason = `BEST WAY OUT BARRIER RESCUE: Contract #${cid} spot within ${(proximityRatio * 100).toFixed(1)}% of initial shield.`;
+    const bidHist = this.contractBidHistory.get(cid) ?? [];
+    if (bidPrice > 0) {
+      bidHist.push({ ts: Date.now(), bid: bidPrice });
+      if (bidHist.length > 12) bidHist.shift();
+      this.contractBidHistory.set(cid, bidHist);
     }
 
-    if (!reason) return;
+    const startSec = Number(poc.date_start ?? poc.purchase_time ?? 0);
+    const endSec = Number(poc.date_expiry ?? poc.expiry_time ?? 0);
+    const nowSec = Date.now() / 1000;
+    const elapsedFraction =
+      startSec > 0 && endSec > startSec
+        ? Math.max(0, Math.min(1, (nowSec - startSec) / (endSec - startSec)))
+        : 0;
+
+    const dynamicExit = evaluateDynamicExit({
+      contractId: cid,
+      buyPrice,
+      bidPrice,
+      payout,
+      profit,
+      curDist,
+      initDist,
+      elapsedFraction,
+      takeProfitRatio: this.settings.takeProfitRatio,
+      rescueDistanceRatio: this.settings.rescueDistanceRatio,
+      bidHistory: bidHist,
+    });
+
+    if (!dynamicExit.shouldSell || !dynamicExit.reason) return;
+    const reason = dynamicExit.reason;
     this.sellingInFlight.add(cid);
     try {
       const sold = await this.bridge.sellContractEarly(cid, 0);
@@ -1767,6 +1817,22 @@ export class WarRoomController {
         this.quoteRefreshCursor = (this.quoteRefreshCursor + symbolsToRefreshLive.size) % Math.max(1, staleCandidates.length);
       }
 
+      const recentClosedOutcomes = TRADE_LEDGER.getRecent(20)
+        .filter((r) => r.status === 'closed' && (r.outcome === 'win' || r.outcome === 'loss'))
+        .map((r) => ({
+          won: r.outcome === 'win',
+          predictedProb: Number(r.blended_prob ?? r.fpt_prob ?? 0.7),
+        }));
+      const riskState = computeAdaptiveKellyRisk({ recentOutcomes: recentClosedOutcomes });
+      if (riskState.status !== 'NOMINAL') {
+        this.pushLog('INFO', 'RISK_GOVERNANCE', riskState.reason, {
+          windowId: chrono.windowId,
+          elapsedSec: chrono.elapsedSec,
+          throttleKey: `risk-state:${riskState.status}`,
+          throttleMs: 30_000,
+        });
+      }
+
       const deferredSnapshots: Parameters<typeof DATA_COLLECTOR.recordMatrixSnapshot>[0][] = [];
       const quoteFailureNotes: string[] = [];
       const evalResults = await Promise.allSettled(
@@ -1823,25 +1889,34 @@ export class WarRoomController {
               horizonDurations.push({ duration: fallbackMin, durationUnit: 'm', sec: fallbackMin * 60 });
             }
 
-            // Keep each market scan <= 8 proposal pairs total so Deriv RateLimit is never triggered
-            const coreBarriers = barriers.slice(0, 4);
-            const barriersPerHorizon = horizonDurations.length <= 2 ? 4 : 2;
-            const pairs: { barrier: string; duration: number; durationUnit: string }[] = [];
-            for (const hd of horizonDurations) {
-              const scale = hd.sec > 300 ? Math.max(1, Math.min(8, Math.sqrt(hd.sec / 150))) : 1;
-              for (const bStr of coreBarriers.slice(0, barriersPerHorizon)) {
-                if (pairs.length >= 8) break;
-                let finalBarrier = bStr;
-                if (scale > 1.05) {
-                  const decMatch = bStr.split('.')[1];
-                  const decimals = decMatch ? Math.min(4, decMatch.length) : 2;
-                  const val = Math.abs(Number(bStr)) * scale;
-                  finalBarrier = formatBarrierOffset(bStr.startsWith('-') ? -val : val, decimals);
-                }
-                pairs.push({ barrier: finalBarrier, duration: hd.duration, durationUnit: hd.durationUnit });
-              }
-              if (pairs.length >= 8) break;
-            }
+            // Strategy 6: Local yield-surface pre-screening before spending Deriv's 20/min proposal quota
+            const coreBarriers = barriers.slice(0, 6);
+            const preRanked = preRankProposalPairs({
+              symbol: candSym,
+              spot: candRecon.currentPrice > 0 ? candRecon.currentPrice : 360,
+              sigmaPerSqrtSec: Math.max(candRecon.last3mSigmaPerSqrtS, candRecon.reconSigmaPerSqrtS * 0.75, 0.02),
+              driftPerSec: candRecon.driftPerSec,
+              hurstExponent: candRecon.hurstExponent,
+              micro:
+                candRecon.equilibriumPrice !== undefined
+                  ? {
+                      efficiencyRatio: candRecon.efficiencyRatio ?? 0,
+                      jumpRatio: candRecon.jumpRatio ?? 0,
+                      jumpIntensityPerSec: candRecon.jumpIntensityPerSec ?? 0,
+                      meanReversionTheta: candRecon.meanReversionTheta ?? 0,
+                      equilibriumPrice: candRecon.equilibriumPrice ?? 0,
+                    }
+                  : undefined,
+              barriers: coreBarriers,
+              durations: horizonDurations,
+              predictYield: (args) => PAYOUT_MODEL.predictYield(args),
+              maxPairs: 8,
+            });
+            const pairs = preRanked.map((p) => ({
+              barrier: p.barrier,
+              duration: p.duration,
+              durationUnit: p.durationUnit,
+            }));
 
             let timedOut = false;
             const quotes = await Promise.race([
@@ -1958,6 +2033,7 @@ export class WarRoomController {
                 durSec
               );
               const post = LEARNING_ENGINE.getPosterior(bucket);
+              const candMacro = evaluateMacroCalendar(candSym, chrono.nowTs);
               const cell = evaluateMatrixCell({
                 chrono,
                 recon: horizonRecon,
@@ -1969,6 +2045,7 @@ export class WarRoomController {
                 askPrice: q.askPrice,
                 payout: q.payout,
                 posteriorProb: post.mean,
+                kellyMultiplier: riskState.kellyMultiplier,
               });
               deferredSnapshots.push({
                 windowId: cell.windowId,
@@ -2001,6 +2078,8 @@ export class WarRoomController {
                 oauthValid: connectedReady,
                 accountBalance: activeAccount?.balance ?? 0,
                 stake: this.settings.stake,
+                crossAssetShock: candMacro.macroShock,
+                minEvRequired: riskState.minEvRequired,
                 windowToggles: toggles,
               });
               const scored = scoreSignalProfitability({
